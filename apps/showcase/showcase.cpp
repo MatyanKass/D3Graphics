@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "backends/imgui_impl_vulkan.h"
@@ -96,8 +97,17 @@ bool App::init(Context& ctx, VkFormat outFormat, VkImageLayout outLayout, float 
     gpuName = ctx.deviceName;
     buildRoom(scene_, 20261126);
     if (!renderer_.init(ctx, scene_, outFormat, outLayout)) return false;
+    // Default preset by GPU class: flagship Adreno (7xx/8xx, e.g. Xiaomi 15 = Adreno 830)
+    // and desktop GPUs start on High, other mobile GPUs (Mali etc.) on Medium.
     bool mobileGpu = ctx.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
-    applyPreset(mobileGpu ? 1 : 2);
+    bool flagshipAdreno = false;
+    if (const char* a = std::strstr(ctx.props.deviceName, "Adreno")) {
+        int model = 0;
+        for (const char* c = a; *c; ++c)
+            if (*c >= '0' && *c <= '9') { model = std::atoi(c); break; }
+        flagshipAdreno = model >= 730;
+    }
+    applyPreset(mobileGpu && !flagshipAdreno ? 1 : 2);
     camera.pos = vec3(2.0f, 1.5f, 0.55f);
     camera.yaw = 0.05f;
     camera.pitch = -0.12f;

@@ -28,8 +28,10 @@ Markers, same discipline as FythOS docs:
   rendering), **D3Physics** (new, "realistic physics of everything").
 - Fully **open source**, built to earn reputation. Must be **embeddable anywhere**: own native
   games, Unreal, Unity, Minecraft mods (later "D3ComboMC"), mobile.
-- Must run on **strong and weak hardware**: owner's PC (GTX 1660 6 GB) and phones
-  (Redmi Note 8 Pro / Mali-G76 MC4, Redmi 9 / Mali-G52 MC2).
+- Must run on **strong and weak hardware**: owner's PC (GTX 1660 6 GB) and phones.
+  **Owner's main phone and the device all APKs are tested on: Xiaomi 15** (Snapdragon 8
+  Elite, Adreno 830 [FROM MEMORY]). Weak-end references: Redmi Note 8 Pro / Mali-G76 MC4,
+  Redmi 9 / Mali-G52 MC2 (FythOS phones, not the test device).
 - Main accents: **light through glass and water** (refraction, non-uniform blur, dirt, scratches,
   patterned glass), **tiny close-up detail** (fibers, dust, wall roughness), **physically correct
   shadows** (sharp or soft depending on source size and distances), **water physics**.
@@ -114,7 +116,7 @@ IDs are stable; refer to them in commits and reviews.
 | D7 | SI units everywhere; light in photometric units (lux, cd, cd/m²), camera in EV. | plan |
 | D8 | License: **Apache-2.0** (permissive, patent grant, good for adoption in Unity/Unreal projects). | confirmed 2026-11-26 |
 | D9 | D3 revised: shaders are **GLSL 450 compiled by glslangValidator** for now (Slang compiler is not downloadable in Claude's container: GitHub releases blocked; `slangpy` wheel has no CLI). Cross-target output later via **SPIRV-Cross** (SPIR-V → HLSL/MSL/GLSL), which gives the same "write once" goal. Revisit Slang when tooling is available. | 2026-11-26 |
-| D10 | First platform: **phone (APK)**, owner tests on Redmi Note 8 Pro. Desktop build kept for development and headless checks. | owner 2026-11-26 |
+| D10 | First platform: **phone (APK)**, owner tests on **Xiaomi 15** (main phone). Desktop build kept for development and headless checks. | owner 2026-11-26 |
 | D11 | UI language: **English by default, Russian switchable** in settings. | owner 2026-11-26 |
 | D12 | Order: D3Graphics base first (colour, light, shadows), then D3Physics up to tests, then the ice showcase. | owner 2026-11-26 |
 | D13 | Ice showcase replicates the reference video as closely as possible, **real time speed (no slow motion)**; the ice physics is computed by D3Physics. | owner 2026-11-26 |
@@ -172,6 +174,7 @@ Glass therefore looks, sounds and breaks like glass from a single entry.
 | T0 | Mali-G52 MC2 (Redmi 9) | lowest; 4 GB RAM device |
 | T1 | Mali-G76 MC4 (Redmi Note 8 Pro) | |
 | T2 | GTX 1660 6 GB (owner's PC), any GPU without RT | main desktop target |
+| T2m | **Xiaomi 15**, Adreno 830 (owner's main phone, the APK test device) | flagship mobile: High preset by default; hardware ray query likely available [FROM MEMORY][NEEDS TEST] |
 | T3 | GPU with RT cores | optional extras only |
 
 Tier is chosen from probed features + a short first-launch benchmark, then a runtime governor
@@ -429,7 +432,7 @@ earlier notes was a voice-typing error for YudUi.)
 | M3 | mostly done: physical camera/exposure, physical sky + time of day, sun shadows with physical penumbra, SSAO, AgX. Missing: area-light shadows, spot lights, sun patch as a secondary light source for indirect |
 
 Next steps for D3Graphics (in order):
-1. Owner runs APK 0.1.0 on Redmi Note 8 Pro: start-up, rotation, touch, FPS per preset. (dl.google.com now allowed in the environment; build: `apps/showcase/android`, `local.properties` sdk.dir=/opt/android-sdk, `./gradlew assembleRelease -Pd3.ndkVersion=27.3.13750724`.)
+1. Owner runs APK 0.1.0 on Xiaomi 15: start-up, rotation, touch, FPS per preset. (dl.google.com now allowed in the environment; build: `apps/showcase/android`, `local.properties` sdk.dir=/opt/android-sdk, `./gradlew assembleRelease -Pd3.ndkVersion=27.3.13750724`.)
 2. Indirect light with spatial variation: sun patch / window as secondary sources (cheap probe grid baked by the CPU path tracer M1).
 3. Glass flagship (M4): screen-space refraction with distance blur, ribbed door glass, aquarium.
 4. Seeded procedural materials and detail radius (M6).
