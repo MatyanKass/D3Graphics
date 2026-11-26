@@ -1,0 +1,41 @@
+// Swapchain + frame pacing shared by the desktop and Android front-ends.
+#pragma once
+
+#include <array>
+#include <vector>
+
+#include "d3/graphics/vk_context.h"
+
+namespace d3::gfx {
+
+class Swapchain {
+public:
+    static constexpr int kFrames = 2;
+
+    // width/height: fallback when the surface does not report an extent.
+    bool create(Context& ctx, VkSurfaceKHR surface, uint32_t width, uint32_t height);
+    void destroy();
+
+    // Returns false when the swapchain must be recreated.
+    bool acquire(uint32_t& imageIndex, VkCommandBuffer& cmd, uint32_t& slot);
+    bool submitAndPresent();
+
+    VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
+    VkExtent2D extent{};
+    int transform = 0;  // 0 identity, 1 rot90, 2 rot180, 3 rot270
+    std::vector<VkImage> images;
+    std::vector<VkImageView> views;
+    VkSwapchainKHR handle = VK_NULL_HANDLE;
+
+private:
+    Context* ctx_ = nullptr;
+    VkSurfaceKHR surface_ = VK_NULL_HANDLE;
+    std::array<VkCommandBuffer, kFrames> cmds_{};
+    std::array<VkFence, kFrames> fences_{};
+    std::array<VkSemaphore, kFrames> acquired_{};
+    std::vector<VkSemaphore> rendered_;  // per swapchain image
+    uint32_t slot_ = 0, image_ = 0;
+    bool syncCreated_ = false;
+};
+
+}  // namespace d3::gfx

@@ -1,0 +1,136 @@
+// Real-time renderer v0.1: physical sky, sun with physical penumbra, window area light,
+// interreflection estimate, PBR, auto exposure, AgX. One scene, fixed passes.
+#pragma once
+
+#include <array>
+#include <functional>
+#include <vector>
+
+#include "d3/core/atmosphere.h"
+#include "d3/graphics/scene.h"
+#include "d3/graphics/vk_context.h"
+
+namespace d3::gfx {
+
+struct Camera {
+    vec3 pos{2.0f, 1.6f, 0.6f};
+    float yaw = 0.0f;    // radians, 0 = looking towards +Z (south)
+    float pitch = 0.0f;  // radians
+    float fovY = 70.0f * kDegToRad;
+    vec3 forward() const {
+        return normalize(vec3(std::sin(yaw) * std::cos(pitch), std::sin(pitch), std::cos(yaw) * std::cos(pitch)));
+    }
+};
+
+struct RenderSettings {
+    // Quality
+    float renderScale = 1.0f;     // fraction of the output resolution
+    int shadowResolution = 2048;
+    int shadowSamples = 12;       // PCF taps (<= 16)
+    bool shadows = true;
+    int skySteps = 20;
+    // Camera / grading
+    int exposureMode = 0;         // 0 auto, 1 manual
+    float manualEV100 = 10.0f;
+    float evCompensation = 0.0f;
+    float saturation = 1.0f;
+    float contrast = 1.0f;
+    float dither = 1.0f;
+    // World
+    float latitude = 55.75f;
+    float dayOfYear = 300.0f;
+    double timeOfDayHours = 14.0;
+    float aerosol = 10.0f;        // air clarity (1 = pristine)
+    int lampMode = 0;             // 0 auto (on at dusk), 1 on, 2 off
+};
+
+struct FrameStats {
+    float ev100 = 0;
+    vec3 sunDir;
+    float sunElevationDeg = 0;
+    float interiorIndirectLux = 0;
+    bool lampOn = false;
+};
+
+class Renderer {
+public:
+    static constexpr int kFramesInFlight = 2;
+
+    bool init(Context& ctx, const Scene& scene, VkFormat outputFormat, VkImageLayout outputFinalLayout);
+    void shutdown();
+
+    // Logical (unrotated) output size; internal targets follow renderScale.
+    void resize(uint32_t width, uint32_t height, float renderScale);
+    // Output images (swapchain or offscreen). physW/physH are the image sizes;
+    // transform 0..3 = rotation applied for Android pre-rotation.
+    void setOutputs(const std::vector<VkImageView>& views, uint32_t physW, uint32_t physH, int transform);
+
+    VkRenderPass finalRenderPass() const { return finalPass_; }
+
+    // Records the whole frame. `ui` is called inside the final render pass.
+    void record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIndex, const Camera& cam,
+                const RenderSettings& s, float dt, const std::function<void(VkCommandBuffer)>& ui);
+
+    const FrameStats& stats() const { return stats_; }
+    // Reads back the exposure state written by the GPU in earlier frames (for the HUD).
+    float lastEV100() const;
+
+private:
+    Context* ctx_ = nullptr;
+    const Scene* scene_ = nullptr;
+    VkFormat outFormat_ = VK_FORMAT_B8G8R8A8_UNORM;
+    VkImageLayout outFinalLayout_ = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    VkFormat depthFormat_ = VK_FORMAT_D32_SFLOAT;
+    VkFormat hdrFormat_ = VK_FORMAT_R16G16B16A16_SFLOAT;
+
+    // Geometry and materials
+    Buffer vbo_, ibo_, materials_;
+    // Per frame
+    std::array<Buffer, kFramesInFlight> ubo_{};
+    std::array<VkDescriptorSet, kFramesInFlight> globalSet_{};
+    VkDescriptorSet hdrSet_ = VK_NULL_HANDLE;
+    Buffer exposure_;
+
+    // Images
+    Image shadow_, skyLut_, multiScatter_, hdr_, depth_;
+    int shadowRes_ = 0;
+    uint32_t logicalW_ = 0, logicalH_ = 0, renderW_ = 0, renderH_ = 0;
+    uint32_t physW_ = 0, physH_ = 0;
+    int transform_ = 0;
+
+    // Passes and pipelines
+    VkRenderPass shadowPass_ = VK_NULL_HANDLE, skyLutPass_ = VK_NULL_HANDLE, mainPass_ = VK_NULL_HANDLE,
+                 finalPass_ = VK_NULL_HANDLE;
+    VkFramebuffer shadowFb_ = VK_NULL_HANDLE, skyLutFb_ = VK_NULL_HANDLE, mainFb_ = VK_NULL_HANDLE;
+    std::vector<VkFramebuffer> finalFbs_;
+    VkDescriptorSetLayout globalLayout_ = VK_NULL_HANDLE, hdrLayout_ = VK_NULL_HANDLE;
+    VkPipelineLayout meshLayout_ = VK_NULL_HANDLE, postLayout_ = VK_NULL_HANDLE;
+    VkPipeline shadowPipe_ = VK_NULL_HANDLE, opaquePipe_ = VK_NULL_HANDLE, glassPipe_ = VK_NULL_HANDLE,
+               skyPipe_ = VK_NULL_HANDLE, skyLutPipe_ = VK_NULL_HANDLE, exposurePipe_ = VK_NULL_HANDLE,
+               postPipe_ = VK_NULL_HANDLE;
+    VkDescriptorPool descPool_ = VK_NULL_HANDLE;
+    VkSampler linearClamp_ = VK_NULL_HANDLE, nearestClamp_ = VK_NULL_HANDLE;
+
+    // Atmosphere state (CPU side)
+    AtmosphereParams atmo_;
+    MultiScatterLUT* msLut_ = nullptr;
+    float msAerosol_ = -1;
+    vec3 cachedSun_{0, -1, 0};
+    float cachedAerosol_ = -1;
+    vec4 ambientCube_[6];
+    vec3 windowRadiance_, sunGround_;
+    float skyVerticalOnWindow_ = 0;  // lux on the window plane from sky + ground
+    vec3 skyVerticalRgb_;
+    FrameStats stats_;
+
+    void createStaticResources();
+    void createSizeDependent();
+    void destroySizeDependent();
+    void createShadowMap(int res);
+    void createPipelines();
+    void updateMultiScatter(float aerosol);
+    void updateSkyLighting(vec3 sunDir);
+    void writeGlobalSets();
+};
+
+}  // namespace d3::gfx

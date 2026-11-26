@@ -1,0 +1,465 @@
+#include "showcase.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+#include "backends/imgui_impl_vulkan.h"
+#include "imgui.h"
+
+using namespace d3;
+using namespace d3::gfx;
+
+namespace showcase {
+
+namespace {
+
+const float kSpeeds[] = {0.05f, 0.1f, 0.2f, 0.5f, 1.0f, 2.0f, 4.0f};
+const int kSpeedCount = 7;
+const float kTimeSpeeds[] = {0.0f, 60.0f, 600.0f, 3600.0f};
+const float kWalk = 1.2f;  // m/s at x1
+
+struct TrEntry { const char* key; const char* en; const char* ru; };
+const TrEntry kTr[] = {
+    {"settings", "Settings", "Настройки"},
+    {"graphics", "Graphics", "Графика"},
+    {"optimizer", "Optimizer", "Оптимизатор"},
+    {"time", "Time", "Время"},
+    {"camera", "Camera", "Камера"},
+    {"color", "Color", "Цвет"},
+    {"air", "Air", "Воздух"},
+    {"info", "Info", "Инфо"},
+    {"language", "Language", "Язык"},
+    {"preset", "Quality preset", "Уровень качества"},
+    {"low", "Low", "Низкий"},
+    {"medium", "Medium", "Средний"},
+    {"high", "High", "Высокий"},
+    {"ultra", "Ultra", "Ультра"},
+    {"renderScale", "Render scale", "Масштаб рендера"},
+    {"shadows", "Sun shadows", "Тени от Солнца"},
+    {"shadowRes", "Shadow map size", "Размер карты теней"},
+    {"shadowSamples", "Shadow filter samples", "Выборок фильтра теней"},
+    {"skySteps", "Sky integration steps", "Шагов расчёта неба"},
+    {"optNote", "Level-of-detail streaming, culling and the close-up detail radius arrive in the next versions. "
+                "This tab will control them.",
+     "Подгрузка детализации, отсечение невидимого и радиус детализации вблизи появятся в следующих версиях. "
+     "Эта вкладка будет ими управлять."},
+    {"timeOfDay", "Time of day", "Время суток"},
+    {"timeFlow", "Time flow", "Ход времени"},
+    {"stopped", "Stopped", "Стоит"},
+    {"dayOfYear", "Day of year", "День года"},
+    {"latitude", "Latitude", "Широта"},
+    {"lamp", "Ceiling lamp", "Люстра"},
+    {"auto", "Auto", "Авто"},
+    {"on", "On", "Вкл"},
+    {"off", "Off", "Выкл"},
+    {"exposure", "Exposure", "Экспозиция"},
+    {"manual", "Manual", "Ручная"},
+    {"ev", "EV100 (manual)", "EV100 (ручная)"},
+    {"evComp", "Exposure compensation, EV", "Поправка экспозиции, EV"},
+    {"fov", "Field of view", "Угол обзора"},
+    {"saturation", "Saturation", "Насыщенность"},
+    {"contrast", "Contrast", "Контраст"},
+    {"dither", "Dithering", "Дизеринг"},
+    {"aerosol", "Air haze (aerosols)", "Дымка (аэрозоли)"},
+    {"aerosolNote", "1 = pristine mountain air, 10 = ordinary clear day, 40+ = hazy city.",
+     "1 = чистый горный воздух, 10 = обычный ясный день, 40+ = городская дымка."},
+    {"fps", "FPS", "Кадров/с"},
+    {"frame", "Frame time", "Время кадра"},
+    {"gpu", "GPU", "Видеокарта"},
+    {"resolution", "Render resolution", "Разрешение рендера"},
+    {"sunElev", "Sun elevation", "Высота Солнца"},
+    {"indirect", "Room interreflection", "Отражённый свет в комнате"},
+    {"hud", "Show info overlay", "Показывать инфо на экране"},
+    {"close", "Close", "Закрыть"},
+};
+
+}  // namespace
+
+const char* App::tr(const char* key) const {
+    for (const TrEntry& e : kTr)
+        if (std::strcmp(e.key, key) == 0) return lang == Lang::Ru ? e.ru : e.en;
+    return key;
+}
+
+static bool g_showHud = true;
+
+bool App::init(Context& ctx, VkFormat outFormat, VkImageLayout outLayout, float uiScale, const char* fontPath,
+               uint32_t outputImageCount) {
+    ctx_ = &ctx;
+    uiScale_ = uiScale;
+    gpuName = ctx.deviceName;
+    buildRoom(scene_, 20261126);
+    if (!renderer_.init(ctx, scene_, outFormat, outLayout)) return false;
+    bool mobileGpu = ctx.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    applyPreset(mobileGpu ? 1 : 2);
+    camera.pos = vec3(2.0f, 1.5f, 0.55f);
+    camera.yaw = 0.05f;
+    camera.pitch = -0.12f;
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    ImGui::StyleColorsDark();
+    ImGuiStyle& st = ImGui::GetStyle();
+    st.WindowRounding = 14.0f;
+    st.FrameRounding = 8.0f;
+    st.GrabRounding = 8.0f;
+    st.ScrollbarSize = 18.0f;
+    st.GrabMinSize = 22.0f;
+    st.FramePadding = ImVec2(10, 8);
+    st.ItemSpacing = ImVec2(10, 10);
+    st.Colors[ImGuiCol_WindowBg] = ImVec4(0.06f, 0.07f, 0.09f, 0.88f);
+    st.ScaleAllSizes(uiScale);
+    if (fontPath) io.Fonts->AddFontFromFileTTF(fontPath, 18.0f * uiScale);
+    else {
+        ImFontConfig cfg;
+        cfg.SizePixels = 13.0f * uiScale;
+        io.Fonts->AddFontDefault(&cfg);
+    }
+
+    ImGui_ImplVulkan_InitInfo ii{};
+    ii.ApiVersion = VK_API_VERSION_1_1;
+    ii.Instance = ctx.instance;
+    ii.PhysicalDevice = ctx.physical;
+    ii.Device = ctx.device;
+    ii.QueueFamily = ctx.queueFamily;
+    ii.Queue = ctx.queue;
+    ii.DescriptorPoolSize = 16;
+    ii.RenderPass = renderer_.finalRenderPass();
+    ii.MinImageCount = 2;
+    ii.ImageCount = std::max(2u, outputImageCount);
+    ii.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+    if (!ImGui_ImplVulkan_Init(&ii)) return false;
+    imguiReady_ = true;
+    return true;
+}
+
+void App::shutdown() {
+    if (!ctx_) return;
+    vkDeviceWaitIdle(ctx_->device);
+    if (imguiReady_) {
+        ImGui_ImplVulkan_Shutdown();
+        ImGui::DestroyContext();
+        imguiReady_ = false;
+    }
+    renderer_.shutdown();
+    ctx_ = nullptr;
+}
+
+void App::applyPreset(int p) {
+    qualityPreset_ = p;
+    switch (p) {
+        case 0: settings.renderScale = 0.5f; settings.shadowResolution = 1024; settings.shadowSamples = 8; settings.skySteps = 12; break;
+        case 1: settings.renderScale = 0.7f; settings.shadowResolution = 2048; settings.shadowSamples = 12; settings.skySteps = 16; break;
+        case 2: settings.renderScale = 0.85f; settings.shadowResolution = 2048; settings.shadowSamples = 16; settings.skySteps = 20; break;
+        default: settings.renderScale = 1.0f; settings.shadowResolution = 4096; settings.shadowSamples = 16; settings.skySteps = 24; break;
+    }
+    if (logicalW_) renderer_.resize(logicalW_, logicalH_, settings.renderScale);
+}
+
+void App::setOutputs(const std::vector<VkImageView>& views, uint32_t physW, uint32_t physH, int transform) {
+    physW_ = physW;
+    physH_ = physH;
+    transform_ = transform;
+    bool swap = transform == 1 || transform == 3;
+    logicalW_ = swap ? physH : physW;
+    logicalH_ = swap ? physW : physH;
+    renderer_.resize(logicalW_, logicalH_, settings.renderScale);
+    renderer_.setOutputs(views, physW, physH, transform);
+    if (imguiReady_) ImGui_ImplVulkan_SetMinImageCount(2);
+}
+
+void App::layout() {
+    float s = uiScale_;
+    float m = 24.0f * s;
+    stickR_ = std::min(logicalW_, logicalH_) * 0.15f + 10.0f * s;
+    stickCx_ = m + stickR_ + 10 * s;
+    stickCy_ = logicalH_ - m - stickR_;
+    gearR_ = 26.0f * s;
+    gearX_ = logicalW_ - m - gearR_;
+    gearY_ = m + gearR_;
+    speedBtns_.clear();
+    float bw = 52.0f * s, bh = 36.0f * s, gap = 6.0f * s;
+    float total = kSpeedCount * bw + (kSpeedCount - 1) * gap;
+    float x0 = std::max(m, stickCx_ - total * 0.5f);
+    float y = stickCy_ - stickR_ - 16.0f * s - bh;
+    for (int i = 0; i < kSpeedCount; ++i) speedBtns_.push_back({x0 + i * (bw + gap), y, bw, bh});
+}
+
+void App::touchDown(int id, float x, float y) {
+    Touch t;
+    t.id = id;
+    t.x = t.sx = x;
+    t.y = t.sy = y;
+    ImGuiIO& io = ImGui::GetIO();
+    const float* r = settingsRect_;
+    if (settingsOpen && x >= r[0] && y >= r[1] && x <= r[0] + r[2] && y <= r[1] + r[3]) {
+        t.role = 3;
+        io.AddMousePosEvent(x, y);
+        io.AddMouseButtonEvent(0, true);
+    } else if (std::hypot(x - gearX_, y - gearY_) < gearR_ * 1.6f) {
+        settingsOpen = !settingsOpen;
+        t.role = 0;
+    } else {
+        t.role = 0;
+        for (int i = 0; i < int(speedBtns_.size()); ++i) {
+            const Btn& b = speedBtns_[i];
+            if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) { speedIndex_ = i; t.role = -1; }
+        }
+        if (t.role == 0) t.role = (x < logicalW_ * 0.45f && y > logicalH_ * 0.35f) ? 1 : 2;
+    }
+    touches_.push_back(t);
+}
+
+void App::touchMove(int id, float x, float y) {
+    for (Touch& t : touches_) {
+        if (t.id != id) continue;
+        float dx = x - t.x, dy = y - t.y;
+        t.x = x;
+        t.y = y;
+        if (t.role == 2) mouseLook(dx, dy);
+        if (t.role == 3) {
+            ImGuiIO& io = ImGui::GetIO();
+            io.AddMousePosEvent(x, y);
+            // Drag-to-scroll inside the panel when not dragging a widget.
+            if (!ImGui::IsAnyItemActive()) io.AddMouseWheelEvent(0.0f, dy / (28.0f * uiScale_));
+        }
+    }
+}
+
+void App::touchUp(int id) {
+    for (size_t i = 0; i < touches_.size(); ++i) {
+        if (touches_[i].id != id) continue;
+        if (touches_[i].role == 3) ImGui::GetIO().AddMouseButtonEvent(0, false);
+        touches_.erase(touches_.begin() + long(i));
+        return;
+    }
+}
+
+void App::mouseLook(float dx, float dy) {
+    float k = 0.0042f / std::max(uiScale_ * 0.6f, 1.0f);
+    camera.yaw -= dx * k;
+    camera.pitch = clampf(camera.pitch - dy * k, -1.5f, 1.5f);
+}
+
+void App::mouseWheel(float d) { ImGui::GetIO().AddMouseWheelEvent(0.0f, d); }
+
+void App::updateCamera(float dt) {
+    stickX_ = stickY_ = 0;
+    for (const Touch& t : touches_)
+        if (t.role == 1) {
+            float dx = (t.x - stickCx_) / stickR_, dy = (t.y - stickCy_) / stickR_;
+            float l = std::hypot(dx, dy);
+            if (l > 1) { dx /= l; dy /= l; }
+            stickX_ = dx;
+            stickY_ = dy;
+        }
+    float fwd = -stickY_ + keyMove_.z, right = stickX_ + keyMove_.x, up = keyMove_.y;
+    float mag = std::min(1.0f, std::hypot(fwd, right));
+    // Fine control near the centre: speed grows with the 1.6 power of the deflection.
+    float gain = mag > 0 ? std::pow(mag, 1.6f) / mag : 0.0f;
+    float speed = kWalk * kSpeeds[speedIndex_];
+    vec3 f = camera.forward();
+    vec3 r = normalize(cross(f, vec3(0, 1, 0)));
+    camera.pos += (f * fwd + r * right) * (gain * speed * dt) + vec3(0, 1, 0) * (up * speed * dt);
+}
+
+void App::drawOverlay() {
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    float s = uiScale_;
+    // Stick
+    dl->AddCircleFilled(ImVec2(stickCx_, stickCy_), stickR_, IM_COL32(255, 255, 255, 28), 64);
+    dl->AddCircle(ImVec2(stickCx_, stickCy_), stickR_, IM_COL32(255, 255, 255, 90), 64, 2.0f * s);
+    float kx = stickCx_ + stickX_ * stickR_, ky = stickCy_ + stickY_ * stickR_;
+    dl->AddCircleFilled(ImVec2(kx, ky), stickR_ * 0.36f, IM_COL32(255, 255, 255, 120), 48);
+    // Speed multiplier
+    for (int i = 0; i < int(speedBtns_.size()); ++i) {
+        const Btn& b = speedBtns_[i];
+        bool sel = i == speedIndex_;
+        dl->AddRectFilled(ImVec2(b.x, b.y), ImVec2(b.x + b.w, b.y + b.h),
+                          sel ? IM_COL32(90, 150, 255, 200) : IM_COL32(20, 22, 28, 150), 8.0f * s);
+        char buf[16];
+        std::snprintf(buf, sizeof buf, "x%g", kSpeeds[i]);
+        ImVec2 ts = ImGui::CalcTextSize(buf);
+        dl->AddText(ImVec2(b.x + (b.w - ts.x) * 0.5f, b.y + (b.h - ts.y) * 0.5f), IM_COL32(255, 255, 255, 230), buf);
+    }
+    // Gear
+    ImU32 gc = settingsOpen ? IM_COL32(90, 150, 255, 230) : IM_COL32(255, 255, 255, 200);
+    dl->AddCircleFilled(ImVec2(gearX_, gearY_), gearR_, IM_COL32(20, 22, 28, 150), 48);
+    for (int i = 0; i < 8; ++i) {
+        float a = i * kPi / 4;
+        ImVec2 p0(gearX_ + std::cos(a) * gearR_ * 0.45f, gearY_ + std::sin(a) * gearR_ * 0.45f);
+        ImVec2 p1(gearX_ + std::cos(a) * gearR_ * 0.78f, gearY_ + std::sin(a) * gearR_ * 0.78f);
+        dl->AddLine(p0, p1, gc, 4.0f * s);
+    }
+    dl->AddCircle(ImVec2(gearX_, gearY_), gearR_ * 0.5f, gc, 32, 3.0f * s);
+    dl->AddCircleFilled(ImVec2(gearX_, gearY_), gearR_ * 0.2f, gc, 24);
+    // HUD
+    if (g_showHud) {
+        const FrameStats& st = renderer_.stats();
+        int hh = int(settings.timeOfDayHours), mm = int((settings.timeOfDayHours - hh) * 60), ss = int(((settings.timeOfDayHours - hh) * 60 - mm) * 60);
+        char buf[160];
+        std::snprintf(buf, sizeof buf, "%.0f %s  %.1f ms   %02d:%02d:%02d   sun %.1f deg", fpsSmoothed_, tr("fps"), frameMs_, hh, mm,
+                      ss, st.sunElevationDeg);
+        dl->AddText(ImVec2(16 * s, 12 * s), IM_COL32(255, 255, 255, 200), buf);
+    }
+}
+
+void App::drawSettings() {
+    if (!settingsOpen) {
+        settingsRect_[2] = settingsRect_[3] = 0;
+        return;
+    }
+    float s = uiScale_;
+    float w = std::min(logicalW_ * 0.55f, 640.0f * s);
+    float h = logicalH_ - 2 * (24 * s + gearR_ * 2) + gearR_ * 2;
+    ImGui::SetNextWindowPos(ImVec2(logicalW_ - w - 24 * s, 24 * s + gearR_ * 2 + 12 * s));
+    ImGui::SetNextWindowSize(ImVec2(w, h));
+    ImGui::Begin(tr("settings"), &settingsOpen, ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse);
+    ImVec2 p = ImGui::GetWindowPos(), sz = ImGui::GetWindowSize();
+    settingsRect_[0] = p.x; settingsRect_[1] = p.y; settingsRect_[2] = sz.x; settingsRect_[3] = sz.y;
+
+    // Language toggle always on top.
+    ImGui::TextUnformatted(tr("language"));
+    ImGui::SameLine();
+    if (ImGui::RadioButton("English", lang == Lang::En)) lang = Lang::En;
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Русский", lang == Lang::Ru)) lang = Lang::Ru;
+
+    ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * 0.48f);
+    if (ImGui::BeginTabBar("tabs", ImGuiTabBarFlags_FittingPolicyScroll)) {
+        if (ImGui::BeginTabItem(tr("graphics"))) {
+            const char* presets[4] = {tr("low"), tr("medium"), tr("high"), tr("ultra")};
+            int p2 = qualityPreset_;
+            if (ImGui::Combo(tr("preset"), &p2, presets, 4)) applyPreset(p2);
+            if (ImGui::SliderFloat(tr("renderScale"), &settings.renderScale, 0.4f, 1.0f, "%.2f")) {
+                renderer_.resize(logicalW_, logicalH_, settings.renderScale);
+            }
+            ImGui::Checkbox(tr("shadows"), &settings.shadows);
+            int resIdx = settings.shadowResolution >= 4096 ? 2 : settings.shadowResolution >= 2048 ? 1 : 0;
+            const char* res[3] = {"1024", "2048", "4096"};
+            if (ImGui::Combo(tr("shadowRes"), &resIdx, res, 3)) settings.shadowResolution = 1024 << resIdx;
+            ImGui::SliderInt(tr("shadowSamples"), &settings.shadowSamples, 4, 16);
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem(tr("time"))) {
+            float tod = float(settings.timeOfDayHours);
+            int hh = int(tod), mm = int((tod - hh) * 60), ss = int(((tod - hh) * 60 - mm) * 60 + 0.5f) % 60;
+            char fmt[32];
+            std::snprintf(fmt, sizeof fmt, "%02d:%02d:%02d", hh, mm, ss);
+            if (ImGui::SliderFloat(tr("timeOfDay"), &tod, 0.0f, 23.9997f, fmt)) settings.timeOfDayHours = tod;
+            const double steps[6] = {-1.0, -1.0 / 60, -1.0 / 3600, 1.0 / 3600, 1.0 / 60, 1.0};
+            const char* labels[6] = {"-1h", "-1m", "-1s", "+1s", "+1m", "+1h"};
+            for (int i = 0; i < 6; ++i) {
+                if (i) ImGui::SameLine();
+                if (ImGui::Button(labels[i])) settings.timeOfDayHours = std::fmod(settings.timeOfDayHours + steps[i] + 24.0, 24.0);
+            }
+            const char* flows[4] = {tr("stopped"), "x60", "x600", "x3600"};
+            ImGui::Combo(tr("timeFlow"), &timeSpeedIndex_, flows, 4);
+            ImGui::SliderFloat(tr("dayOfYear"), &settings.dayOfYear, 1.0f, 365.0f, "%.0f");
+            ImGui::SliderFloat(tr("latitude"), &settings.latitude, -66.0f, 66.0f, "%.2f");
+            const char* lampModes[3] = {tr("auto"), tr("on"), tr("off")};
+            ImGui::Combo(tr("lamp"), &settings.lampMode, lampModes, 3);
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem(tr("camera"))) {
+            const char* modes[2] = {tr("auto"), tr("manual")};
+            ImGui::Combo(tr("exposure"), &settings.exposureMode, modes, 2);
+            ImGui::SliderFloat(tr("ev"), &settings.manualEV100, -2.0f, 16.0f, "%.1f");
+            ImGui::SliderFloat(tr("evComp"), &settings.evCompensation, -4.0f, 4.0f, "%.1f");
+            float fov = camera.fovY / kDegToRad;
+            if (ImGui::SliderFloat(tr("fov"), &fov, 30.0f, 100.0f, "%.0f")) camera.fovY = fov * kDegToRad;
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem(tr("color"))) {
+            ImGui::SliderFloat(tr("saturation"), &settings.saturation, 0.0f, 2.0f, "%.2f");
+            ImGui::SliderFloat(tr("contrast"), &settings.contrast, 0.5f, 1.5f, "%.2f");
+            ImGui::SliderFloat(tr("dither"), &settings.dither, 0.0f, 2.0f, "%.1f");
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem(tr("air"))) {
+            static float pending = -1;
+            if (pending < 0) pending = settings.aerosol;
+            ImGui::SliderFloat(tr("aerosol"), &pending, 1.0f, 60.0f, "%.1f");
+            if (ImGui::IsItemDeactivatedAfterEdit()) settings.aerosol = pending;
+            ImGui::TextWrapped("%s", tr("aerosolNote"));
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem(tr("optimizer"))) {
+            ImGui::TextWrapped("%s", tr("optNote"));
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem(tr("info"))) {
+            const FrameStats& st = renderer_.stats();
+            ImGui::Text("%s: %.1f", tr("fps"), fpsSmoothed_);
+            ImGui::Text("%s: %.2f ms", tr("frame"), frameMs_);
+            ImGui::TextWrapped("%s: %s", tr("gpu"), gpuName.c_str());
+            ImGui::Text("%s: %u x %u", tr("resolution"), unsigned(logicalW_ * settings.renderScale), unsigned(logicalH_ * settings.renderScale));
+            ImGui::Text("%s: %.1f deg", tr("sunElev"), st.sunElevationDeg);
+            ImGui::Text("%s: %.0f lx", tr("indirect"), st.interiorIndirectLux);
+            ImGui::Checkbox(tr("hud"), &g_showHud);
+            ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
+    }
+    ImGui::PopItemWidth();
+    ImGui::End();
+}
+
+void App::rotateDrawData(ImDrawData* dd) {
+    if (transform_ == 0) return;
+    const float LW = float(logicalW_), LH = float(logicalH_);
+    auto tx = [&](float x, float y, float& ox, float& oy) {
+        switch (transform_) {
+            case 1: ox = LH - y; oy = x; break;          // 90 deg clockwise
+            case 2: ox = LW - x; oy = LH - y; break;     // 180
+            default: ox = y; oy = LW - x; break;         // 270
+        }
+    };
+    for (ImDrawList* l : dd->CmdLists) {
+        for (ImDrawVert& v : l->VtxBuffer) {
+            float ox, oy;
+            tx(v.pos.x, v.pos.y, ox, oy);
+            v.pos = ImVec2(ox, oy);
+        }
+        for (ImDrawCmd& c : l->CmdBuffer) {
+            float ax, ay, bx, by;
+            tx(c.ClipRect.x, c.ClipRect.y, ax, ay);
+            tx(c.ClipRect.z, c.ClipRect.w, bx, by);
+            c.ClipRect = ImVec4(std::min(ax, bx), std::min(ay, by), std::max(ax, bx), std::max(ay, by));
+        }
+    }
+    dd->DisplayPos = ImVec2(0, 0);
+    dd->DisplaySize = ImVec2(float(physW_), float(physH_));
+}
+
+void App::frame(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIndex, float dt) {
+    dt = std::clamp(dt, 0.0f, 0.25f);
+    if (dt > 0) {
+        float fps = 1.0f / dt;
+        fpsSmoothed_ = fpsSmoothed_ <= 0 ? fps : fpsSmoothed_ + (fps - fpsSmoothed_) * 0.05f;
+        frameMs_ = frameMs_ <= 0 ? dt * 1000 : frameMs_ + (dt * 1000 - frameMs_) * 0.05f;
+    }
+    settings.timeOfDayHours = std::fmod(settings.timeOfDayHours + dt * kTimeSpeeds[timeSpeedIndex_] / 3600.0, 24.0);
+    layout();
+    updateCamera(dt);
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(float(logicalW_), float(logicalH_));
+    io.DisplayFramebufferScale = ImVec2(1, 1);
+    io.DeltaTime = dt > 0 ? dt : 1.0f / 60.0f;
+    ImGui_ImplVulkan_NewFrame();
+    ImGui::NewFrame();
+    drawOverlay();
+    drawSettings();
+    ImGui::Render();
+    ImDrawData* dd = ImGui::GetDrawData();
+    rotateDrawData(dd);
+    renderer_.record(cmd, frameSlot, outputIndex, camera, settings, dt,
+                     [dd](VkCommandBuffer c) { ImGui_ImplVulkan_RenderDrawData(dd, c); });
+}
+
+}  // namespace showcase

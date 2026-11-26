@@ -1,0 +1,50 @@
+// Shared declarations. Must match d3graphics/src/frame_data.h (std140, vec4 only).
+#ifndef D3_COMMON_GLSL
+#define D3_COMMON_GLSL
+
+#define PI 3.14159265358979323846
+
+layout(std140, set = 0, binding = 0) uniform Frame {
+    mat4 viewProj;
+    mat4 invViewProj;
+    mat4 view;
+    mat4 shadowViewProj;
+    vec4 camPos;            // xyz camera, w time (s)
+    vec4 sunDir;            // xyz to sun, w angular radius (rad)
+    vec4 sunIlluminance;    // rgb lux on a surface facing the sun at the camera altitude, w unused
+    vec4 ambientCube[6];    // rgb exterior irradiance (lux) for +X -X +Y -Y +Z -Z normals
+    vec4 windowMin;         // xyz inner opening min, w glass transmittance for the sun
+    vec4 windowMax;         // xyz inner opening max, w glass transmittance diffuse
+    vec4 windowRadiance;    // rgb mean radiance through the opening (cd/m2), w enabled
+    vec4 roomMin;           // xyz interior min
+    vec4 roomMax;           // xyz interior max
+    vec4 indirect;          // rgb interior interreflected illuminance (lux), w unused
+    vec4 lampPos;           // xyz, w radius (m)
+    vec4 lampIntensity;     // rgb luminous intensity (cd), w on
+    vec4 shadowParams;      // x texel (m), y depth range (m), z search radius (texels), w samples
+    vec4 shadowExtra;       // x normal bias (texels), y depth bias, z enabled, w unused
+    vec4 screen;            // w, h, 1/w, 1/h of the render target
+    vec4 exposureCtl;       // x manual EV100, y mode (0 auto, 1 manual), z EV comp, w dt
+    vec4 post;              // x saturation, y contrast, z dither, w output transform
+    vec4 atmo0;             // groundR, topR, rayleighH, mieH
+    vec4 atmoRayleigh;      // rgb scattering, w mieG
+    vec4 atmoMie;           // x scattering, y extinction, z aerosol, w sun TOA illuminance
+    vec4 atmoOzone;         // rgb absorption, w center
+    vec4 atmo1;             // x ozone half width, y ground albedo, z camera altitude, w unused
+    vec4 nightSky;          // rgb radiance floor at night (cd/m2)
+} F;
+
+layout(std430, set = 0, binding = 4) buffer Exposure {
+    float ev100;
+    float exposure;   // multiply radiance by this before writing HDR (pre-exposure)
+    float avgLum;
+    float pad;
+} E;
+
+float sq(float x) { return x * x; }
+float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+
+// Interleaved gradient noise (Jimenez 2014)
+float ign(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
+
+#endif

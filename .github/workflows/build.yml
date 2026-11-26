@@ -1,0 +1,71 @@
+name: build
+
+on:
+  push:
+    branches: [main, master, "ccr-*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  desktop:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq glslang-tools libvulkan-dev libglfw3-dev mesa-vulkan-drivers
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j4
+      - name: Tests
+        run: ctest --test-dir build --output-on-failure
+      - name: Headless render (software Vulkan)
+        run: |
+          export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
+          ./build/d3_showcase --headless room.png --size 1280x720 --frames 40
+          ./build/d3_showcase --headless room-sunpatch.png --size 1280x720 --frames 40 --cam 1.2,1.5,3.1,140,-12
+          ./build/d3_showcase --headless room-settings-ru.png --size 2340x1080 --ui-scale 2.2 --settings --ru --frames 10
+      - uses: actions/upload-artifact@v4
+        with:
+          name: renders
+          path: "*.png"
+
+  android:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shader compiler
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq glslang-tools
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Build APK
+        working-directory: apps/showcase/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon --stacktrace \
+            -Pd3.ndkVersion=$(basename "$ANDROID_NDK_LATEST_HOME") \
+            -Pd3.versionCode=${{ github.run_number }}
+          cp app/build/outputs/apk/release/app-release.apk $GITHUB_WORKSPACE/D3Graphics-showcase.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: D3Graphics-showcase.apk
+      - name: Publish as the "showcase-latest" pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete showcase-latest --yes --cleanup-tag || true
+          gh release create showcase-latest D3Graphics-showcase.apk \
+            --prerelease --target "$GITHUB_SHA" \
+            --title "D3Graphics showcase - latest build" \
+            --notes "Build ${{ github.run_number }} from ${GITHUB_SHA::7} on ${GITHUB_REF_NAME}. Android 9+, arm64, Vulkan 1.1."
