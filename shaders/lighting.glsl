@@ -149,7 +149,7 @@ vec3 ambientCube(vec3 n) {
 vec3 skyLut(vec3 d) { return textureLod(uSkyLut, skyLutUv(d), 0.0).rgb * 1000.0 + F.nightSky.rgb; }
 
 // Full shading in absolute units (cd/m2). Caller applies pre-exposure.
-vec3 shade(Surface s, vec2 pixel) {
+vec3 shade(Surface s, vec2 pixel, float ao) {
     vec3 col = s.emission;
     bool inside = insideRoom(s.P);
     float NoV = max(dot(s.N, s.V), 1e-4);
@@ -175,15 +175,15 @@ vec3 shade(Surface s, vec2 pixel) {
             float ff = polygonIrradianceFactor(s.P, s.N, vec3(a.x, a.y, a.z), vec3(b.x, a.y, a.z),
                                                vec3(b.x, b.y, a.z), vec3(a.x, b.y, a.z));
             vec3 Ew = F.windowRadiance.rgb * F.windowMax.w * ff;
-            col += diffAlb / PI * Ew;
+            col += diffAlb / PI * Ew * mix(1.0, ao, 0.6);
         }
         // Interreflected light: uniform estimate from the split-flux method.
-        col += diffAlb / PI * F.indirect.rgb + specAmb * F.indirect.rgb / PI;
+        col += (diffAlb / PI * F.indirect.rgb + specAmb * F.indirect.rgb / PI) * ao;
     } else {
-        col += diffAlb / PI * ambientCube(s.N);
+        col += diffAlb / PI * ambientCube(s.N) * ao;
         vec3 R = reflect(-s.V, s.N);
         R.y = max(R.y, 0.01);
-        col += specAmb * skyLut(normalize(R));
+        col += specAmb * skyLut(normalize(R)) * ao;
     }
 
     // Lamp: sphere light, representative-point widening of the lobe (Karis 2013).

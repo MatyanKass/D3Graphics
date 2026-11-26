@@ -32,6 +32,7 @@ layout(std140, set = 0, binding = 0) uniform Frame {
     vec4 atmoOzone;         // rgb absorption, w center
     vec4 atmo1;             // x ozone half width, y ground albedo, z camera altitude, w unused
     vec4 nightSky;          // rgb radiance floor at night (cd/m2)
+    vec4 aoParams;          // x radius (m), y power, z enabled, w samples
 } F;
 
 layout(std430, set = 0, binding = 4) buffer Exposure {

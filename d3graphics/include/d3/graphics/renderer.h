@@ -29,6 +29,10 @@ struct RenderSettings {
     int shadowSamples = 12;       // PCF taps (<= 16)
     bool shadows = true;
     int skySteps = 20;
+    bool ao = true;               // screen-space ambient occlusion
+    float aoRadius = 0.3f;       // metres
+    float aoPower = 1.0f;
+    int aoSamples = 10;
     // Camera / grading
     int exposureMode = 0;         // 0 auto, 1 manual
     float manualEV100 = 10.0f;
@@ -92,7 +96,13 @@ private:
     Buffer exposure_;
 
     // Images
-    Image shadow_, skyLut_, multiScatter_, hdr_, depth_;
+    Image shadow_, skyLut_, multiScatter_, hdr_, depth_, ao_;
+    uint32_t aoW_ = 0, aoH_ = 0;
+    VkRenderPass prepass_ = VK_NULL_HANDLE, aoPass_ = VK_NULL_HANDLE;
+    VkFramebuffer prepassFb_ = VK_NULL_HANDLE, aoFb_ = VK_NULL_HANDLE;
+    VkPipeline prepassPipe_ = VK_NULL_HANDLE, aoPipe_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout screenLayout_ = VK_NULL_HANDLE;
+    VkDescriptorSet screenSet_ = VK_NULL_HANDLE;
     int shadowRes_ = 0;
     uint32_t logicalW_ = 0, logicalH_ = 0, renderW_ = 0, renderH_ = 0;
     uint32_t physW_ = 0, physH_ = 0;

@@ -1,0 +1,53 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Screen-space ambient occlusion at half resolution (Alchemy AO, McGuire et al. 2011):
+// A = max(0, 1 - 2*sigma/k * sum(max(0, v.n - beta*z) / (v.v + eps)))^kappa.
+// Normals come from depth derivatives; the result multiplies only indirect light.
+#include "common.glsl"
+
+layout(location = 0) in vec2 vUv;
+layout(location = 0) out vec4 outAo;
+layout(set = 1, binding = 0) uniform sampler2D uDepth;
+
+// Reconstruct at the centre of the depth texel actually read, otherwise slanted
+// planes get a position error that looks like occlusion (stripes on walls).
+vec3 viewPos(vec2 uv) {
+    vec2 sz = vec2(textureSize(uDepth, 0));
+    uv = (floor(uv * sz) + 0.5) / sz;
+    float d = textureLod(uDepth, uv, 0.0).r;
+    vec4 w = F.invViewProj * vec4(uv * 2.0 - 1.0, d, 1.0);
+    return w.xyz / w.w;
+}
+
+void main() {
+    float d0 = textureLod(uDepth, vUv, 0.0).r;
+    if (d0 <= 0.0 || F.aoParams.z < 0.5) { outAo = vec4(1.0); return; }
+    vec3 P = viewPos(vUv);
+    vec3 N = normalize(cross(dFdx(P), dFdy(P)));
+    vec3 toCam = F.camPos.xyz - P;
+    if (dot(N, toCam) < 0.0) N = -N;
+    float dist = length(toCam);
+
+    float radius = F.aoParams.x;                       // metres
+    // Project the world radius to UV: focal length from the projection matrix.
+    float focal = abs(F.viewProj[1][1]) * 0.5;
+    float rUv = clamp(radius * focal / max(dist, 0.05), 0.002, 0.15);
+    int n = int(F.aoParams.w);
+    float ang = ign(gl_FragCoord.xy) * 6.2831853;
+    float sum = 0.0;
+    for (int i = 0; i < 16; ++i) {
+        if (i >= n) break;
+        float t = (float(i) + 0.5) / float(n);
+        float a = ang + float(i) * 2.39996323;          // golden angle spiral
+        vec2 off = vec2(cos(a), sin(a)) * sqrt(t) * rUv;
+        off.x *= F.screen.y * F.screen.z;               // aspect
+        vec3 S = viewPos(vUv + off);
+        vec3 v = S - P;
+        float vv = dot(v, v);
+        float fall = max(0.0, 1.0 - vv / (radius * radius * 4.0));
+        sum += max(0.0, dot(v, N) - 0.002 * dist) / (vv + 1e-3) * fall;
+    }
+    float A = max(0.0, 1.0 - 2.0 * 0.5 / float(n) * sum * radius);
+    A = pow(A, F.aoParams.y);
+    outAo = vec4(A);
+}

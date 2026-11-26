@@ -16,6 +16,7 @@ layout(location = 0) out vec3 vWorld;
 layout(location = 1) out vec3 vNormal;
 layout(location = 2) out vec2 vUv;
 layout(location = 3) flat out uint vMaterial;
+invariant gl_Position;
 
 void main() {
     vec4 w = pc.model * vec4(inPos, 1.0);

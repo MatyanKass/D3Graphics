@@ -41,6 +41,10 @@ const TrEntry kTr[] = {
     {"shadowRes", "Shadow map size", "Размер карты теней"},
     {"shadowSamples", "Shadow filter samples", "Выборок фильтра теней"},
     {"skySteps", "Sky integration steps", "Шагов расчёта неба"},
+    {"ao", "Ambient occlusion (corners, contacts)", "Затенение в углах и контактах (AO)"},
+    {"aoRadius", "AO radius", "Радиус AO"},
+    {"aoPower", "AO strength", "Сила AO"},
+    {"aoSamples", "AO samples", "Выборок AO"},
     {"optNote", "Level-of-detail streaming, culling and the close-up detail radius arrive in the next versions. "
                 "This tab will control them.",
      "Подгрузка детализации, отсечение невидимого и радиус детализации вблизи появятся в следующих версиях. "
@@ -152,10 +156,10 @@ void App::shutdown() {
 void App::applyPreset(int p) {
     qualityPreset_ = p;
     switch (p) {
-        case 0: settings.renderScale = 0.5f; settings.shadowResolution = 1024; settings.shadowSamples = 8; settings.skySteps = 12; break;
-        case 1: settings.renderScale = 0.7f; settings.shadowResolution = 2048; settings.shadowSamples = 12; settings.skySteps = 16; break;
-        case 2: settings.renderScale = 0.85f; settings.shadowResolution = 2048; settings.shadowSamples = 16; settings.skySteps = 20; break;
-        default: settings.renderScale = 1.0f; settings.shadowResolution = 4096; settings.shadowSamples = 16; settings.skySteps = 24; break;
+        case 0: settings.renderScale = 0.5f; settings.shadowResolution = 1024; settings.shadowSamples = 8; settings.skySteps = 12; settings.ao = false; break;
+        case 1: settings.renderScale = 0.7f; settings.shadowResolution = 2048; settings.shadowSamples = 12; settings.skySteps = 16; settings.ao = true; settings.aoSamples = 8; break;
+        case 2: settings.renderScale = 0.85f; settings.shadowResolution = 2048; settings.shadowSamples = 16; settings.skySteps = 20; settings.ao = true; settings.aoSamples = 12; break;
+        default: settings.renderScale = 1.0f; settings.shadowResolution = 4096; settings.shadowSamples = 16; settings.skySteps = 24; settings.ao = true; settings.aoSamples = 16; break;
     }
     if (logicalW_) renderer_.resize(logicalW_, logicalH_, settings.renderScale);
 }
@@ -343,6 +347,10 @@ void App::drawSettings() {
             const char* res[3] = {"1024", "2048", "4096"};
             if (ImGui::Combo(tr("shadowRes"), &resIdx, res, 3)) settings.shadowResolution = 1024 << resIdx;
             ImGui::SliderInt(tr("shadowSamples"), &settings.shadowSamples, 4, 16);
+            ImGui::Checkbox(tr("ao"), &settings.ao);
+            ImGui::SliderFloat(tr("aoRadius"), &settings.aoRadius, 0.05f, 1.0f, "%.2f m");
+            ImGui::SliderFloat(tr("aoPower"), &settings.aoPower, 0.5f, 3.0f, "%.2f");
+            ImGui::SliderInt(tr("aoSamples"), &settings.aoSamples, 4, 16);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem(tr("time"))) {
