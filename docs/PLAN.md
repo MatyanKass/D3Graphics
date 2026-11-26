@@ -18,7 +18,7 @@ Markers, same discipline as FythOS docs:
 | Date | State |
 |---|---|
 | 2026-11-26 | Plan written. No engine code yet. Decisions D1–D8 proposed, not all confirmed. |
-| 2026-11-26 (late) | **v0.1 code**: d3core (math, sun, atmosphere + multi-scattering, tests pass), d3graphics Vulkan renderer (sky LUT, PCSS sun shadows with physical penumbra, window polygon light, split-flux interreflection, SSAO, glass pane Fresnel, auto exposure, AgX, pre-rotation), showcase app (room, stick, speed multiplier, look drag, settings EN/RU), desktop + headless runner, Android project. Verified on lavapipe with validation layers: 0 errors. **APK not built yet**: GitHub-hosted Actions fail in 2 s for every private repo of the account (same in YudUi), and the container cannot reach dl.google.com (owner declined adding it). |
+| 2026-11-26 (late) | **v0.1 code**: d3core (math, sun, atmosphere + multi-scattering, tests pass), d3graphics Vulkan renderer (sky LUT, PCSS sun shadows with physical penumbra, window polygon light, split-flux interreflection, SSAO, glass pane Fresnel, auto exposure, AgX, pre-rotation), showcase app (room, stick, speed multiplier, look drag, settings EN/RU), desktop + headless runner, Android project. Verified on lavapipe with validation layers: 0 errors. **APK not built yet**: GitHub-hosted Actions fail in 2 s for every private repo of the account (same in YudUi), and the container cannot reach dl.google.com (the approval card for adding it cannot be confirmed from the phone app; owner to allow it from a computer or in environment settings). |
 
 ---
 
@@ -429,7 +429,7 @@ earlier notes was a voice-typing error for YudUi.)
 | M3 | mostly done: physical camera/exposure, physical sky + time of day, sun shadows with physical penumbra, SSAO, AgX. Missing: area-light shadows, spot lights, sun patch as a secondary light source for indirect |
 
 Next steps for D3Graphics (in order):
-1. Get the APK built (owner's choice: fix Actions billing, make repo public, or allow dl.google.com, or build on owner's PC).
+1. Get the APK built (owner's choice: fix Actions billing, make repo public, or allow dl.google.com in the environment network settings, or build on the owner's PC).
 2. Indirect light with spatial variation: sun patch / window as secondary sources (cheap probe grid baked by the CPU path tracer M1).
 3. Glass flagship (M4): screen-space refraction with distance blur, ribbed door glass, aquarium.
 4. Seeded procedural materials and detail radius (M6).
