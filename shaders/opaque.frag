@@ -10,6 +10,7 @@ layout(location = 3) flat in uint vMaterial;
 
 layout(location = 0) out vec4 outColor;
 layout(set = 1, binding = 1) uniform sampler2D uAo;   // half resolution
+layout(set = 1, binding = 2) uniform sampler2D uGi;   // half resolution, one-bounce sun (lux)
 
 void main() {
     Surface s;
@@ -24,6 +25,21 @@ void main() {
     vec2 t = F.screen.zw * 1.5;
     float ao = 0.25 * (textureLod(uAo, uv + vec2(-t.x, -t.y), 0.0).r + textureLod(uAo, uv + vec2(t.x, -t.y), 0.0).r +
                        textureLod(uAo, uv + vec2(-t.x, t.y), 0.0).r + textureLod(uAo, uv + vec2(t.x, t.y), 0.0).r);
+    // GI is quarter resolution: 3x3 depth-aware filter while upsampling (no light
+    // bleeding across silhouettes).
+    vec2 gt = 1.0 / vec2(textureSize(uGi, 0));
+    float myDist = length(vWorld - F.camPos.xyz);
+    vec3 gi = vec3(0.0);
+    float gw = 0.0;
+    for (int y = -1; y <= 1; ++y)
+        for (int x = -1; x <= 1; ++x) {
+            vec4 g = textureLod(uGi, uv + vec2(x, y) * gt, 0.0);
+            float w = exp(-abs(g.a - myDist) / (0.03 * myDist + 0.01)) * (x == 0 && y == 0 ? 2.0 : 1.0);
+            gi += g.rgb * w;
+            gw += w;
+        }
+    gi /= max(gw, 1e-4);
     vec3 L = shade(s, gl_FragCoord.xy, ao);
+    L += (1.0 - s.metal) * s.albedo / PI * gi * F.giParams.w * mix(1.0, ao, 0.5);
     outColor = vec4(min(L * E.exposure, vec3(60000.0)), 1.0);
 }

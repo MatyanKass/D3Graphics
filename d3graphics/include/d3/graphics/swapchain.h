@@ -19,6 +19,10 @@ public:
     // Returns false when the swapchain must be recreated.
     bool acquire(uint32_t& imageIndex, VkCommandBuffer& cmd, uint32_t& slot);
     bool submitAndPresent();
+    // True when the surface rotation or size no longer matches the swapchain (Android
+    // rotates the display after the window is created; not every driver reports it as
+    // SUBOPTIMAL). Cheap enough to call once per frame.
+    bool surfaceChanged() const;
 
     VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
     VkExtent2D extent{};
@@ -30,6 +34,8 @@ public:
 private:
     Context* ctx_ = nullptr;
     VkSurfaceKHR surface_ = VK_NULL_HANDLE;
+    VkSurfaceTransformFlagBitsKHR createdTransform_ = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    VkExtent2D createdCurrentExtent_{};
     std::array<VkCommandBuffer, kFrames> cmds_{};
     std::array<VkFence, kFrames> fences_{};
     std::array<VkSemaphore, kFrames> acquired_{};

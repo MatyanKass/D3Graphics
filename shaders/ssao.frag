@@ -33,7 +33,7 @@ void main() {
     float focal = abs(F.viewProj[1][1]) * 0.5;
     float rUv = clamp(radius * focal / max(dist, 0.05), 0.002, 0.15);
     int n = int(F.aoParams.w);
-    float ang = ign(gl_FragCoord.xy) * 6.2831853;
+    float ang = ignT(gl_FragCoord.xy) * 6.2831853;
     float sum = 0.0;
     for (int i = 0; i < 16; ++i) {
         if (i >= n) break;

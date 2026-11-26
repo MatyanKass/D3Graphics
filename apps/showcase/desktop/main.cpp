@@ -43,7 +43,7 @@ struct Options {
     int transform = 0;
     int lamp = -1;
     float ev = -100;
-    bool noShadows = false;
+    bool noShadows = false, noGi = false, noTaa = false, noAo = false;
 };
 
 Options parse(int argc, char** argv) {
@@ -66,6 +66,9 @@ Options parse(int argc, char** argv) {
         else if (a == "--lamp") o.lamp = std::atoi(next());
         else if (a == "--ev") o.ev = float(std::atof(next()));
         else if (a == "--no-shadows") o.noShadows = true;
+        else if (a == "--no-gi") o.noGi = true;
+        else if (a == "--no-taa") o.noTaa = true;
+        else if (a == "--no-ao") o.noAo = true;
     }
     return o;
 }
@@ -108,6 +111,9 @@ int runHeadless(const Options& o) {
     if (o.preset >= 0) app.setPreset(o.preset);
     applyOptions(app, o);
     if (o.noShadows) app.settings.shadows = false;
+    if (o.noGi) app.settings.gi = false;
+    if (o.noTaa) app.settings.taa = false;
+    if (o.noAo) app.settings.ao = false;
     app.setOutputs({target.view}, pw, ph, o.transform);
 
     VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};

@@ -165,6 +165,8 @@ void android_main(android_app* app) {
             timeout = (e.windowReady && e.focused) ? 0 : -1;
         }
         if (!e.windowReady || !e.focused) continue;
+        // Rotation can land after the window was created: compare every frame.
+        if (!e.needRecreate && e.sc.surfaceChanged()) e.needRecreate = true;
         if (e.needRecreate) {
             vkDeviceWaitIdle(e.ctx.device);
             int w = ANativeWindow_getWidth(app->window), h = ANativeWindow_getHeight(app->window);

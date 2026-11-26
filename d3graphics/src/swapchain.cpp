@@ -36,6 +36,8 @@ bool Swapchain::create(Context& ctx, VkSurfaceKHR surface, uint32_t width, uint3
     else if (caps.currentTransform & VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR) { pre = VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR; transform = 2; }
     else if (caps.currentTransform & VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR) { pre = VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR; transform = 3; }
     if (!(caps.supportedTransforms & pre)) { pre = caps.currentTransform; transform = 0; }
+    createdTransform_ = caps.currentTransform;
+    createdCurrentExtent_ = caps.currentExtent;
 
     uint32_t count = std::max(3u, caps.minImageCount);
     if (caps.maxImageCount) count = std::min(count, caps.maxImageCount);
@@ -96,8 +98,17 @@ bool Swapchain::create(Context& ctx, VkSurfaceKHR surface, uint32_t width, uint3
         }
         syncCreated_ = true;
     }
-    logf("Swapchain %ux%u, %zu images, transform %d", extent.width, extent.height, images.size(), transform);
+    logf("Swapchain %ux%u (surface %ux%u), %zu images, transform %d (current 0x%x)", extent.width, extent.height,
+         caps.currentExtent.width, caps.currentExtent.height, images.size(), transform, unsigned(caps.currentTransform));
     return true;
+}
+
+bool Swapchain::surfaceChanged() const {
+    if (!ctx_ || !handle) return false;
+    VkSurfaceCapabilitiesKHR caps;
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(ctx_->physical, surface_, &caps) != VK_SUCCESS) return false;
+    return caps.currentTransform != createdTransform_ || caps.currentExtent.width != createdCurrentExtent_.width ||
+           caps.currentExtent.height != createdCurrentExtent_.height;
 }
 
 void Swapchain::destroy() {

@@ -33,6 +33,11 @@ layout(std140, set = 0, binding = 0) uniform Frame {
     vec4 atmo1;             // x ozone half width, y ground albedo, z camera altitude, w unused
     vec4 nightSky;          // rgb radiance floor at night (cd/m2)
     vec4 aoParams;          // x radius (m), y power, z enabled, w samples
+    mat4 prevViewProj;      // previous frame, unjittered (TAA reprojection)
+    mat4 invShadowViewProj; // light clip -> world (RSM texel positions)
+    vec4 taa;               // x,y jitter (pixels), z frame index, w 1 = reset history
+    vec4 giParams;          // x gather radius (m), y samples, z enabled, w strength
+    vec4 sunRadiance;       // rgb sun illuminance for the RSM (lux), w light-space square side (m)
 } F;
 
 layout(std430, set = 0, binding = 4) buffer Exposure {
@@ -47,5 +52,7 @@ float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
 // Interleaved gradient noise (Jimenez 2014)
 float ign(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
+// Same, animated per frame so TAA averages the pattern away.
+float ignT(vec2 p) { return ign(p + 5.588238 * mod(F.taa.z, 64.0)); }
 
 #endif

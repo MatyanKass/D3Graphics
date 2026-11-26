@@ -33,6 +33,11 @@ struct RenderSettings {
     float aoRadius = 0.3f;       // metres
     float aoPower = 1.0f;
     int aoSamples = 10;
+    bool taa = true;              // temporal anti-aliasing
+    bool gi = true;               // one-bounce sunlight from a reflective shadow map
+    float giRadius = 2.0f;        // gather radius, m
+    int giSamples = 48;
+    float giStrength = 1.0f;
     // Camera / grading
     int exposureMode = 0;         // 0 auto, 1 manual
     float manualEV100 = 10.0f;
@@ -103,6 +108,26 @@ private:
     VkPipeline prepassPipe_ = VK_NULL_HANDLE, aoPipe_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout screenLayout_ = VK_NULL_HANDLE;
     VkDescriptorSet screenSet_ = VK_NULL_HANDLE;
+    // Reflective shadow map + one-bounce gather
+    static constexpr uint32_t kRsmRes = 512;
+    Image rsmFlux_, rsmNormal_, rsmDepth_, gi_;
+    uint32_t giW_ = 0, giH_ = 0;
+    VkRenderPass rsmPass_ = VK_NULL_HANDLE, giPass_ = VK_NULL_HANDLE;
+    VkFramebuffer rsmFb_ = VK_NULL_HANDLE, giFb_ = VK_NULL_HANDLE;
+    VkPipeline rsmPipe_ = VK_NULL_HANDLE, giPipe_ = VK_NULL_HANDLE;
+    // TAA
+    Image taa_[2];
+    VkRenderPass taaPass_ = VK_NULL_HANDLE;
+    VkFramebuffer taaFb_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkPipeline taaPipe_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout taaLayout_ = VK_NULL_HANDLE;
+    VkPipelineLayout taaPipeLayout_ = VK_NULL_HANDLE;
+    VkDescriptorSet taaSets_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkDescriptorSet postSets_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    int taaCur_ = 0;
+    bool historyValid_ = false;
+    uint32_t frameIndex_ = 0;
+    mat4 prevViewProj_ = mat4::identity();
     int shadowRes_ = 0;
     uint32_t logicalW_ = 0, logicalH_ = 0, renderW_ = 0, renderH_ = 0;
     uint32_t physW_ = 0, physH_ = 0;

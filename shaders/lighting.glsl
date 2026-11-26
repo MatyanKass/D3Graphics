@@ -73,7 +73,7 @@ float sunShadow(vec3 P, vec3 N, vec2 pixel) {
     if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0))) || s.z > 1.0) return 1.0;
     float zr = s.z - F.shadowExtra.y;
     float invRes = 1.0 / float(textureSize(uShadow, 0).x);
-    float ang = ign(pixel) * 2.0 * PI;
+    float ang = ignT(pixel) * 2.0 * PI;
     mat2 rot = mat2(cos(ang), sin(ang), -sin(ang), cos(ang));
 
     // Blocker search
