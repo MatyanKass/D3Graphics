@@ -54,6 +54,12 @@ struct ModelCtx {
     uint32_t material(const Material& m);
     // Emits the builder content as one draw (transformed by `placement`) and clears it.
     void emit(uint32_t material, bool twoSided = false, bool castsShadow = true, DrawKind kind = DrawKind::Opaque);
+    // Adds a pile surface (real strands near the camera). `p.placement` is in model space
+    // and gets the model placement applied.
+    void pile(d3::gfx::PileSurface p) {
+        p.placement = placement * p.placement;
+        scene.piles.push_back(p);
+    }
     // Procedural texture (see Scene::addTexture). Names are global: prefix them too.
     int texture(const std::string& name, const std::function<vec4(float u, float v)>& albedoRough,
                 const std::function<float(float u, float v)>& height = nullptr, float bump = 1.0f) {

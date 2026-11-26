@@ -38,6 +38,9 @@ struct RenderSettings {
     float giRadius = 2.0f;        // gather radius, m
     int giSamples = 48;
     float giStrength = 1.0f;
+    bool pileDetail = true;       // real strands on rugs near the camera
+    float pileRadius = 1.0f;      // detail radius, m
+    float pileDensity = 1.0f;     // strand density multiplier
     // Camera / grading
     int exposureMode = 0;         // 0 auto, 1 manual
     float manualEV100 = 10.0f;
@@ -135,6 +138,8 @@ private:
     VmaAllocation texAlloc_[2] = {nullptr, nullptr};
     VkSampler texSampler_ = VK_NULL_HANDLE;
     VkPipeline opaque2Pipe_ = VK_NULL_HANDLE, prepass2Pipe_ = VK_NULL_HANDLE;
+    VkPipeline strandPrepassPipe_ = VK_NULL_HANDLE, strandPipe_ = VK_NULL_HANDLE;
+    std::array<Buffer, kFramesInFlight> pileBuf_{};
     void createTextureArrays();
     bool historyValid_ = false;
     uint32_t frameIndex_ = 0;

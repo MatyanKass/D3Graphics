@@ -17,6 +17,8 @@
 #include "spv/rsm_frag.h"
 #include "spv/gi_frag.h"
 #include "spv/taa_frag.h"
+#include "spv/strand_vert.h"
+#include "spv/strand_frag.h"
 
 namespace d3::gfx {
 
@@ -48,6 +50,14 @@ struct ExposureState {
 };
 
 constexpr uint32_t kSkyLutW = 192, kSkyLutH = 108;
+
+// Matches `Pile` in shaders/pile.glsl.
+struct PileGPU {
+    mat4 toWorld, toLocal;
+    vec4 size, strand, uvU, uvV, info;
+};
+constexpr uint32_t kMaxPiles = 8;
+constexpr float kPileCell = 0.03f;
 
 VkRenderPass makePass(VkDevice dev, VkFormat color, VkImageLayout colorFinal, VkFormat depth, VkImageLayout depthFinal,
                       bool depthStore) {
@@ -380,6 +390,7 @@ void Renderer::createStaticResources() {
         std::memcpy(static_cast<char*>(materials_.mapped) + i * sizeof(MaterialGPU), &g, sizeof g);
     }
     for (auto& u : ubo_) u = ctx_->createBuffer(sizeof(FrameUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
+    for (auto& pb : pileBuf_) pb = ctx_->createBuffer(sizeof(PileGPU) * kMaxPiles, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
     exposure_ = ctx_->createBuffer(sizeof(ExposureState), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
     ExposureState es{1000.0f, 1.0f / (1.2f * 1024.0f), 0, 0};
     ctx_->uploadBuffer(exposure_, &es, sizeof es);
@@ -413,7 +424,7 @@ void Renderer::createStaticResources() {
     skyLutFb_ = makeFb(dev, skyLutPass_, {skyLut_.view}, kSkyLutW, kSkyLutH);
 
     // Descriptor layouts
-    VkDescriptorSetLayoutBinding g[8] = {
+    VkDescriptorSetLayoutBinding g[9] = {
         {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_ALL, nullptr},
         {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
@@ -422,9 +433,10 @@ void Renderer::createStaticResources() {
         {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        {9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
     };
     VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    lci.bindingCount = 8;
+    lci.bindingCount = 9;
     lci.pBindings = g;
     D3_VK_CHECK(vkCreateDescriptorSetLayout(dev, &lci, nullptr, &globalLayout_));
     VkDescriptorSetLayoutBinding h{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
@@ -462,7 +474,7 @@ void Renderer::createStaticResources() {
 
     VkDescriptorPoolSize sizes[3] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 8},
                                      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 48},
-                                     {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8}};
+                                     {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 12}};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
     dpci.maxSets = 16;
@@ -655,7 +667,8 @@ void Renderer::writeGlobalSets() {
         VkDescriptorImageInfo ms{linearClamp_, multiScatter_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkDescriptorImageInfo ta{texSampler_, texView_[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkDescriptorImageInfo tn{texSampler_, texView_[1], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        VkWriteDescriptorSet w[8]{};
+        VkDescriptorBufferInfo pbi{pileBuf_[f].buffer, 0, VK_WHOLE_SIZE};
+        VkWriteDescriptorSet w[9]{};
         for (auto& x : w) {
             x.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             x.dstSet = globalSet_[f];
@@ -669,7 +682,8 @@ void Renderer::writeGlobalSets() {
         w[5].dstBinding = 6; w[5].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w[5].pImageInfo = &ms;
         w[6].dstBinding = 7; w[6].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w[6].pImageInfo = &ta;
         w[7].dstBinding = 8; w[7].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w[7].pImageInfo = &tn;
-        vkUpdateDescriptorSets(ctx_->device, 8, w, 0, nullptr);
+        w[8].dstBinding = 9; w[8].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[8].pBufferInfo = &pbi;
+        vkUpdateDescriptorSets(ctx_->device, 9, w, 0, nullptr);
     }
 }
 
@@ -682,7 +696,8 @@ void Renderer::createPipelines() {
                    skyLutFs = mod(skylut_frag, sizeof skylut_frag), postFs = mod(post_frag, sizeof post_frag),
                    expCs = mod(exposure_comp, sizeof exposure_comp), aoFs = mod(ssao_frag, sizeof ssao_frag),
                    rsmVs = mod(rsm_vert, sizeof rsm_vert), rsmFs = mod(rsm_frag, sizeof rsm_frag),
-                   giFs = mod(gi_frag, sizeof gi_frag), taaFs = mod(taa_frag, sizeof taa_frag);
+                   giFs = mod(gi_frag, sizeof gi_frag), taaFs = mod(taa_frag, sizeof taa_frag),
+                   strandVs = mod(strand_vert, sizeof strand_vert), strandFs = mod(strand_frag, sizeof strand_frag);
 
     PipeDesc d;
     d.layout = meshLayout_;
@@ -723,6 +738,15 @@ void Renderer::createPipelines() {
     d = PipeDesc{};
     d.layout = meshLayout_; d.vs = fullVs; d.fs = aoFs; d.pass = aoPass_; d.cull = VK_CULL_MODE_NONE;
     aoPipe_ = makePipeline(dev, d);
+    // Pile strands: procedural vertices (no vertex input), both faces
+    d = PipeDesc{};
+    d.layout = meshLayout_; d.vs = strandVs; d.fs = VK_NULL_HANDLE; d.pass = prepass_; d.cull = VK_CULL_MODE_NONE;
+    d.depthTest = true; d.depthWrite = true; d.hasColor = false;
+    strandPrepassPipe_ = makePipeline(dev, d);
+    d = PipeDesc{};
+    d.layout = meshLayout_; d.vs = strandVs; d.fs = strandFs; d.pass = mainPass_; d.cull = VK_CULL_MODE_NONE;
+    d.depthTest = true; d.depthWrite = false; d.depthOp = VK_COMPARE_OP_EQUAL;
+    strandPipe_ = makePipeline(dev, d);
     // RSM: forward Z like the shadow map, two colour targets
     d = PipeDesc{};
     d.layout = meshLayout_; d.vs = rsmVs; d.fs = rsmFs; d.pass = rsmPass_; d.meshInput = true;
@@ -750,7 +774,7 @@ void Renderer::createPipelines() {
     cci.layout = postLayout_;
     D3_VK_CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cci, nullptr, &exposurePipe_));
 
-    for (VkShaderModule m : {meshVs, shadowVs, opaqueFs, glassFs, fullVs, skyFs, skyLutFs, postFs, expCs, aoFs, rsmVs, rsmFs, giFs, taaFs})
+    for (VkShaderModule m : {meshVs, shadowVs, opaqueFs, glassFs, fullVs, skyFs, skyLutFs, postFs, expCs, aoFs, rsmVs, rsmFs, giFs, taaFs, strandVs, strandFs})
         vkDestroyShaderModule(dev, m, nullptr);
     writeGlobalSets();
 }
@@ -1027,6 +1051,38 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     u.sunRadiance = vec4(sunDir.y > -0.01f ? sunGround_ : vec3(0.0f), 2.0f * R);
     prevViewProj_ = vpUnjittered;
     ++frameIndex_;
+    // Pile surfaces (strands near the camera)
+    uint32_t pileCount = 0;
+    uint32_t pileGrid = 0, pileStrands = 0;
+    if (s.pileDetail && !scene_->piles.empty()) {
+        float R = clampf(s.pileRadius, 0.2f, 3.0f);
+        pileGrid = uint32_t(std::ceil(2.0f * R / kPileCell)) + 1;
+        PileGPU pg[kMaxPiles];
+        for (const PileSurface& ps : scene_->piles) {
+            if (pileCount >= kMaxPiles) break;
+            PileGPU& g = pg[pileCount++];
+            g.toWorld = ps.placement;
+            g.toLocal = inverse(ps.placement);
+            uint32_t k = uint32_t(std::clamp(ps.density * s.pileDensity * kPileCell * kPileCell, 1.0f, 96.0f));
+            pileStrands = std::max(pileStrands, k);
+            g.size = vec4(ps.sizeX, ps.sizeZ, kPileCell, float(k));
+            g.strand = vec4(ps.height, ps.strandWidth, R, ps.lean);
+            g.uvU = vec4(ps.uvU, 0.0f);
+            g.uvV = vec4(ps.uvV, 0.0f);
+            g.info = vec4(float(ps.material), float(pileGrid), ps.rootDarkening, 0.0f);
+        }
+        std::memcpy(pileBuf_[frameSlot].mapped, pg, sizeof(PileGPU) * pileCount);
+        vmaFlushAllocation(ctx_->allocator, pileBuf_[frameSlot].alloc, 0, VK_WHOLE_SIZE);
+    }
+    auto drawPiles = [&](VkPipeline pipe) {
+        if (!pileCount) return;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        for (uint32_t i = 0; i < pileCount; ++i) {
+            PushConstants pc{mat4::identity(), 0, i, {0, 0}};
+            vkCmdPushConstants(cmd, meshLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
+            vkCmdDraw(cmd, pileStrands * 6, pileGrid * pileGrid, 0, 0);
+        }
+    };
     std::memcpy(ubo_[frameSlot].mapped, &u, sizeof u);
     vmaFlushAllocation(ctx_->allocator, ubo_[frameSlot].alloc, 0, VK_WHOLE_SIZE);
     vmaFlushAllocation(ctx_->allocator, materials_.alloc, 0, VK_WHOLE_SIZE);
@@ -1115,6 +1171,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         setViewport(cmd, renderW_, renderH_);
         drawMeshesSided(prepassPipe_, DrawKind::Opaque, false, 0);
         drawMeshesSided(prepass2Pipe_, DrawKind::Opaque, false, 1);
+        drawPiles(strandPrepassPipe_);
         vkCmdEndRenderPass(cmd);
     }
     fullBarrier(cmd);
@@ -1155,6 +1212,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         setViewport(cmd, renderW_, renderH_);
         drawMeshesSided(opaquePipe_, DrawKind::Opaque, false, 0);
         drawMeshesSided(opaque2Pipe_, DrawKind::Opaque, false, 1);
+        drawPiles(strandPipe_);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, skyPipe_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, meshLayout_, 0, 2, meshSets, 0, nullptr);
         vkCmdDraw(cmd, 3, 1, 0, 0);
@@ -1223,7 +1281,7 @@ void Renderer::shutdown() {
     }
     if (texSampler_) vkDestroySampler(dev, texSampler_, nullptr);
     for (VkPipeline p : {shadowPipe_, prepassPipe_, aoPipe_, opaquePipe_, glassPipe_, skyPipe_, skyLutPipe_, exposurePipe_,
-                         postPipe_, rsmPipe_, giPipe_, taaPipe_, opaque2Pipe_, prepass2Pipe_})
+                         postPipe_, rsmPipe_, giPipe_, taaPipe_, opaque2Pipe_, prepass2Pipe_, strandPrepassPipe_, strandPipe_})
         if (p) vkDestroyPipeline(dev, p, nullptr);
     if (rsmFb_) vkDestroyFramebuffer(dev, rsmFb_, nullptr);
     ctx_->destroyImage(rsmFlux_);
@@ -1245,6 +1303,7 @@ void Renderer::shutdown() {
     ctx_->destroyImage(skyLut_);
     ctx_->destroyImage(multiScatter_);
     for (auto& b : ubo_) ctx_->destroyBuffer(b);
+    for (auto& b : pileBuf_) ctx_->destroyBuffer(b);
     ctx_->destroyBuffer(exposure_);
     ctx_->destroyBuffer(vbo_);
     ctx_->destroyBuffer(ibo_);

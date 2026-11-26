@@ -77,6 +77,26 @@ struct DrawItem {
     bool twoSided = false;  // thin sheets: cloth, paper, blinds
 };
 
+// A pile surface (rug, carpet, fleece): within the detail radius around the camera the
+// renderer grows real strands on it; further away the base mesh and its textures carry
+// the look. The patch lies in its local XZ plane (y = 0 at the strand roots), centred.
+struct PileSurface {
+    mat4 placement = mat4::identity();  // patch space -> world
+    float sizeX = 1.0f, sizeZ = 1.0f;   // m
+    uint32_t material = 0;              // strands are shaded with this material
+    // Strand UV from the root position in patch space, affine, in the same units as the
+    // base mesh UVs (the material's uvScale is applied on top), so the strand colour
+    // matches the texture under it:  u = uvU.x * x + uvU.y * z + uvU.z,
+    //                               v = uvV.x * x + uvV.y * z + uvV.z.
+    vec3 uvU{1.0f, 0.0f, 0.0f};
+    vec3 uvV{0.0f, 1.0f, 0.0f};
+    float height = 0.008f;       // m
+    float strandWidth = 0.0007f; // m at the root
+    float density = 60000.0f;    // strands per m^2 near the camera
+    float lean = 0.18f;          // tip offset relative to height
+    float rootDarkening = 0.65f;
+};
+
 struct RoomInfo {
     vec3 interiorMin{0, 0, 0};
     vec3 interiorMax{4, 2.7f, 3.5f};
@@ -129,6 +149,7 @@ struct Scene {
     std::vector<Material> materials;
     std::vector<DrawItem> draws;
     std::vector<Texture> textures;
+    std::vector<PileSurface> piles;
     RoomInfo room;
     vec3 shadowCenter{2, 1.35f, 1.75f};
     float shadowRadius = 7.0f;
