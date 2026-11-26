@@ -60,6 +60,13 @@ vec3 perturbNormal(vec3 N, vec3 P, vec2 uv, vec3 tn) {
     return normalize(T * (tn.x * invmax) + B * (tn.y * invmax) + N * tn.z);
 }
 
+// Opacity of alpha-masked materials (normal texture blue channel); 1 otherwise.
+float materialOpacity(uint id, vec2 uv) {
+    Material m = mats[id];
+    if (m.emission.w < 0.5 || m.tex.y < 0.0) return 1.0;
+    return texture(uNormalTex, vec3(uv * m.tex.zw, m.tex.y)).b;
+}
+
 // Fills albedo/roughness/normal perturbation from the material and world position.
 void evalMaterialUv(uint id, vec3 P, vec2 uv, inout vec3 N, out vec3 albedo, out float rough, out float metal, out vec3 emission);
 void evalMaterial(uint id, vec3 P, inout vec3 N, out vec3 albedo, out float rough, out float metal, out vec3 emission) {

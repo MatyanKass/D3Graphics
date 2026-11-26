@@ -377,7 +377,8 @@ void MeshBuilder::append(const MeshBuilder& o) {
 }
 
 int Scene::addTexture(const std::string& name, const std::function<vec4(float, float)>& fn,
-                      const std::function<float(float, float)>& heightFn, float bump) {
+                      const std::function<float(float, float)>& heightFn, float bump,
+                      const std::function<float(float, float)>& opacityFn) {
     for (size_t i = 0; i < textures.size(); ++i)
         if (textures[i].name == name) return int(i);
     const uint32_t S = kTextureSize;
@@ -405,7 +406,15 @@ int Scene::addTexture(const std::string& name, const std::function<vec4(float, f
                 }
         });
     for (auto& th : pool) th.join();
-    if (heightFn) {
+    std::vector<uint8_t> op;
+    if (opacityFn) {
+        op.resize(size_t(S) * S);
+        for (uint32_t y = 0; y < S; ++y)
+            for (uint32_t x = 0; x < S; ++x)
+                op[size_t(y) * S + x] = uint8_t(clampf(opacityFn((x + 0.5f) / S, (y + 0.5f) / S), 0.0f, 1.0f) * 255.0f + 0.5f);
+    }
+    if (heightFn || opacityFn) {
+        if (!heightFn) h.assign(size_t(S) * S, 0.5f);
         t.normal.resize(size_t(S) * S);
         for (uint32_t y = 0; y < S; ++y)
             for (uint32_t x = 0; x < S; ++x) {
@@ -413,7 +422,8 @@ int Scene::addTexture(const std::string& name, const std::function<vec4(float, f
                 float hu = h[size_t((y + S - 1) % S) * S + x], hd = h[size_t((y + 1) % S) * S + x];
                 vec3 n = normalize(vec3(-(hr - hl) * bump * 0.5f * float(S) / 64.0f, -(hd - hu) * bump * 0.5f * float(S) / 64.0f, 1.0f));
                 uint32_t r = uint32_t((n.x * 0.5f + 0.5f) * 255.0f + 0.5f), g = uint32_t((n.y * 0.5f + 0.5f) * 255.0f + 0.5f);
-                t.normal[size_t(y) * S + x] = r | (g << 8) | (255u << 16) | (255u << 24);
+                uint32_t b = op.empty() ? 255u : op[size_t(y) * S + x];
+                t.normal[size_t(y) * S + x] = r | (g << 8) | (b << 16) | (255u << 24);
             }
     }
     textures.push_back(std::move(t));

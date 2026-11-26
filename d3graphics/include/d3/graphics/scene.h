@@ -31,7 +31,7 @@ struct MaterialGPU {
 // A procedural texture, generated on the CPU once at load (seeded, deterministic).
 // All layers share kTextureSize so they can live in one 2D array.
 // albedoRough: RGBA8, rgb = sRGB albedo, a = linear roughness.
-// normal (optional): RGBA8, rg = tangent-space normal xy * 0.5 + 0.5, b = unused.
+// normal (optional): RGBA8, rg = tangent-space normal xy * 0.5 + 0.5, b = opacity.
 constexpr uint32_t kTextureSize = 1024;
 struct Texture {
     std::string name;
@@ -53,11 +53,15 @@ struct Material {
     int albedoTexture = -1;   // index into Scene::textures
     int normalTexture = -1;   // index into Scene::textures (its normal layer)
     float uvScaleU = 1.0f, uvScaleV = 1.0f;  // texture repeats per metre of mesh UV
+    // Alpha-masked (sheer fabric, lace, leaves): opacity from the normal texture's
+    // blue channel (addTexture opacityFn), rendered with stochastic transparency that
+    // TAA resolves; shadows through it are partial too.
+    bool alphaMask = false;
     MaterialGPU gpu() const {
         MaterialGPU m;
         m.albedoRough = vec4(albedo, roughness);
         m.params = vec4(metallic, float(uint32_t(pattern)), patternScale, seed);
-        m.emission = vec4(emission, 0.0f);
+        m.emission = vec4(emission, alphaMask ? 1.0f : 0.0f);
         m.tint = vec4(tint, variation);
         m.tex = vec4(float(albedoTexture), float(normalTexture), uvScaleU, uvScaleV);
         return m;
@@ -165,7 +169,8 @@ struct Scene {
     // every texel, and optionally `nfn(u, v)` -> height (0..1) turned into a normal map
     // with the given bump strength. Returns the texture index.
     int addTexture(const std::string& name, const std::function<vec4(float u, float v)>& fn,
-                   const std::function<float(float u, float v)>& heightFn = nullptr, float bump = 1.0f);
+                   const std::function<float(float u, float v)>& heightFn = nullptr, float bump = 1.0f,
+                   const std::function<float(float u, float v)>& opacityFn = nullptr);
 };
 
 }  // namespace d3::gfx

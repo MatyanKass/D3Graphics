@@ -146,6 +146,7 @@ private:
     Image lampShadow_;
     VkFramebuffer lampShadowFb_ = VK_NULL_HANDLE;
     VkPipeline lampShadowPipe_ = VK_NULL_HANDLE;
+    VkPipeline prepassMaskedPipe_ = VK_NULL_HANDLE, shadowMaskedPipe_ = VK_NULL_HANDLE;
     int lampShadowRes_ = 0;
     void createLampShadow(int res);
     std::array<Buffer, kFramesInFlight> pileBuf_{};

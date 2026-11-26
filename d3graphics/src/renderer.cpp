@@ -20,6 +20,8 @@
 #include "spv/strand_vert.h"
 #include "spv/strand_frag.h"
 #include "spv/lampshadow_vert.h"
+#include "spv/masked_frag.h"
+#include "spv/shadowmasked_vert.h"
 
 namespace d3::gfx {
 
@@ -720,7 +722,8 @@ void Renderer::createPipelines() {
                    rsmVs = mod(rsm_vert, sizeof rsm_vert), rsmFs = mod(rsm_frag, sizeof rsm_frag),
                    giFs = mod(gi_frag, sizeof gi_frag), taaFs = mod(taa_frag, sizeof taa_frag),
                    strandVs = mod(strand_vert, sizeof strand_vert), strandFs = mod(strand_frag, sizeof strand_frag),
-                   lampVs = mod(lampshadow_vert, sizeof lampshadow_vert);
+                   lampVs = mod(lampshadow_vert, sizeof lampshadow_vert), maskedFs = mod(masked_frag, sizeof masked_frag),
+                   shadowMaskedVs = mod(shadowmasked_vert, sizeof shadowmasked_vert);
 
     PipeDesc d;
     d.layout = meshLayout_;
@@ -731,6 +734,10 @@ void Renderer::createPipelines() {
     shadowPipe_ = makePipeline(dev, d);
     d.vs = lampVs;
     lampShadowPipe_ = makePipeline(dev, d);
+    // Alpha-masked geometry in shadow maps (sun and lamp share it, push flag selects)
+    d.vs = shadowMaskedVs; d.fs = maskedFs; d.positionOnly = false;
+    shadowMaskedPipe_ = makePipeline(dev, d);
+    d.fs = VK_NULL_HANDLE; d.positionOnly = true;
     // Depth prepass (same vertex shader as the opaque pass, invariant position)
     d = PipeDesc{};
     d.layout = meshLayout_; d.vs = meshVs; d.fs = VK_NULL_HANDLE; d.pass = prepass_; d.meshInput = true;
@@ -738,6 +745,9 @@ void Renderer::createPipelines() {
     prepassPipe_ = makePipeline(dev, d);
     d.cull = VK_CULL_MODE_NONE;
     prepass2Pipe_ = makePipeline(dev, d);
+    d.fs = maskedFs;
+    prepassMaskedPipe_ = makePipeline(dev, d);
+    d.fs = VK_NULL_HANDLE;
     // Opaque: depth already known, shade only the visible surface
     d = PipeDesc{};
     d.layout = meshLayout_; d.vs = meshVs; d.fs = opaqueFs; d.pass = mainPass_; d.meshInput = true;
@@ -799,7 +809,7 @@ void Renderer::createPipelines() {
     cci.layout = postLayout_;
     D3_VK_CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cci, nullptr, &exposurePipe_));
 
-    for (VkShaderModule m : {meshVs, shadowVs, opaqueFs, glassFs, fullVs, skyFs, skyLutFs, postFs, expCs, aoFs, rsmVs, rsmFs, giFs, taaFs, strandVs, strandFs, lampVs})
+    for (VkShaderModule m : {meshVs, shadowVs, opaqueFs, glassFs, fullVs, skyFs, skyLutFs, postFs, expCs, aoFs, rsmVs, rsmFs, giFs, taaFs, strandVs, strandFs, lampVs, maskedFs, shadowMaskedVs})
         vkDestroyShaderModule(dev, m, nullptr);
     writeGlobalSets();
 }
@@ -1136,7 +1146,9 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     VkDescriptorSet meshSets[2] = {gset, screenSet_};
     VkDeviceSize zero = 0;
     // sided: 0 = one-sided only, 1 = two-sided only, 2 = all
-    auto drawMeshesSided = [&](VkPipeline pipe, DrawKind kind, bool shadowPass, int sided) {
+    // mask: 0 = not alpha-masked only, 1 = masked only, 2 = all
+    auto isMasked = [&](const DrawItem& d) { return scene_->materials[d.material].alphaMask; };
+    auto drawMeshesSided = [&](VkPipeline pipe, DrawKind kind, bool shadowPass, int sided, int mask = 2, uint32_t flags = 0) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, meshLayout_, 0, 2, meshSets, 0, nullptr);
         vkCmdBindVertexBuffers(cmd, 0, 1, &vbo_.buffer, &zero);
@@ -1145,7 +1157,8 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
             if (d.kind != kind) continue;
             if (shadowPass && !d.castsShadow) continue;
             if (sided != 2 && int(d.twoSided) != sided) continue;
-            PushConstants pc{d.model, d.material, 0, {0, 0}};
+            if (mask != 2 && int(isMasked(d)) != mask) continue;
+            PushConstants pc{d.model, d.material, flags, {0, 0}};
             vkCmdPushConstants(cmd, meshLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
             vkCmdDrawIndexed(cmd, d.indexCount, 1, d.firstIndex, d.vertexOffset, 0);
         }
@@ -1164,7 +1177,10 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         bi.pClearValues = &cv;
         vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
         setViewport(cmd, uint32_t(shadowRes_), uint32_t(shadowRes_));
-        if (u.shadowExtra.z > 0.5f) drawMeshes(shadowPipe_, DrawKind::Opaque, true);
+        if (u.shadowExtra.z > 0.5f) {
+            drawMeshesSided(shadowPipe_, DrawKind::Opaque, true, 2, 0);
+            drawMeshesSided(shadowMaskedPipe_, DrawKind::Opaque, true, 2, 1, 0);
+        }
         vkCmdEndRenderPass(cmd);
     }
     // Ceiling lamp shadow map
@@ -1179,7 +1195,8 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         bi.pClearValues = &cv;
         vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
         setViewport(cmd, uint32_t(lampShadowRes_), uint32_t(lampShadowRes_));
-        drawMeshes(lampShadowPipe_, DrawKind::Opaque, true);
+        drawMeshesSided(lampShadowPipe_, DrawKind::Opaque, true, 2, 0);
+        drawMeshesSided(shadowMaskedPipe_, DrawKind::Opaque, true, 2, 1, 1);
         vkCmdEndRenderPass(cmd);
     }
     // Reflective shadow map
@@ -1222,8 +1239,9 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         bi.pClearValues = &cv;
         vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
         setViewport(cmd, renderW_, renderH_);
-        drawMeshesSided(prepassPipe_, DrawKind::Opaque, false, 0);
-        drawMeshesSided(prepass2Pipe_, DrawKind::Opaque, false, 1);
+        drawMeshesSided(prepassPipe_, DrawKind::Opaque, false, 0, 0);
+        drawMeshesSided(prepass2Pipe_, DrawKind::Opaque, false, 1, 0);
+        drawMeshesSided(prepassMaskedPipe_, DrawKind::Opaque, false, 2, 1);
         drawPiles(strandPrepassPipe_);
         vkCmdEndRenderPass(cmd);
     }
@@ -1336,7 +1354,7 @@ void Renderer::shutdown() {
     }
     if (texSampler_) vkDestroySampler(dev, texSampler_, nullptr);
     for (VkPipeline p : {shadowPipe_, prepassPipe_, aoPipe_, opaquePipe_, glassPipe_, skyPipe_, skyLutPipe_, exposurePipe_,
-                         postPipe_, rsmPipe_, giPipe_, taaPipe_, opaque2Pipe_, prepass2Pipe_, strandPrepassPipe_, strandPipe_, lampShadowPipe_})
+                         postPipe_, rsmPipe_, giPipe_, taaPipe_, opaque2Pipe_, prepass2Pipe_, strandPrepassPipe_, strandPipe_, lampShadowPipe_, prepassMaskedPipe_, shadowMaskedPipe_})
         if (p) vkDestroyPipeline(dev, p, nullptr);
     if (rsmFb_) vkDestroyFramebuffer(dev, rsmFb_, nullptr);
     ctx_->destroyImage(rsmFlux_);
