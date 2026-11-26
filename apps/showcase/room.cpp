@@ -255,8 +255,40 @@ void buildRoom(Scene& sc, uint64_t seed) {
     b.quad({WX0, WY0, D + 0.25f}, {WX1 - WX0, 0, 0}, {0, WY1 - WY0, 0});
     sc.add(b, glassM, DrawKind::Glass, false);
 
-    // ---- Outside: building and street ----
-    b.box({-40, -12.05f, -20}, {40, -12.0f, 60}); sc.add(b, groundM, DrawKind::Opaque, false);
+    // ---- Outside: our building, the street, houses across it, street lights ----
+    b.box({-60, -12.05f, -20}, {60, -12.0f, 120}); sc.add(b, groundM, DrawKind::Opaque, false);
+    {
+        uint32_t asphaltM = sc.addMaterial(mat("room/asphalt", srgb(52, 52, 54), 0.85f));
+        b.box({-60, -12.0f, 14}, {60, -11.98f, 24}); sc.add(b, asphaltM, DrawKind::Opaque, false);
+        Material fa = mat("room/houses-a", srgb(196, 186, 170), 0.85f);
+        fa.pattern = Pattern::Facade; fa.seed = 31;
+        Material fb = mat("room/houses-b", srgb(150, 158, 170), 0.85f);
+        fb.pattern = Pattern::Facade; fb.seed = 47;
+        uint32_t ha = sc.addMaterial(fa), hb = sc.addMaterial(fb);
+        struct Hs { float x0, x1, z0, z1, h; uint32_t m; };
+        const Hs houses[] = {{-40, -12, 30, 44, 27, ha}, {-8, 18, 32, 46, 30, hb}, {22, 50, 30, 42, 24, ha},
+                             {-30, 0, 62, 76, 45, hb}, {8, 40, 66, 80, 39, ha}};
+        for (const Hs& h : houses) { b.box({h.x0, -12, h.z0}, {h.x1, -12 + h.h, h.z1}); sc.add(b, h.m, DrawKind::Opaque, false); }
+        // Street lights: poles and warm emissive lamp heads (~20 000 cd/m2 sodium-ish LED)
+        uint32_t poleM = sc.addMaterial(mat("room/pole", srgb(70, 72, 74), 0.5f, 0.0f));
+        Material lampHead = mat("room/street-lamp", srgb(250, 240, 220), 0.4f);
+        lampHead.emission = vec3(26000.0f, 20000.0f, 13000.0f);
+        uint32_t headM = sc.addMaterial(lampHead);
+        for (int i = 0; i < 5; ++i) {
+            float x = -32.0f + i * 16.0f;
+            b.cylinder({x, -12.0f, 25.0f}, 0.08f, 8.0f, 10); sc.add(b, poleM, DrawKind::Opaque, false);
+            b.roundedBox({x - 0.35f, -4.15f, 24.6f}, {x + 0.35f, -4.0f, 25.1f}, 0.03f, 2); sc.add(b, headM, DrawKind::Opaque, false);
+        }
+    }
+    // Corridor behind the door: a short dim hall so the opening never shows the void
+    {
+        uint32_t hallM = sc.addMaterial(mat("room/hall", srgb(200, 190, 172), 0.85f));
+        b.box({DX0 - 1.0f, -0.2f, -1.6f - T}, {DX1 + 1.0f, 0.0f, -T}); sc.add(b, floorM);
+        b.box({DX0 - 1.0f, H, -1.6f - T}, {DX1 + 1.0f, H + 0.2f, -T}); sc.add(b, ceilM);
+        b.box({DX0 - 1.0f, 0, -1.8f - T}, {DX1 + 1.0f, H, -1.6f - T}); sc.add(b, hallM);
+        b.box({DX0 - 1.2f, 0, -1.6f - T}, {DX0 - 1.0f, H, -T}); sc.add(b, hallM);
+        b.box({DX1 + 1.0f, 0, -1.6f - T}, {DX1 + 1.2f, H, -T}); sc.add(b, hallM);
+    }
     b.box({-12, -12, -10}, {-T, 14, D + TW}); sc.add(b, facadeM);
     b.box({W + T, -12, -10}, {16, 14, D + TW}); sc.add(b, facadeM);
     b.box({-T, -12, -10}, {W + T, -0.2f, D + TW}); sc.add(b, facadeM);
