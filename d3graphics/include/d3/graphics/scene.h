@@ -108,6 +108,7 @@ struct RoomInfo {
     vec3 windowMin{1.2f, 0.9f, 3.5f};
     vec3 windowMax{2.8f, 2.3f, 3.5f};
     vec3 windowOutward{0, 0, 1};
+    float windowGlassZ = 0.0f;  // plane of the glass (planar reflection), 0 = none
     float averageReflectance = 0.45f;
     vec3 lampPos{2.0f, 2.5f, 1.75f};
     float lampRadius = 0.12f;

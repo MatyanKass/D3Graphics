@@ -103,6 +103,7 @@ void buildRoom(Scene& sc, uint64_t seed) {
     R.interiorMax = vec3(W, H, D);
     R.windowMin = vec3(WX0, WY0, D);
     R.windowMax = vec3(WX1, WY1, D);
+    R.windowGlassZ = D + 0.25f;
     R.lampPos = vec3(W * 0.5f, H - 0.06f, D * 0.5f);
     R.lampRadius = 0.18f;
     R.lampLumens = 1800.0f;

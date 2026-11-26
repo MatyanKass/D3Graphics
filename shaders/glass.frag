@@ -12,6 +12,7 @@ layout(location = 2) in vec2 vUv;
 layout(location = 3) flat in uint vMaterial;
 
 layout(location = 0) out vec4 outColor;
+layout(set = 1, binding = 7) uniform sampler2D uReflection;  // planar reflection (pre-exposed)
 
 void main() {
     vec3 N = normalize(vNormal);
@@ -35,8 +36,13 @@ void main() {
     vec3 env;
     if (fromInside) {
         env = F.indirect.rgb / PI;            // room reflected in the pane
-        vec4 rr = traceSSR(vWorld, Rdir, 0.0, gl_FragCoord.xy);
-        env = mix(env, rr.rgb, rr.a);
+        if (F.reflPlane.w != 0.0) {
+            vec3 pr = textureLod(uReflection, gl_FragCoord.xy * F.screen.zw, 0.0).rgb / max(E.exposure, 1e-12);
+            env = pr;
+        } else {
+            vec4 rr = traceSSR(vWorld, Rdir, 0.0, gl_FragCoord.xy);
+            env = mix(env, rr.rgb, rr.a);
+        }
     } else {
         env = skyLut(normalize(vec3(Rdir.x, max(Rdir.y, 0.01), Rdir.z)));
     }

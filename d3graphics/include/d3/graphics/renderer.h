@@ -40,6 +40,7 @@ struct RenderSettings {
     int giSamples = 48;
     float giStrength = 1.0f;
     bool ssr = true;              // screen-space reflections (glossy floor, glass at night)
+    bool planarReflection = true; // the room mirrored in the window glass
     int ssrSteps = 32;
     bool lampShadows = true;      // soft shadows from the ceiling lamp
     int lampShadowResolution = 1024;
@@ -149,6 +150,11 @@ private:
     VkFramebuffer lampShadowFb_ = VK_NULL_HANDLE;
     VkPipeline lampShadowPipe_ = VK_NULL_HANDLE;
     VkPipeline prepassMaskedPipe_ = VK_NULL_HANDLE, shadowMaskedPipe_ = VK_NULL_HANDLE;
+    Image refl_, reflDepth_;
+    VkRenderPass reflPass_ = VK_NULL_HANDLE;
+    VkFramebuffer reflFb_ = VK_NULL_HANDLE;
+    VkPipeline reflPipe_ = VK_NULL_HANDLE;
+    uint32_t reflW_ = 0, reflH_ = 0;
     int lampShadowRes_ = 0;
     void createLampShadow(int res);
     std::array<Buffer, kFramesInFlight> pileBuf_{};

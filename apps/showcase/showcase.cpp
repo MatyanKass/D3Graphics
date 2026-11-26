@@ -50,6 +50,7 @@ const TrEntry kTr[] = {
     {"aoFull", "AO at full resolution", "AO в полном разрешении"},
     {"lampShadows", "Ceiling lamp shadows", "Тени от люстры"},
     {"ssr", "Screen-space reflections", "Отражения (SSR)"},
+    {"planar", "Room reflected in the window", "Отражение комнаты в окне"},
     {"ssrSteps", "Reflection ray steps", "Шагов луча отражений"},
     {"pile", "Close-up detail: rug fibres", "Детализация вблизи: ворс ковра"},
     {"pileRadius", "Detail radius", "Радиус детализации"},
@@ -379,6 +380,7 @@ void App::drawSettings() {
                 renderer_.resize(logicalW_, logicalH_, settings.renderScale, settings.aoFullRes);
             ImGui::Checkbox(tr("lampShadows"), &settings.lampShadows);
             ImGui::Checkbox(tr("ssr"), &settings.ssr);
+            ImGui::Checkbox(tr("planar"), &settings.planarReflection);
             ImGui::SliderInt(tr("ssrSteps"), &settings.ssrSteps, 8, 64);
             ImGui::Checkbox(tr("pile"), &settings.pileDetail);
             ImGui::SliderFloat(tr("pileRadius"), &settings.pileRadius, 0.3f, 2.5f, "%.1f m");

@@ -22,6 +22,8 @@
 #include "spv/lampshadow_vert.h"
 #include "spv/masked_frag.h"
 #include "spv/shadowmasked_vert.h"
+#include "spv/refl_vert.h"
+#include "spv/refl_frag.h"
 
 namespace d3::gfx {
 
@@ -41,6 +43,8 @@ struct FrameUBO {
     vec4 taa, giParams, sunRadiance;
     mat4 lampViewProj;
     vec4 lampShadowParams, lampDir, ssr;
+    mat4 reflViewProj;
+    vec4 reflPlane;
 };
 
 struct PushConstants {
@@ -451,10 +455,11 @@ void Renderer::createStaticResources() {
     lci.pBindings = &h;
     D3_VK_CHECK(vkCreateDescriptorSetLayout(dev, &lci, nullptr, &hdrLayout_));
 
-    // Screen set: 0 depth, 1 AO, 2 GI, 3 RSM flux, 4 RSM normal, 5 RSM depth, 6 previous colour
-    VkDescriptorSetLayoutBinding sb[7];
-    for (uint32_t i = 0; i < 7; ++i) sb[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-    lci.bindingCount = 7;
+    // Screen set: 0 depth, 1 AO, 2 GI, 3 RSM flux, 4 RSM normal, 5 RSM depth, 6 previous colour,
+    // 7 planar reflection
+    VkDescriptorSetLayoutBinding sb[8];
+    for (uint32_t i = 0; i < 8; ++i) sb[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    lci.bindingCount = 8;
     lci.pBindings = sb;
     D3_VK_CHECK(vkCreateDescriptorSetLayout(dev, &lci, nullptr, &screenLayout_));
     // TAA set: 0 current HDR, 1 history, 2 depth
@@ -518,6 +523,8 @@ void Renderer::createStaticResources() {
     rsmFb_ = makeFb(dev, rsmPass_, {rsmFlux_.view, rsmNormal_.view, rsmDepth_.view}, kRsmRes, kRsmRes);
     giPass_ = makePass(dev, hdrFormat_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_FORMAT_UNDEFINED, VK_IMAGE_LAYOUT_UNDEFINED, false);
     taaPass_ = makePass(dev, hdrFormat_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_FORMAT_UNDEFINED, VK_IMAGE_LAYOUT_UNDEFINED, false);
+    reflPass_ = makePass(dev, hdrFormat_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, depthFormat_,
+                         VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, false);
     {
         VkCommandBuffer cmd = ctx_->beginOneShot();
         imageBarrier(cmd, rsmFlux_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -724,7 +731,8 @@ void Renderer::createPipelines() {
                    giFs = mod(gi_frag, sizeof gi_frag), taaFs = mod(taa_frag, sizeof taa_frag),
                    strandVs = mod(strand_vert, sizeof strand_vert), strandFs = mod(strand_frag, sizeof strand_frag),
                    lampVs = mod(lampshadow_vert, sizeof lampshadow_vert), maskedFs = mod(masked_frag, sizeof masked_frag),
-                   shadowMaskedVs = mod(shadowmasked_vert, sizeof shadowmasked_vert);
+                   shadowMaskedVs = mod(shadowmasked_vert, sizeof shadowmasked_vert),
+                   reflVs = mod(refl_vert, sizeof refl_vert), reflFs = mod(refl_frag, sizeof refl_frag);
 
     PipeDesc d;
     d.layout = meshLayout_;
@@ -783,6 +791,11 @@ void Renderer::createPipelines() {
     d.layout = meshLayout_; d.vs = strandVs; d.fs = strandFs; d.pass = mainPass_; d.cull = VK_CULL_MODE_NONE;
     d.depthTest = true; d.depthWrite = false; d.depthOp = VK_COMPARE_OP_EQUAL;
     strandPipe_ = makePipeline(dev, d);
+    // Planar reflection: mirrored camera, reverse-Z, both faces (mirroring flips winding)
+    d = PipeDesc{};
+    d.layout = meshLayout_; d.vs = reflVs; d.fs = reflFs; d.pass = reflPass_; d.meshInput = true;
+    d.depthTest = true; d.depthWrite = true; d.depthOp = VK_COMPARE_OP_GREATER_OR_EQUAL; d.cull = VK_CULL_MODE_NONE;
+    reflPipe_ = makePipeline(dev, d);
     // RSM: forward Z like the shadow map, two colour targets
     d = PipeDesc{};
     d.layout = meshLayout_; d.vs = rsmVs; d.fs = rsmFs; d.pass = rsmPass_; d.meshInput = true;
@@ -810,7 +823,7 @@ void Renderer::createPipelines() {
     cci.layout = postLayout_;
     D3_VK_CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cci, nullptr, &exposurePipe_));
 
-    for (VkShaderModule m : {meshVs, shadowVs, opaqueFs, glassFs, fullVs, skyFs, skyLutFs, postFs, expCs, aoFs, rsmVs, rsmFs, giFs, taaFs, strandVs, strandFs, lampVs, maskedFs, shadowMaskedVs})
+    for (VkShaderModule m : {meshVs, shadowVs, opaqueFs, glassFs, fullVs, skyFs, skyLutFs, postFs, expCs, aoFs, rsmVs, rsmFs, giFs, taaFs, strandVs, strandFs, lampVs, maskedFs, shadowMaskedVs, reflVs, reflFs})
         vkDestroyShaderModule(dev, m, nullptr);
     writeGlobalSets();
 }
@@ -847,6 +860,12 @@ void Renderer::createSizeDependent() {
     gi_ = ctx_->createImage(giW_, giH_, hdrFormat_, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                             VK_IMAGE_ASPECT_COLOR_BIT);
     giFb_ = makeFb(dev, giPass_, {gi_.view}, giW_, giH_);
+    reflW_ = std::max(1u, renderW_ / 2);
+    reflH_ = std::max(1u, renderH_ / 2);
+    refl_ = ctx_->createImage(reflW_, reflH_, hdrFormat_, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                              VK_IMAGE_ASPECT_COLOR_BIT);
+    reflDepth_ = ctx_->createImage(reflW_, reflH_, depthFormat_, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
+    reflFb_ = makeFb(dev, reflPass_, {refl_.view, reflDepth_.view}, reflW_, reflH_);
     for (int i = 0; i < 2; ++i) {
         taa_[i] = ctx_->createImage(renderW_, renderH_, hdrFormat_, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                                     VK_IMAGE_ASPECT_COLOR_BIT);
@@ -855,7 +874,7 @@ void Renderer::createSizeDependent() {
     {
         // Everything sampled starts readable (first frame, disabled features).
         VkCommandBuffer cmd = ctx_->beginOneShot();
-        for (Image* im : {&ao_, &gi_, &taa_[0], &taa_[1], &hdr_})
+        for (Image* im : {&ao_, &gi_, &taa_[0], &taa_[1], &hdr_, &refl_})
             imageBarrier(cmd, im->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         ctx_->endOneShot(cmd);
     }
@@ -869,16 +888,17 @@ void Renderer::createSizeDependent() {
                                        {nearestClamp_, rsmDepth_.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}};
         for (int k = 0; k < 2; ++k) {
             VkDescriptorImageInfo prev{linearClamp_, taa_[k].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            VkWriteDescriptorSet sw[7]{};
-            for (int i = 0; i < 7; ++i) {
+            VkDescriptorImageInfo rfl{linearClamp_, refl_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkWriteDescriptorSet sw[8]{};
+            for (int i = 0; i < 8; ++i) {
                 sw[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                 sw[i].dstSet = k ? screenSetB_ : screenSet_;
                 sw[i].dstBinding = uint32_t(i);
                 sw[i].descriptorCount = 1;
                 sw[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                sw[i].pImageInfo = i < 6 ? &di[i] : &prev;
+                sw[i].pImageInfo = i < 6 ? &di[i] : (i == 6 ? &prev : &rfl);
             }
-            vkUpdateDescriptorSets(dev, 7, sw, 0, nullptr);
+            vkUpdateDescriptorSets(dev, 8, sw, 0, nullptr);
         }
         // TAA sets: write into taa_[i], history taa_[1-i]; post set i reads taa_[i].
         for (int i = 0; i < 2; ++i) {
@@ -916,7 +936,7 @@ void Renderer::createSizeDependent() {
 
 void Renderer::destroySizeDependent() {
     VkDevice dev = ctx_->device;
-    for (VkFramebuffer* fb : {&mainFb_, &prepassFb_, &aoFb_, &giFb_, &taaFb_[0], &taaFb_[1]}) {
+    for (VkFramebuffer* fb : {&mainFb_, &prepassFb_, &aoFb_, &giFb_, &taaFb_[0], &taaFb_[1], &reflFb_}) {
         if (*fb) vkDestroyFramebuffer(dev, *fb, nullptr);
         *fb = VK_NULL_HANDLE;
     }
@@ -926,6 +946,8 @@ void Renderer::destroySizeDependent() {
     ctx_->destroyImage(gi_);
     ctx_->destroyImage(taa_[0]);
     ctx_->destroyImage(taa_[1]);
+    ctx_->destroyImage(refl_);
+    ctx_->destroyImage(reflDepth_);
 }
 
 void Renderer::setOutputs(const std::vector<VkImageView>& views, uint32_t physW, uint32_t physH, int transform) {
@@ -1082,6 +1104,15 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     bool lampShadowOn = lampOn && s.lampShadows;
     // SSR needs last frame's resolved image: only with TAA and a valid history.
     u.ssr = vec4(s.ssr && s.taa && historyValid_ ? 1.0f : 0.0f, float(std::clamp(s.ssrSteps, 8, 64)), 5.0f, 0.03f);
+    bool reflOn = s.planarReflection && room.windowGlassZ != 0.0f;
+    if (reflOn) {
+        float zg = room.windowGlassZ;
+        mat4 mirror = mat4::identity();
+        mirror.c[2] = {0, 0, -1, 0};
+        mirror.c[3] = {0, 0, 2.0f * zg, 1};
+        u.reflViewProj = proj * view * mirror;
+        u.reflPlane = vec4(0.0f, 0.0f, -1.0f, zg);
+    }
     u.lampShadowParams = vec4(lampNear, lampFar, std::tan(lampFov * 0.5f), lampShadowOn ? 1.0f : 0.0f);
     // Blocker search radius: penumbra for blockers up to 6 m away.
     float searchTex = std::fmax(2.0f, 6.0f * 2.0f * std::tan(atmo_.sunAngularRadius) / texel);
@@ -1279,6 +1310,21 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRenderPass(cmd);
     }
+    // Planar reflection of the room in the window glass
+    if (reflOn) {
+        VkClearValue cv[2]{};
+        cv[1].depthStencil = {0.0f, 0};
+        VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        bi.renderPass = reflPass_;
+        bi.framebuffer = reflFb_;
+        bi.renderArea = {{0, 0}, {reflW_, reflH_}};
+        bi.clearValueCount = 2;
+        bi.pClearValues = cv;
+        vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
+        setViewport(cmd, reflW_, reflH_);
+        drawMeshes(reflPipe_, DrawKind::Opaque, false);
+        vkCmdEndRenderPass(cmd);
+    }
     fullBarrier(cmd);
     // Main HDR pass
     {
@@ -1361,7 +1407,7 @@ void Renderer::shutdown() {
     }
     if (texSampler_) vkDestroySampler(dev, texSampler_, nullptr);
     for (VkPipeline p : {shadowPipe_, prepassPipe_, aoPipe_, opaquePipe_, glassPipe_, skyPipe_, skyLutPipe_, exposurePipe_,
-                         postPipe_, rsmPipe_, giPipe_, taaPipe_, opaque2Pipe_, prepass2Pipe_, strandPrepassPipe_, strandPipe_, lampShadowPipe_, prepassMaskedPipe_, shadowMaskedPipe_})
+                         postPipe_, rsmPipe_, giPipe_, taaPipe_, opaque2Pipe_, prepass2Pipe_, strandPrepassPipe_, strandPipe_, lampShadowPipe_, prepassMaskedPipe_, shadowMaskedPipe_, reflPipe_})
         if (p) vkDestroyPipeline(dev, p, nullptr);
     if (rsmFb_) vkDestroyFramebuffer(dev, rsmFb_, nullptr);
     ctx_->destroyImage(rsmFlux_);
@@ -1369,7 +1415,7 @@ void Renderer::shutdown() {
     ctx_->destroyImage(rsmDepth_);
     vkDestroyPipelineLayout(dev, taaPipeLayout_, nullptr);
     vkDestroyDescriptorSetLayout(dev, taaLayout_, nullptr);
-    for (VkRenderPass rp : {shadowPass_, skyLutPass_, prepass_, aoPass_, mainPass_, finalPass_, rsmPass_, giPass_, taaPass_})
+    for (VkRenderPass rp : {shadowPass_, skyLutPass_, prepass_, aoPass_, mainPass_, finalPass_, rsmPass_, giPass_, taaPass_, reflPass_})
         if (rp) vkDestroyRenderPass(dev, rp, nullptr);
     vkDestroyPipelineLayout(dev, meshLayout_, nullptr);
     vkDestroyPipelineLayout(dev, postLayout_, nullptr);
