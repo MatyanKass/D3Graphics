@@ -180,11 +180,31 @@ void App::shutdown() {
 
 void App::applyPreset(int p) {
     qualityPreset_ = p;
+    RenderSettings& r = settings;
     switch (p) {
-        case 0: settings.aoFullRes = false; settings.renderScale = 0.5f; settings.shadowResolution = 1024; settings.shadowSamples = 8; settings.skySteps = 12; settings.ao = false; break;
-        case 1: settings.aoFullRes = false; settings.renderScale = 0.7f; settings.shadowResolution = 2048; settings.shadowSamples = 12; settings.skySteps = 16; settings.ao = true; settings.aoSamples = 8; break;
-        case 2: settings.aoFullRes = true; settings.renderScale = 0.85f; settings.shadowResolution = 2048; settings.shadowSamples = 16; settings.skySteps = 20; settings.ao = true; settings.aoSamples = 12; break;
-        default: settings.aoFullRes = true; settings.renderScale = 1.0f; settings.shadowResolution = 4096; settings.shadowSamples = 16; settings.skySteps = 24; settings.ao = true; settings.aoSamples = 16; break;
+        case 0:  // Low: weak phones
+            r.renderScale = 0.5f; r.shadowResolution = 1024; r.shadowSamples = 8; r.skySteps = 12;
+            r.ao = false; r.aoFullRes = false; r.gi = false; r.ssr = false; r.planarReflection = false;
+            r.lampShadows = false; r.pileDetail = false; r.taa = true;
+            break;
+        case 1:  // Medium: mid-range phones
+            r.renderScale = 0.7f; r.shadowResolution = 2048; r.shadowSamples = 12; r.skySteps = 16;
+            r.ao = true; r.aoFullRes = false; r.aoSamples = 8; r.gi = true; r.giSamples = 32; r.ssr = false;
+            r.planarReflection = false; r.lampShadows = true; r.lampShadowResolution = 512; r.pileDetail = true;
+            r.pileRadius = 0.6f; r.pileDensity = 0.6f; r.taa = true;
+            break;
+        case 2:  // High
+            r.renderScale = 0.85f; r.shadowResolution = 2048; r.shadowSamples = 16; r.skySteps = 20;
+            r.ao = true; r.aoFullRes = true; r.aoSamples = 12; r.gi = true; r.giSamples = 48; r.ssr = true; r.ssrSteps = 24;
+            r.planarReflection = true; r.lampShadows = true; r.lampShadowResolution = 1024; r.pileDetail = true;
+            r.pileRadius = 1.0f; r.pileDensity = 1.0f; r.taa = true;
+            break;
+        default:  // Ultra: flagship phones and desktop GPUs
+            r.renderScale = 1.0f; r.shadowResolution = 4096; r.shadowSamples = 16; r.skySteps = 24;
+            r.ao = true; r.aoFullRes = true; r.aoSamples = 16; r.gi = true; r.giSamples = 64; r.ssr = true; r.ssrSteps = 40;
+            r.planarReflection = true; r.lampShadows = true; r.lampShadowResolution = 2048; r.pileDetail = true;
+            r.pileRadius = 1.4f; r.pileDensity = 1.5f; r.taa = true;
+            break;
     }
     if (logicalW_) renderer_.resize(logicalW_, logicalH_, settings.renderScale, settings.aoFullRes);
 }
