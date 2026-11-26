@@ -6,6 +6,7 @@
 layout(location = 0) in vec2 vUv;
 layout(location = 0) out vec4 outColor;
 layout(set = 1, binding = 0) uniform sampler2D uHdr;
+layout(set = 1, binding = 1) uniform sampler2D uBloom;
 
 vec3 agxContrast(vec3 x) {
     vec3 x2 = x * x, x4 = x2 * x2;
@@ -35,6 +36,7 @@ void main() {
     else if (rot == 3) uv = vec2(1.0 - uv.y, uv.x);
 
     vec3 c = textureLod(uHdr, uv, 0.0).rgb;  // already exposed (x 1/(1.2 * 2^EV100))
+    if (F.bloom.x > 0.0) c = mix(c, textureLod(uBloom, uv, 0.0).rgb * F.bloom.y, F.bloom.x);
     // Saturation-based exposure 1/(1.2 * 2^EV100) puts the metered average at ~0.104;
     // x1.8 lands it on 0.18, AgX's middle grey.
     c *= 1.8;

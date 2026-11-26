@@ -1,0 +1,33 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Bloom downsample: 13-tap filter (Jimenez 2014). From the full-resolution frame the
+// four 2x2 groups are Karis-weighted so single hot pixels do not flicker into blobs.
+#include "common.glsl"
+
+layout(location = 0) in vec2 vUv;
+layout(location = 0) out vec4 outColor;
+layout(set = 1, binding = 0) uniform sampler2D uSrc;
+
+vec2 gT;
+vec3 s(float x, float y) { return min(textureLod(uSrc, vUv + vec2(x, y) * gT, 0.0).rgb, vec3(6.0e4)); }
+float kw(vec3 c) { return 1.0 / (1.0 + luma(c)); }
+
+void main() {
+    ivec2 size = textureSize(uSrc, 0);
+    gT = 1.0 / vec2(size);
+    vec3 a = s(-2, -2), b = s(0, -2), c = s(2, -2);
+    vec3 d = s(-2, 0), e = s(0, 0), f = s(2, 0);
+    vec3 g = s(-2, 2), h = s(0, 2), i = s(2, 2);
+    vec3 j = s(-1, -1), k = s(1, -1), l = s(-1, 1), m = s(1, 1);
+    vec3 g0 = (j + k + l + m) * 0.25;
+    vec3 g1 = (a + b + d + e) * 0.25, g2 = (b + c + e + f) * 0.25;
+    vec3 g3 = (d + e + g + h) * 0.25, g4 = (e + f + h + i) * 0.25;
+    vec3 col;
+    if (abs(float(size.x) - F.screen.x) < 0.5) {
+        float w0 = 0.5 * kw(g0), w1 = 0.125 * kw(g1), w2 = 0.125 * kw(g2), w3 = 0.125 * kw(g3), w4 = 0.125 * kw(g4);
+        col = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / (w0 + w1 + w2 + w3 + w4);
+    } else {
+        col = g0 * 0.5 + (g1 + g2 + g3 + g4) * 0.125;
+    }
+    outColor = vec4(max(col, vec3(0.0)), 1.0);
+}

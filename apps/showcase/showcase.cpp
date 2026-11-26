@@ -52,6 +52,8 @@ const TrEntry kTr[] = {
     {"ssr", "Screen-space reflections", "Отражения (SSR)"},
     {"planar", "Room reflected in the window", "Отражение комнаты в окне"},
     {"ssrSteps", "Reflection ray steps", "Шагов луча отражений"},
+    {"bloom", "Glow around bright lights (bloom)", "Свечение ярких источников (bloom)"},
+    {"bloomStrength", "Glow strength", "Сила свечения"},
     {"pile", "Close-up detail: rug fibres", "Детализация вблизи: ворс ковра"},
     {"pileRadius", "Detail radius", "Радиус детализации"},
     {"pileDensity", "Fibre density", "Густота ворса"},
@@ -184,25 +186,25 @@ void App::applyPreset(int p) {
     switch (p) {
         case 0:  // Low: weak phones
             r.renderScale = 0.5f; r.shadowResolution = 1024; r.shadowSamples = 8; r.skySteps = 12;
-            r.ao = false; r.aoFullRes = false; r.gi = false; r.ssr = false; r.planarReflection = false;
+            r.ao = false; r.aoFullRes = false; r.gi = false; r.ssr = false; r.planarReflection = false; r.bloom = false;
             r.lampShadows = false; r.pileDetail = false; r.taa = true;
             break;
         case 1:  // Medium: mid-range phones
             r.renderScale = 0.7f; r.shadowResolution = 2048; r.shadowSamples = 12; r.skySteps = 16;
             r.ao = true; r.aoFullRes = false; r.aoSamples = 8; r.gi = true; r.giSamples = 32; r.ssr = false;
-            r.planarReflection = false; r.lampShadows = true; r.lampShadowResolution = 512; r.pileDetail = true;
+            r.planarReflection = false; r.bloom = true; r.lampShadows = true; r.lampShadowResolution = 512; r.pileDetail = true;
             r.pileRadius = 0.6f; r.pileDensity = 0.6f; r.taa = true;
             break;
         case 2:  // High
             r.renderScale = 0.85f; r.shadowResolution = 2048; r.shadowSamples = 16; r.skySteps = 20;
             r.ao = true; r.aoFullRes = true; r.aoSamples = 12; r.gi = true; r.giSamples = 48; r.ssr = true; r.ssrSteps = 24;
-            r.planarReflection = true; r.lampShadows = true; r.lampShadowResolution = 1024; r.pileDetail = true;
+            r.planarReflection = true; r.bloom = true; r.lampShadows = true; r.lampShadowResolution = 1024; r.pileDetail = true;
             r.pileRadius = 1.0f; r.pileDensity = 1.0f; r.taa = true;
             break;
         default:  // Ultra: flagship phones and desktop GPUs
             r.renderScale = 1.0f; r.shadowResolution = 4096; r.shadowSamples = 16; r.skySteps = 24;
             r.ao = true; r.aoFullRes = true; r.aoSamples = 16; r.gi = true; r.giSamples = 64; r.ssr = true; r.ssrSteps = 40;
-            r.planarReflection = true; r.lampShadows = true; r.lampShadowResolution = 2048; r.pileDetail = true;
+            r.planarReflection = true; r.bloom = true; r.lampShadows = true; r.lampShadowResolution = 2048; r.pileDetail = true;
             r.pileRadius = 1.4f; r.pileDensity = 1.5f; r.taa = true;
             break;
     }
@@ -402,6 +404,8 @@ void App::drawSettings() {
             ImGui::Checkbox(tr("ssr"), &settings.ssr);
             ImGui::Checkbox(tr("planar"), &settings.planarReflection);
             ImGui::SliderInt(tr("ssrSteps"), &settings.ssrSteps, 8, 64);
+            ImGui::Checkbox(tr("bloom"), &settings.bloom);
+            ImGui::SliderFloat(tr("bloomStrength"), &settings.bloomStrength, 0.0f, 0.2f, "%.3f");
             ImGui::Checkbox(tr("pile"), &settings.pileDetail);
             ImGui::SliderFloat(tr("pileRadius"), &settings.pileRadius, 0.3f, 2.5f, "%.1f m");
             ImGui::SliderFloat(tr("pileDensity"), &settings.pileDensity, 0.25f, 3.0f, "x%.2f");
