@@ -109,6 +109,7 @@ struct RoomInfo {
     float lampRadius = 0.12f;
     float lampLumens = 800.0f;
     vec3 lampColor{1.0f, 0.72f, 0.45f};  // ~2900 K, luminance-normalised in code
+    bool lampDisk = true;                // flat ceiling fixture: Lambertian disk facing down
     uint32_t lampMaterial = 0;           // emissive material updated with the lamp state
 };
 

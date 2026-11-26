@@ -38,6 +38,9 @@ layout(std140, set = 0, binding = 0) uniform Frame {
     vec4 taa;               // x,y jitter (pixels), z frame index, w 1 = reset history
     vec4 giParams;          // x gather radius (m), y samples, z enabled, w strength
     vec4 sunRadiance;       // rgb sun illuminance for the RSM (lux), w light-space square side (m)
+    mat4 lampViewProj;      // ceiling lamp shadow (perspective, forward Z, looking down)
+    vec4 lampShadowParams;  // x near, y far, z tan(fov/2), w enabled
+    vec4 lampDir;           // xyz emission axis (flat fixture: down), w 1 = cosine (disk) emitter
 } F;
 
 layout(std430, set = 0, binding = 4) buffer Exposure {

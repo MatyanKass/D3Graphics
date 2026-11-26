@@ -6,6 +6,7 @@
 
 layout(set = 0, binding = 1) uniform sampler2D uShadow;   // raw depth, nearest
 layout(set = 0, binding = 2) uniform sampler2D uSkyLut;   // sky-view LUT (cd/m2, not exposed)
+layout(set = 0, binding = 10) uniform sampler2D uLampShadow;  // ceiling lamp, raw depth
 
 // ---- BRDF -----------------------------------------------------------------
 float D_GGX(float NoH, float a) {
@@ -100,6 +101,47 @@ float sunShadow(vec3 P, vec3 N, vec2 pixel) {
     return lit / float(n);
 }
 
+// ---- Ceiling lamp shadow: PCSS in a perspective map -------------------------
+// Penumbra (diameter) at the receiver for a disk light of radius r_L:
+// w = 2 r_L (z_r - z_b) / z_b, with z the distances from the lamp along its axis.
+float lampLinearDepth(float d) {
+    float n = F.lampShadowParams.x, f = F.lampShadowParams.y;
+    return n * f / (f - d * (f - n));
+}
+float lampShadow(vec3 P, vec3 N, vec2 pixel) {
+    if (F.lampShadowParams.w < 0.5) return 1.0;
+    float res = float(textureSize(uLampShadow, 0).x);
+    vec4 c0 = F.lampViewProj * vec4(P, 1.0);
+    if (c0.w <= 0.01) return 1.0;
+    float zr = c0.w;                                       // distance along the axis
+    float tanH = F.lampShadowParams.z;
+    float uvPerM = 1.0 / (2.0 * zr * tanH);                // at the receiver depth
+    float texelM = 1.0 / (uvPerM * res);
+    vec4 c = F.lampViewProj * vec4(P + N * (2.0 * texelM), 1.0);
+    vec2 uv = c.xy / c.w * 0.5 + 0.5;
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return 1.0;
+    float zrb = c.w - 1.5 * texelM;
+    float ang = ignT(pixel) * 2.0 * PI;
+    mat2 rot = mat2(cos(ang), sin(ang), -sin(ang), cos(ang));
+    float rL = F.lampPos.w;
+    float search = clamp(rL * uvPerM, 2.0 / res, 0.08);
+    float bsum = 0.0, nb = 0.0;
+    for (int i = 0; i < 12; ++i) {
+        float zb = lampLinearDepth(textureLod(uLampShadow, uv + rot * kPoisson[i] * search, 0.0).r);
+        if (zb < zrb) { bsum += zb; nb += 1.0; }
+    }
+    if (nb < 0.5) return 1.0;
+    float zb = bsum / nb;
+    float pen = rL * (zr - zb) / max(zb, 0.05);            // radius in metres at the receiver
+    float r = clamp(pen * uvPerM, 1.5 / res, 0.08);
+    float lit = 0.0;
+    for (int i = 0; i < 16; ++i) {
+        float z = lampLinearDepth(textureLod(uLampShadow, uv + rot * kPoisson[i] * r, 0.0).r);
+        lit += z >= zrb ? 1.0 : 0.0;
+    }
+    return lit / 16.0;
+}
+
 // ---- Window as an area light -----------------------------------------------
 // Irradiance from a uniformly bright polygon (Lambert's formula), clipped to the
 // receiver's upper hemisphere. Returns the form factor * pi (multiply by radiance).
@@ -192,8 +234,10 @@ vec3 shade(Surface s, vec2 pixel, float ao) {
         float dist2 = max(dot(d, d), 1e-4);
         vec3 Ld = d * inversesqrt(dist2);
         float aMin = clamp(F.lampPos.w / sqrt(dist2), 0.0, 1.0);
-        vec3 E = F.lampIntensity.rgb / dist2;
-        col += brdfDirect(s, Ld, aMin) * E;
+        // Flat ceiling fixture: Lambertian disk, intensity I0 cos(theta) along its axis.
+        float emitCos = F.lampDir.w > 0.5 ? max(0.0, dot(-Ld, F.lampDir.xyz)) : 1.0;
+        vec3 E = F.lampIntensity.rgb * emitCos / dist2;
+        if (emitCos > 0.0 && dot(s.N, Ld) > 0.0) col += brdfDirect(s, Ld, aMin) * E * lampShadow(s.P, s.N, pixel);
     }
     return col;
 }

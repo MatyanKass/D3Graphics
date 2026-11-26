@@ -38,6 +38,8 @@ struct RenderSettings {
     float giRadius = 2.0f;        // gather radius, m
     int giSamples = 48;
     float giStrength = 1.0f;
+    bool lampShadows = true;      // soft shadows from the ceiling lamp
+    int lampShadowResolution = 1024;
     bool pileDetail = true;       // real strands on rugs near the camera
     float pileRadius = 1.0f;      // detail radius, m
     float pileDensity = 1.0f;     // strand density multiplier
@@ -139,6 +141,11 @@ private:
     VkSampler texSampler_ = VK_NULL_HANDLE;
     VkPipeline opaque2Pipe_ = VK_NULL_HANDLE, prepass2Pipe_ = VK_NULL_HANDLE;
     VkPipeline strandPrepassPipe_ = VK_NULL_HANDLE, strandPipe_ = VK_NULL_HANDLE;
+    Image lampShadow_;
+    VkFramebuffer lampShadowFb_ = VK_NULL_HANDLE;
+    VkPipeline lampShadowPipe_ = VK_NULL_HANDLE;
+    int lampShadowRes_ = 0;
+    void createLampShadow(int res);
     std::array<Buffer, kFramesInFlight> pileBuf_{};
     void createTextureArrays();
     bool historyValid_ = false;

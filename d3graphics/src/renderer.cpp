@@ -19,6 +19,7 @@
 #include "spv/taa_frag.h"
 #include "spv/strand_vert.h"
 #include "spv/strand_frag.h"
+#include "spv/lampshadow_vert.h"
 
 namespace d3::gfx {
 
@@ -36,6 +37,8 @@ struct FrameUBO {
     vec4 aoParams;
     mat4 prevViewProj, invShadowViewProj;
     vec4 taa, giParams, sunRadiance;
+    mat4 lampViewProj;
+    vec4 lampShadowParams, lampDir;
 };
 
 struct PushConstants {
@@ -424,7 +427,7 @@ void Renderer::createStaticResources() {
     skyLutFb_ = makeFb(dev, skyLutPass_, {skyLut_.view}, kSkyLutW, kSkyLutH);
 
     // Descriptor layouts
-    VkDescriptorSetLayoutBinding g[9] = {
+    VkDescriptorSetLayoutBinding g[10] = {
         {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_ALL, nullptr},
         {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
@@ -434,9 +437,10 @@ void Renderer::createStaticResources() {
         {7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        {10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
     };
     VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    lci.bindingCount = 9;
+    lci.bindingCount = 10;
     lci.pBindings = g;
     D3_VK_CHECK(vkCreateDescriptorSetLayout(dev, &lci, nullptr, &globalLayout_));
     VkDescriptorSetLayoutBinding h{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
@@ -521,6 +525,7 @@ void Renderer::createStaticResources() {
 
     createTextureArrays();
     createShadowMap(2048);
+    createLampShadow(1024);
     updateMultiScatter(10.0f);
 }
 
@@ -637,7 +642,22 @@ void Renderer::createShadowMap(int res) {
     imageBarrier(cmd, shadow_.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                  VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
     ctx_->endOneShot(cmd);
-    if (globalSet_[0]) writeGlobalSets();
+    if (globalSet_[0] && shadow_.view && lampShadow_.view) writeGlobalSets();
+}
+
+void Renderer::createLampShadow(int res) {
+    VkDevice dev = ctx_->device;
+    if (lampShadowFb_) vkDestroyFramebuffer(dev, lampShadowFb_, nullptr);
+    if (lampShadow_.image) ctx_->destroyImage(lampShadow_);
+    lampShadow_ = ctx_->createImage(uint32_t(res), uint32_t(res), VK_FORMAT_D16_UNORM,
+                                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
+    lampShadowFb_ = makeFb(dev, shadowPass_, {lampShadow_.view}, uint32_t(res), uint32_t(res));
+    lampShadowRes_ = res;
+    VkCommandBuffer cmd = ctx_->beginOneShot();
+    imageBarrier(cmd, lampShadow_.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                 VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+    ctx_->endOneShot(cmd);
+    if (globalSet_[0] && shadow_.view && lampShadow_.view) writeGlobalSets();
 }
 
 void Renderer::updateMultiScatter(float aerosol) {
@@ -668,7 +688,8 @@ void Renderer::writeGlobalSets() {
         VkDescriptorImageInfo ta{texSampler_, texView_[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkDescriptorImageInfo tn{texSampler_, texView_[1], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkDescriptorBufferInfo pbi{pileBuf_[f].buffer, 0, VK_WHOLE_SIZE};
-        VkWriteDescriptorSet w[9]{};
+        VkDescriptorImageInfo lsi{nearestClamp_, lampShadow_.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet w[10]{};
         for (auto& x : w) {
             x.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             x.dstSet = globalSet_[f];
@@ -683,7 +704,8 @@ void Renderer::writeGlobalSets() {
         w[6].dstBinding = 7; w[6].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w[6].pImageInfo = &ta;
         w[7].dstBinding = 8; w[7].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w[7].pImageInfo = &tn;
         w[8].dstBinding = 9; w[8].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[8].pBufferInfo = &pbi;
-        vkUpdateDescriptorSets(ctx_->device, 9, w, 0, nullptr);
+        w[9].dstBinding = 10; w[9].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w[9].pImageInfo = &lsi;
+        vkUpdateDescriptorSets(ctx_->device, 10, w, 0, nullptr);
     }
 }
 
@@ -697,7 +719,8 @@ void Renderer::createPipelines() {
                    expCs = mod(exposure_comp, sizeof exposure_comp), aoFs = mod(ssao_frag, sizeof ssao_frag),
                    rsmVs = mod(rsm_vert, sizeof rsm_vert), rsmFs = mod(rsm_frag, sizeof rsm_frag),
                    giFs = mod(gi_frag, sizeof gi_frag), taaFs = mod(taa_frag, sizeof taa_frag),
-                   strandVs = mod(strand_vert, sizeof strand_vert), strandFs = mod(strand_frag, sizeof strand_frag);
+                   strandVs = mod(strand_vert, sizeof strand_vert), strandFs = mod(strand_frag, sizeof strand_frag),
+                   lampVs = mod(lampshadow_vert, sizeof lampshadow_vert);
 
     PipeDesc d;
     d.layout = meshLayout_;
@@ -706,6 +729,8 @@ void Renderer::createPipelines() {
     d.depthTest = true; d.depthWrite = true; d.depthOp = VK_COMPARE_OP_LESS_OR_EQUAL; d.cull = VK_CULL_MODE_NONE;
     d.depthBias = true; d.hasColor = false;
     shadowPipe_ = makePipeline(dev, d);
+    d.vs = lampVs;
+    lampShadowPipe_ = makePipeline(dev, d);
     // Depth prepass (same vertex shader as the opaque pass, invariant position)
     d = PipeDesc{};
     d.layout = meshLayout_; d.vs = meshVs; d.fs = VK_NULL_HANDLE; d.pass = prepass_; d.meshInput = true;
@@ -774,7 +799,7 @@ void Renderer::createPipelines() {
     cci.layout = postLayout_;
     D3_VK_CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cci, nullptr, &exposurePipe_));
 
-    for (VkShaderModule m : {meshVs, shadowVs, opaqueFs, glassFs, fullVs, skyFs, skyLutFs, postFs, expCs, aoFs, rsmVs, rsmFs, giFs, taaFs, strandVs, strandFs})
+    for (VkShaderModule m : {meshVs, shadowVs, opaqueFs, glassFs, fullVs, skyFs, skyLutFs, postFs, expCs, aoFs, rsmVs, rsmFs, giFs, taaFs, strandVs, strandFs, lampVs})
         vkDestroyShaderModule(dev, m, nullptr);
     writeGlobalSets();
 }
@@ -952,6 +977,10 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         createShadowMap(s.shadowResolution);
     }
     if (s.aerosol != msAerosol_) updateMultiScatter(s.aerosol);
+    if (s.lampShadowResolution != lampShadowRes_) {
+        vkDeviceWaitIdle(ctx_->device);
+        createLampShadow(s.lampShadowResolution);
+    }
 
     // ---- CPU: sun, sky lighting, room light balance ----
     // Sun in world compass frame (+X east, +Z south), rotated into room space where +Z
@@ -1028,7 +1057,15 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     u.roomMax = vec4(room.interiorMax, 0.0f);
     u.indirect = vec4(indirect, 0.0f);
     u.lampPos = vec4(room.lampPos, room.lampRadius);
-    u.lampIntensity = vec4(lampRgb * (room.lampLumens / (4 * kPi)), lampOn ? 1.0f : 0.0f);
+    // Isotropic sphere: I = Phi / (4 pi). Lambertian disk facing down: I(theta) = I0 cos theta,
+    // I0 = Phi / pi.
+    u.lampIntensity = vec4(lampRgb * (room.lampLumens / (room.lampDisk ? kPi : 4 * kPi)), lampOn ? 1.0f : 0.0f);
+    u.lampDir = vec4(0.0f, -1.0f, 0.0f, room.lampDisk ? 1.0f : 0.0f);
+    const float lampFov = 150.0f * kDegToRad, lampNear = 0.05f, lampFar = 8.0f;
+    u.lampViewProj = perspectiveVk(lampFov, 1.0f, lampNear, lampFar) *
+                     lookDir(room.lampPos - vec3(0, 0.02f, 0), vec3(0, -1, 0), vec3(0, 0, 1));
+    bool lampShadowOn = lampOn && s.lampShadows;
+    u.lampShadowParams = vec4(lampNear, lampFar, std::tan(lampFov * 0.5f), lampShadowOn ? 1.0f : 0.0f);
     // Blocker search radius: penumbra for blockers up to 6 m away.
     float searchTex = std::fmax(2.0f, 6.0f * 2.0f * std::tan(atmo_.sunAngularRadius) / texel);
     u.shadowParams = vec4(texel, depthRange, std::fmin(searchTex, 24.0f), float(std::clamp(s.shadowSamples, 4, 16)));
@@ -1127,6 +1164,21 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
         setViewport(cmd, uint32_t(shadowRes_), uint32_t(shadowRes_));
         if (u.shadowExtra.z > 0.5f) drawMeshes(shadowPipe_, DrawKind::Opaque, true);
+        vkCmdEndRenderPass(cmd);
+    }
+    // Ceiling lamp shadow map
+    if (lampShadowOn) {
+        VkClearValue cv{};
+        cv.depthStencil = {1.0f, 0};
+        VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        bi.renderPass = shadowPass_;
+        bi.framebuffer = lampShadowFb_;
+        bi.renderArea = {{0, 0}, {uint32_t(lampShadowRes_), uint32_t(lampShadowRes_)}};
+        bi.clearValueCount = 1;
+        bi.pClearValues = &cv;
+        vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
+        setViewport(cmd, uint32_t(lampShadowRes_), uint32_t(lampShadowRes_));
+        drawMeshes(lampShadowPipe_, DrawKind::Opaque, true);
         vkCmdEndRenderPass(cmd);
     }
     // Reflective shadow map
@@ -1274,6 +1326,8 @@ void Renderer::shutdown() {
     for (VkFramebuffer fb : finalFbs_) vkDestroyFramebuffer(dev, fb, nullptr);
     finalFbs_.clear();
     if (shadowFb_) vkDestroyFramebuffer(dev, shadowFb_, nullptr);
+    if (lampShadowFb_) vkDestroyFramebuffer(dev, lampShadowFb_, nullptr);
+    ctx_->destroyImage(lampShadow_);
     if (skyLutFb_) vkDestroyFramebuffer(dev, skyLutFb_, nullptr);
     for (int a = 0; a < 2; ++a) {
         if (texView_[a]) vkDestroyImageView(dev, texView_[a], nullptr);
@@ -1281,7 +1335,7 @@ void Renderer::shutdown() {
     }
     if (texSampler_) vkDestroySampler(dev, texSampler_, nullptr);
     for (VkPipeline p : {shadowPipe_, prepassPipe_, aoPipe_, opaquePipe_, glassPipe_, skyPipe_, skyLutPipe_, exposurePipe_,
-                         postPipe_, rsmPipe_, giPipe_, taaPipe_, opaque2Pipe_, prepass2Pipe_, strandPrepassPipe_, strandPipe_})
+                         postPipe_, rsmPipe_, giPipe_, taaPipe_, opaque2Pipe_, prepass2Pipe_, strandPrepassPipe_, strandPipe_, lampShadowPipe_})
         if (p) vkDestroyPipeline(dev, p, nullptr);
     if (rsmFb_) vkDestroyFramebuffer(dev, rsmFb_, nullptr);
     ctx_->destroyImage(rsmFlux_);
