@@ -425,11 +425,11 @@ earlier notes was a voice-typing error for YudUi.)
 |---|---|
 | M0 | done: CMake, d3core, tests, CI workflow written (cannot run: account Actions problem) |
 | M1 | not started (CPU path tracer) |
-| M2 | mostly done: Vulkan RHI, passes, desktop + headless, Android shell with controls; APK build blocked (see Status) |
+| M2 | done: Vulkan RHI, passes, desktop + headless, Android shell with controls; APK 0.1.0 built in the container (Android SDK in /opt/android-sdk, NDK 27.3.13750724) and sent to the owner; on-device run [NEEDS TEST] |
 | M3 | mostly done: physical camera/exposure, physical sky + time of day, sun shadows with physical penumbra, SSAO, AgX. Missing: area-light shadows, spot lights, sun patch as a secondary light source for indirect |
 
 Next steps for D3Graphics (in order):
-1. Get the APK built (owner's choice: fix Actions billing, make repo public, or allow dl.google.com in the environment network settings, or build on the owner's PC).
+1. Owner runs APK 0.1.0 on Redmi Note 8 Pro: start-up, rotation, touch, FPS per preset. (dl.google.com now allowed in the environment; build: `apps/showcase/android`, `local.properties` sdk.dir=/opt/android-sdk, `./gradlew assembleRelease -Pd3.ndkVersion=27.3.13750724`.)
 2. Indirect light with spatial variation: sun patch / window as secondary sources (cheap probe grid baked by the CPU path tracer M1).
 3. Glass flagship (M4): screen-space refraction with distance blur, ribbed door glass, aquarium.
 4. Seeded procedural materials and detail radius (M6).
