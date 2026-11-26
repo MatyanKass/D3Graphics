@@ -18,6 +18,7 @@ Markers, same discipline as FythOS docs:
 | Date | State |
 |---|---|
 | 2026-11-26 | Plan written. No engine code yet. Decisions D1–D8 proposed, not all confirmed. |
+| 2026-11-26 (late) | **v0.1 code**: d3core (math, sun, atmosphere + multi-scattering, tests pass), d3graphics Vulkan renderer (sky LUT, PCSS sun shadows with physical penumbra, window polygon light, split-flux interreflection, SSAO, glass pane Fresnel, auto exposure, AgX, pre-rotation), showcase app (room, stick, speed multiplier, look drag, settings EN/RU), desktop + headless runner, Android project. Verified on lavapipe with validation layers: 0 errors. **APK not built yet**: GitHub-hosted Actions fail in 2 s for every private repo of the account (same in YudUi), and the container cannot reach dl.google.com (owner declined adding it). |
 
 ---
 
@@ -104,14 +105,20 @@ IDs are stable; refer to them in commits and reviews.
 
 | ID | Decision | Status |
 |---|---|---|
-| D1 | Core language **C++20**, public boundary is a **C API** (Unity P/Invoke, Unreal plugin, JNI for Android and Minecraft, any native game). | proposed, owner earlier leaned to native; [OPEN] confirm |
-| D2 | GPU API **Vulkan 1.1 baseline** with optional features (ray query, descriptor indexing, subgroups, fp16) probed at runtime. Works on Mali-G52/G76 and GTX 1660. | proposed; G52 Vulkan 1.1 [FROM MEMORY][NEEDS TEST] |
-| D3 | Shaders in **Slang**: one source, emitted as SPIR-V (Vulkan), HLSL (Unity / Unreal), GLSL (Iris for Minecraft later). Fallback if Slang is a problem on Android builds: GLSL + glslang. | proposed |
+| D1 | Core language **C++20**, public boundary is a **C API** (Unity P/Invoke, Unreal plugin, JNI for Android and Minecraft, any native game). | confirmed 2026-11-26 |
+| D2 | GPU API **Vulkan 1.1 baseline** with optional features (ray query, descriptor indexing, subgroups, fp16) probed at runtime. Works on Mali-G52/G76 and GTX 1660. | confirmed; G52/G76 Vulkan 1.1 [FROM MEMORY][NEEDS TEST] |
+| D3 | Shaders in **Slang**: one source, emitted as SPIR-V (Vulkan), HLSL (Unity / Unreal), GLSL (Iris for Minecraft later). Fallback if Slang is a problem on Android builds: GLSL + glslang. | owner said ok; superseded for now by D9 |
 | D4 | **Monorepo** in `MatyanKass/D3Graphics` for d3core + d3graphics + d3physics until the owner creates separate repos (Claude cannot create repos in this environment). | owner agreed "keep everything in D3Graphics" |
 | D5 | Build: CMake; Android via Gradle + NDK, GameActivity; desktop window via GLFW (or SDL3). | proposed |
 | D6 | **Everything seeded and deterministic** (procedural textures, fracture patterns, particle emission, noise). Physics fixed time step. | from G9, P3 |
 | D7 | SI units everywhere; light in photometric units (lux, cd, cd/m²), camera in EV. | plan |
-| D8 | License: **Apache-2.0** recommended (permissive, patent grant, good for adoption in Unity/Unreal projects). | [OPEN] |
+| D8 | License: **Apache-2.0** (permissive, patent grant, good for adoption in Unity/Unreal projects). | confirmed 2026-11-26 |
+| D9 | D3 revised: shaders are **GLSL 450 compiled by glslangValidator** for now (Slang compiler is not downloadable in Claude's container: GitHub releases blocked; `slangpy` wheel has no CLI). Cross-target output later via **SPIRV-Cross** (SPIR-V → HLSL/MSL/GLSL), which gives the same "write once" goal. Revisit Slang when tooling is available. | 2026-11-26 |
+| D10 | First platform: **phone (APK)**, owner tests on Redmi Note 8 Pro. Desktop build kept for development and headless checks. | owner 2026-11-26 |
+| D11 | UI language: **English by default, Russian switchable** in settings. | owner 2026-11-26 |
+| D12 | Order: D3Graphics base first (colour, light, shadows), then D3Physics up to tests, then the ice showcase. | owner 2026-11-26 |
+| D13 | Ice showcase replicates the reference video as closely as possible, **real time speed (no slow motion)**; the ice physics is computed by D3Physics. | owner 2026-11-26 |
+| D14 | Content: Claude decides room contents. Headless Blender works in the container (`pip install bpy` → 5.3.0, verified 2026-11-26): models can be built/checked in real Blender, Cycles renders can serve as reference images. | 2026-11-26 |
 
 Note on G13 (no ray casting): "ray tracing" only means answering "what is visible from here in
 that direction". Real-time mode uses rasterization, analytic models, screen-space methods,
@@ -403,8 +410,29 @@ runnable and a proof (test output, image, or owner measurement).
 | M11 | S2 / S3 | videos |
 | M12 | C API, Unity / Unreal plugin prototypes | |
 
-Backlog: sand / snow MPM, cloth, wind field, Minecraft combo, Kinex engine, Udemy material,
-plate tectonics.
+Backlog: sand / snow MPM, cloth, wind field, Minecraft combo, Kinex engine, plate tectonics.
+
+External consumer (owner's YudUi, "New Gen", only at the very end of that project): **water
+player** — audio-reactive water surface behind a transparent window (bass = large slow
+waves, highs = fine ripples), desktop behind refracted through the water, UI reflected in it.
+Physics from D3Physics (heightfield waves), image from D3Graphics (water optics). Source:
+`YudUi docs/newgen/FEEDBACK.md` on branch `claude/new-gen-features-bugs-uj0eq0`. ("Udemy" in
+earlier notes was a voice-typing error for YudUi.)
+
+### Progress against milestones (2026-11-26)
+
+| M | State |
+|---|---|
+| M0 | done: CMake, d3core, tests, CI workflow written (cannot run: account Actions problem) |
+| M1 | not started (CPU path tracer) |
+| M2 | mostly done: Vulkan RHI, passes, desktop + headless, Android shell with controls; APK build blocked (see Status) |
+| M3 | mostly done: physical camera/exposure, physical sky + time of day, sun shadows with physical penumbra, SSAO, AgX. Missing: area-light shadows, spot lights, sun patch as a secondary light source for indirect |
+
+Next steps for D3Graphics (in order):
+1. Get the APK built (owner's choice: fix Actions billing, make repo public, or allow dl.google.com, or build on owner's PC).
+2. Indirect light with spatial variation: sun patch / window as secondary sources (cheap probe grid baked by the CPU path tracer M1).
+3. Glass flagship (M4): screen-space refraction with distance blur, ribbed door glass, aquarium.
+4. Seeded procedural materials and detail radius (M6).
 
 ---
 
@@ -457,3 +485,4 @@ plate tectonics.
 |---|---|
 | 2026-11-24 | Discussion: tiers, glass physics, FythOS context, Minecraft / Iris status, MatyanRT review. |
 | 2026-11-26 | Requirements captured, plan written. |
+| 2026-11-26 | Reference video analysed. Owner answers: phone first, replicate the video, C++/Vulkan, Apache-2.0, EN default UI, graphics then physics. v0.1 renderer + showcase written and verified headless; sky model calibrated (multiple scattering added after tests showed single scattering 2-3x too dark). |
