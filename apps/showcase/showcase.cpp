@@ -98,7 +98,7 @@ bool App::init(Context& ctx, VkFormat outFormat, VkImageLayout outLayout, float 
     buildRoom(scene_, 20261126);
     if (!renderer_.init(ctx, scene_, outFormat, outLayout)) return false;
     // Default preset by GPU class: flagship Adreno (7xx/8xx, e.g. Xiaomi 15 = Adreno 830)
-    // and desktop GPUs start on High, other mobile GPUs (Mali etc.) on Medium.
+    // starts on Ultra, desktop GPUs on High, other mobile GPUs (Mali etc.) on Medium.
     bool mobileGpu = ctx.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
     bool flagshipAdreno = false;
     if (const char* a = std::strstr(ctx.props.deviceName, "Adreno")) {
@@ -107,7 +107,8 @@ bool App::init(Context& ctx, VkFormat outFormat, VkImageLayout outLayout, float 
             if (*c >= '0' && *c <= '9') { model = std::atoi(c); break; }
         flagshipAdreno = model >= 730;
     }
-    applyPreset(mobileGpu && !flagshipAdreno ? 1 : 2);
+    // Owner's rule: the quality bar is set by the flagship (Xiaomi 15). Ultra there.
+    applyPreset(flagshipAdreno ? 3 : (mobileGpu ? 1 : 2));
     camera.pos = vec3(2.0f, 1.5f, 0.55f);
     camera.yaw = 0.05f;
     camera.pitch = -0.12f;

@@ -121,6 +121,7 @@ IDs are stable; refer to them in commits and reviews.
 | D12 | Order: D3Graphics base first (colour, light, shadows), then D3Physics up to tests, then the ice showcase. | owner 2026-11-26 |
 | D13 | Ice showcase replicates the reference video as closely as possible, **real time speed (no slow motion)**; the ice physics is computed by D3Physics. | owner 2026-11-26 |
 | D14 | Content: Claude decides room contents. Headless Blender works in the container (`pip install bpy` → 5.3.0, verified 2026-11-26): models can be built/checked in real Blender, Cycles renders can serve as reference images. | 2026-11-26 |
+| D15 | **Quality bar is set by the flagship, never lowered for weak devices.** Every feature is designed for Xiaomi 15 (Adreno 830) and GTX 1660 at full quality first; weaker GPUs get scaled-down variants of the same physics, not the other way round. On flagship Adreno the showcase starts on Ultra. Hardware ray query is used where present (Adreno 830 [NEEDS TEST]) instead of being avoided. | owner 2026-11-26 |
 
 Note on G13 (no ray casting): "ray tracing" only means answering "what is visible from here in
 that direction". Real-time mode uses rasterization, analytic models, screen-space methods,
