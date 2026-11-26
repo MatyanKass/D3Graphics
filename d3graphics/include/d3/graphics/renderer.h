@@ -33,6 +33,7 @@ struct RenderSettings {
     float aoRadius = 0.3f;       // metres
     float aoPower = 1.0f;
     int aoSamples = 10;
+    bool aoFullRes = true;        // full-resolution AO (fine creases); half on weak GPUs
     bool taa = true;              // temporal anti-aliasing
     bool gi = true;               // one-bounce sunlight from a reflective shadow map
     float giRadius = 2.0f;        // gather radius, m
@@ -77,7 +78,7 @@ public:
     void shutdown();
 
     // Logical (unrotated) output size; internal targets follow renderScale.
-    void resize(uint32_t width, uint32_t height, float renderScale);
+    void resize(uint32_t width, uint32_t height, float renderScale, bool aoFullRes = true);
     // Output images (swapchain or offscreen). physW/physH are the image sizes;
     // transform 0..3 = rotation applied for Android pre-rotation.
     void setOutputs(const std::vector<VkImageView>& views, uint32_t physW, uint32_t physH, int transform);
@@ -112,6 +113,7 @@ private:
     // Images
     Image shadow_, skyLut_, multiScatter_, hdr_, depth_, ao_;
     uint32_t aoW_ = 0, aoH_ = 0;
+    bool aoFull_ = true;
     VkRenderPass prepass_ = VK_NULL_HANDLE, aoPass_ = VK_NULL_HANDLE;
     VkFramebuffer prepassFb_ = VK_NULL_HANDLE, aoFb_ = VK_NULL_HANDLE;
     VkPipeline prepassPipe_ = VK_NULL_HANDLE, aoPipe_ = VK_NULL_HANDLE;

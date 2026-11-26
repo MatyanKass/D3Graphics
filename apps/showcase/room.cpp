@@ -10,6 +10,9 @@
 //   door wall    z = 0 : door near the desk corner, world map, clothes rack
 // Furniture and objects are models (apps/showcase/models/*.cpp) placed by name;
 // a model that does not exist yet is simply skipped.
+#include <algorithm>
+#include <cmath>
+
 #include "models/model.h"
 #include "showcase.h"
 
@@ -168,12 +171,81 @@ void buildRoom(Scene& sc, uint64_t seed) {
     crown({0, 0, D}, {W, 0, D});
     crown({0, 0, 0}, {0, 0, D});
     crown({W, 0, 0}, {W, 0, D});
-    // Baseboards (laminate-matching skirting, 6 cm)
-    uint32_t skirtM = sc.addMaterial(mat("room/skirting", srgb(214, 196, 166), 0.45f));
-    b.roundedBox({0, 0, 0}, {DX0, 0.06f, 0.012f}, 0.003f); add(skirtM);
-    b.roundedBox({DX1, 0, 0}, {W, 0.06f, 0.012f}, 0.003f); add(skirtM);
-    b.roundedBox({0, 0, 0}, {0.012f, 0.06f, D}, 0.003f); add(skirtM);
-    b.roundedBox({W - 0.012f, 0, 0}, {W, 0.06f, D}, 0.003f); add(skirtM);
+    // Skirting: 70 x 16 mm laminate-matching PVC profile with a rounded top edge, a
+    // decorative groove and a cable channel, swept along each wall. Inner corners get
+    // corner caps, the ends at the door casing get end caps.
+    {
+        Material sk = mat("room/skirting", vec3(1.0f), 0.42f);
+        sk.albedoTexture = sc.addTexture(
+            "room/skirting-print",
+            [](float u, float v) {
+                // Wood print along the profile (u = along the wall in metres-ish, v = across)
+                float g = fbm2(u * 3.0f, v * 40.0f, 91, 4, 0);
+                float s2 = fbm2(u * 0.8f, v * 6.0f, 92, 3, 0);
+                vec3 c = srgb(220, 202, 170) * (0.93f + 0.1f * g) * (0.97f + 0.06f * s2);
+                return vec4(c.x, c.y, c.z, 0.38f + 0.08f * g);
+            });
+        sk.uvScaleU = 1.0f / 2.5f;
+        sk.uvScaleV = 1.0f / 0.07f;
+        uint32_t skirtM = sc.addMaterial(sk);
+        // Profile in (distance from wall d, height y), from the floor at the front, up the
+        // face, over the rounded top, back to the wall.
+        std::vector<vec2> prof;
+        prof.push_back({0.016f, 0.0f});
+        prof.push_back({0.016f, 0.040f});
+        prof.push_back({0.0135f, 0.041f});   // groove
+        prof.push_back({0.0135f, 0.044f});
+        prof.push_back({0.016f, 0.045f});
+        prof.push_back({0.016f, 0.056f});
+        for (int i = 1; i <= 6; ++i) {        // rounded top edge, r = 9 mm
+            float a = float(i) / 6.0f * 1.5707963f;
+            prof.push_back({0.007f + 0.009f * std::cos(a), 0.061f + 0.009f * std::sin(a)});
+        }
+        prof.push_back({0.0006f, 0.070f});  // stop just short of the wall: no z-fighting
+        // Sweep along a wall: start point a (on the wall base), direction along the wall,
+        // inward normal n (into the room), length L.
+        auto sweep = [&](vec3 a, vec3 along, vec3 n, float L) {
+            int np = int(prof.size());
+            b.sheet(1, np - 1, [&](float s, float t) {
+                float fi = t * float(np - 1);
+                int i0 = std::min(int(fi), np - 2);
+                float f = fi - float(i0);
+                vec2 q{prof[i0].x + (prof[i0 + 1].x - prof[i0].x) * f, prof[i0].y + (prof[i0 + 1].y - prof[i0].y) * f};
+                return a + along * (s * L) + n * (q.x + 0.0004f) + vec3(0, q.y, 0);
+            });
+            // End caps (flat, slightly inset look comes from the profile itself)
+            for (int e = 0; e < 2; ++e) {
+                vec3 o = a + along * (e ? L : 0.0f);
+                for (int i = 0; i + 1 < np; ++i) {
+                    vec3 p0 = o + n * prof[i].x + vec3(0, prof[i].y, 0);
+                    vec3 p1 = o + n * prof[i + 1].x + vec3(0, prof[i + 1].y, 0);
+                    vec3 base = o + vec3(0, prof[i].y, 0);
+                    vec3 base1 = o + vec3(0, prof[i + 1].y, 0);
+                    MeshBuilder cap;
+                    cap.quad(base, p0 - base, base1 - base);
+                    (void)p1;
+                    b.append(cap);
+                }
+            }
+            sc.add(b, skirtM);
+            sc.draws.back().twoSided = true;
+        };
+        sweep({0, 0, 0}, {1, 0, 0}, {0, 0, 1}, DX0 - 0.07f);            // door wall, left of the door casing
+        sweep({DX1 + 0.07f, 0, 0}, {1, 0, 0}, {0, 0, 1}, W - DX1 - 0.07f);
+        sweep({0, 0, 0}, {0, 0, 1}, {1, 0, 0}, D);                       // bed wall
+        sweep({W, 0, 0}, {0, 0, 1}, {-1, 0, 0}, D);                      // desk wall
+        sweep({0, 0, D}, {1, 0, 0}, {0, 0, -1}, W);                      // window wall
+        // Inner corner caps: small rounded blocks hiding the mitre
+        const vec3 corners[4] = {{0, 0, 0}, {W, 0, 0}, {0, 0, D}, {W, 0, D}};
+        for (const vec3& c : corners) {
+            float sx = c.x < 0.5f ? 1.0f : -1.0f, sz = c.z < 0.5f ? 1.0f : -1.0f;
+            vec3 mn(std::fmin(c.x, c.x + sx * 0.022f), 0.0f, std::fmin(c.z, c.z + sz * 0.022f));
+            vec3 mx(std::fmax(c.x, c.x + sx * 0.022f), 0.074f, std::fmax(c.z, c.z + sz * 0.022f));
+            b.roundedBox(mn, mx, 0.004f, 2);
+            sc.add(b, skirtM);
+        }
+    }
+
     // Ceiling light: flat round fixture
     b.lathe(vec3(R.lampPos.x, H - 0.07f, R.lampPos.z), {{0.0f, 0.0f}, {0.20f, 0.0f}, {0.22f, 0.03f}, {0.22f, 0.07f}}, 48, true, false);
     sc.add(b, lampM, DrawKind::Opaque, false);

@@ -47,6 +47,11 @@ const TrEntry kTr[] = {
     {"aoPower", "AO strength", "Сила AO"},
     {"aoSamples", "AO samples", "Выборок AO"},
     {"taa", "Temporal anti-aliasing (TAA)", "Временное сглаживание (TAA)"},
+    {"aoFull", "AO at full resolution", "AO в полном разрешении"},
+    {"lampShadows", "Ceiling lamp shadows", "Тени от люстры"},
+    {"pile", "Close-up detail: rug fibres", "Детализация вблизи: ворс ковра"},
+    {"pileRadius", "Detail radius", "Радиус детализации"},
+    {"pileDensity", "Fibre density", "Густота ворса"},
     {"gi", "Bounce light from sun patches", "Отражённый свет от солнечных пятен"},
     {"giStrength", "Bounce light strength", "Сила отражённого света"},
     {"giSamples", "Bounce light samples", "Выборок отражённого света"},
@@ -173,12 +178,12 @@ void App::shutdown() {
 void App::applyPreset(int p) {
     qualityPreset_ = p;
     switch (p) {
-        case 0: settings.renderScale = 0.5f; settings.shadowResolution = 1024; settings.shadowSamples = 8; settings.skySteps = 12; settings.ao = false; break;
-        case 1: settings.renderScale = 0.7f; settings.shadowResolution = 2048; settings.shadowSamples = 12; settings.skySteps = 16; settings.ao = true; settings.aoSamples = 8; break;
-        case 2: settings.renderScale = 0.85f; settings.shadowResolution = 2048; settings.shadowSamples = 16; settings.skySteps = 20; settings.ao = true; settings.aoSamples = 12; break;
-        default: settings.renderScale = 1.0f; settings.shadowResolution = 4096; settings.shadowSamples = 16; settings.skySteps = 24; settings.ao = true; settings.aoSamples = 16; break;
+        case 0: settings.aoFullRes = false; settings.renderScale = 0.5f; settings.shadowResolution = 1024; settings.shadowSamples = 8; settings.skySteps = 12; settings.ao = false; break;
+        case 1: settings.aoFullRes = false; settings.renderScale = 0.7f; settings.shadowResolution = 2048; settings.shadowSamples = 12; settings.skySteps = 16; settings.ao = true; settings.aoSamples = 8; break;
+        case 2: settings.aoFullRes = true; settings.renderScale = 0.85f; settings.shadowResolution = 2048; settings.shadowSamples = 16; settings.skySteps = 20; settings.ao = true; settings.aoSamples = 12; break;
+        default: settings.aoFullRes = true; settings.renderScale = 1.0f; settings.shadowResolution = 4096; settings.shadowSamples = 16; settings.skySteps = 24; settings.ao = true; settings.aoSamples = 16; break;
     }
-    if (logicalW_) renderer_.resize(logicalW_, logicalH_, settings.renderScale);
+    if (logicalW_) renderer_.resize(logicalW_, logicalH_, settings.renderScale, settings.aoFullRes);
 }
 
 void App::setOutputs(const std::vector<VkImageView>& views, uint32_t physW, uint32_t physH, int transform) {
@@ -188,7 +193,7 @@ void App::setOutputs(const std::vector<VkImageView>& views, uint32_t physW, uint
     bool swap = transform == 1 || transform == 3;
     logicalW_ = swap ? physH : physW;
     logicalH_ = swap ? physW : physH;
-    renderer_.resize(logicalW_, logicalH_, settings.renderScale);
+    renderer_.resize(logicalW_, logicalH_, settings.renderScale, settings.aoFullRes);
     renderer_.setOutputs(views, physW, physH, transform);
     if (imguiReady_) ImGui_ImplVulkan_SetMinImageCount(2);
 }
@@ -357,7 +362,7 @@ void App::drawSettings() {
             int p2 = qualityPreset_;
             if (ImGui::Combo(tr("preset"), &p2, presets, 4)) applyPreset(p2);
             if (ImGui::SliderFloat(tr("renderScale"), &settings.renderScale, 0.4f, 1.0f, "%.2f")) {
-                renderer_.resize(logicalW_, logicalH_, settings.renderScale);
+                renderer_.resize(logicalW_, logicalH_, settings.renderScale, settings.aoFullRes);
             }
             ImGui::Checkbox(tr("shadows"), &settings.shadows);
             int resIdx = settings.shadowResolution >= 4096 ? 2 : settings.shadowResolution >= 2048 ? 1 : 0;
@@ -368,6 +373,12 @@ void App::drawSettings() {
             ImGui::SliderFloat(tr("aoRadius"), &settings.aoRadius, 0.05f, 1.0f, "%.2f m");
             ImGui::SliderFloat(tr("aoPower"), &settings.aoPower, 0.5f, 3.0f, "%.2f");
             ImGui::SliderInt(tr("aoSamples"), &settings.aoSamples, 4, 16);
+            if (ImGui::Checkbox(tr("aoFull"), &settings.aoFullRes))
+                renderer_.resize(logicalW_, logicalH_, settings.renderScale, settings.aoFullRes);
+            ImGui::Checkbox(tr("lampShadows"), &settings.lampShadows);
+            ImGui::Checkbox(tr("pile"), &settings.pileDetail);
+            ImGui::SliderFloat(tr("pileRadius"), &settings.pileRadius, 0.3f, 2.5f, "%.1f m");
+            ImGui::SliderFloat(tr("pileDensity"), &settings.pileDensity, 0.25f, 3.0f, "x%.2f");
             ImGui::Checkbox(tr("taa"), &settings.taa);
             ImGui::Checkbox(tr("gi"), &settings.gi);
             ImGui::SliderFloat(tr("giStrength"), &settings.giStrength, 0.0f, 2.0f, "%.2f");

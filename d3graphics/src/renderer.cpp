@@ -804,10 +804,11 @@ void Renderer::createPipelines() {
     writeGlobalSets();
 }
 
-void Renderer::resize(uint32_t width, uint32_t height, float renderScale) {
+void Renderer::resize(uint32_t width, uint32_t height, float renderScale, bool aoFullRes) {
     uint32_t rw = std::max(1u, uint32_t(width * clampf(renderScale, 0.25f, 1.0f) + 0.5f));
     uint32_t rh = std::max(1u, uint32_t(height * clampf(renderScale, 0.25f, 1.0f) + 0.5f));
-    if (width == logicalW_ && height == logicalH_ && rw == renderW_ && rh == renderH_) return;
+    if (width == logicalW_ && height == logicalH_ && rw == renderW_ && rh == renderH_ && aoFullRes == aoFull_) return;
+    aoFull_ = aoFullRes;
     vkDeviceWaitIdle(ctx_->device);
     destroySizeDependent();
     logicalW_ = width;
@@ -823,8 +824,8 @@ void Renderer::createSizeDependent() {
                              VK_IMAGE_ASPECT_COLOR_BIT);
     depth_ = ctx_->createImage(renderW_, renderH_, depthFormat_,
                                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
-    aoW_ = std::max(1u, renderW_ / 2);
-    aoH_ = std::max(1u, renderH_ / 2);
+    aoW_ = std::max(1u, aoFull_ ? renderW_ : renderW_ / 2);
+    aoH_ = std::max(1u, aoFull_ ? renderH_ : renderH_ / 2);
     ao_ = ctx_->createImage(aoW_, aoH_, VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                             VK_IMAGE_ASPECT_COLOR_BIT);
     mainFb_ = makeFb(dev, mainPass_, {hdr_.view, depth_.view}, renderW_, renderH_);
