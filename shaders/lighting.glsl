@@ -39,6 +39,7 @@ struct Surface {
     float rough;   // perceptual
     float metal;
     vec3 emission;
+    float transmission;  // thin sheets: diffuse light through from the back side
 };
 
 vec3 brdfDirect(Surface s, vec3 L, float aMin) {
@@ -270,6 +271,12 @@ vec3 shade(Surface s, vec2 pixel, float ao) {
         // Minimum roughness from the sun's angular size keeps highlights physical.
         float aMin = F.sunDir.w;
         col += brdfDirect(s, L, aMin) * E * sh;
+    } else if (L.y > -0.02 && s.transmission > 0.0) {
+        // Sun on the back of a thin sheet: test the shadow on the lit side, emit the
+        // transmitted part diffusely (tinted twice by the fibres: albedo^1 is enough here).
+        float sh = sunShadow(s.P - s.N * 0.004, -s.N, pixel);
+        vec3 E = F.sunIlluminance.rgb * (inside ? F.windowMin.w : 1.0) * max(0.0, -dot(s.N, L));
+        col += s.albedo / PI * s.transmission * E * sh;
     }
 
     if (inside) {
@@ -280,6 +287,12 @@ vec3 shade(Surface s, vec2 pixel, float ao) {
                                                vec3(b.x, b.y, a.z), vec3(a.x, b.y, a.z));
             vec3 Ew = F.windowRadiance.rgb * F.windowMax.w * ff;
             col += diffAlb / PI * Ew * mix(1.0, ao, 0.6);
+            if (s.transmission > 0.0) {
+                // Sky through the window lighting the back of a thin sheet (blinds, sheers).
+                float fb = polygonIrradianceFactor(s.P, -s.N, vec3(a.x, a.y, a.z), vec3(b.x, a.y, a.z),
+                                                   vec3(b.x, b.y, a.z), vec3(a.x, b.y, a.z));
+                col += diffAlb / PI * F.windowRadiance.rgb * F.windowMax.w * fb * s.transmission;
+            }
         }
         // Interreflected light: uniform estimate from the split-flux method.
         vec3 envSpec = F.indirect.rgb / PI;
@@ -287,7 +300,7 @@ vec3 shade(Surface s, vec2 pixel, float ao) {
         vec4 rr = traceSSR(s.P, reflect(-s.V, s.N), s.rough, pixel);
         envSpec = mix(envSpec, rr.rgb, rr.a);
 #endif
-        col += (diffAlb / PI * F.indirect.rgb + specAmb * envSpec) * ao;
+        col += (diffAlb / PI * F.indirect.rgb * (1.0 + s.transmission) + specAmb * envSpec) * ao;
     } else {
         col += diffAlb / PI * ambientCube(s.N) * ao;
         vec3 R = reflect(-s.V, s.N);

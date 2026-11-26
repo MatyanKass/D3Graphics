@@ -23,6 +23,7 @@ void main() {
     s.V = normalize(cam - vWorld);
     evalMaterialUv(vMaterial, vWorld, vUv, s.N, s.albedo, s.rough, s.metal, s.emission);
     s.rough = clamp(s.rough, 0.02, 1.0);
+    s.transmission = materialTransmission(vMaterial);
     vec3 L = shade(s, gl_FragCoord.xy, 1.0);
     outColor = vec4(min(L * E.exposure, vec3(60000.0)), 1.0);
 }

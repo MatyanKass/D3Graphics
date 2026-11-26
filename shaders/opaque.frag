@@ -22,6 +22,7 @@ void main() {
     s.V = normalize(F.camPos.xyz - vWorld);
     evalMaterialUv(vMaterial, vWorld, vUv, s.N, s.albedo, s.rough, s.metal, s.emission);
     s.rough = clamp(s.rough, 0.02, 1.0);
+    s.transmission = materialTransmission(vMaterial);
     // AO: 4-tap blur weighted by depth similarity (no darkening across silhouettes).
     // Reverse-Z infinite projection: view depth ~ 1/d, so depth ratios are scale-free.
     vec2 uv = gl_FragCoord.xy * F.screen.zw;

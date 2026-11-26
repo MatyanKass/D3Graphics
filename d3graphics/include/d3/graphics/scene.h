@@ -26,6 +26,7 @@ struct MaterialGPU {
     vec4 emission;     // rgb cd/m2
     vec4 tint;         // rgb secondary, w variation
     vec4 tex;          // x albedo layer (-1 none), y normal layer (-1 none), z,w UV scale
+    vec4 extra;        // x diffuse transmission (thin translucent sheets), yzw reserved
 };
 
 // A procedural texture, generated on the CPU once at load (seeded, deterministic).
@@ -57,6 +58,9 @@ struct Material {
     // blue channel (addTexture opacityFn), rendered with stochastic transparency that
     // TAA resolves; shadows through it are partial too.
     bool alphaMask = false;
+    // Thin translucent sheets (fabric, paper, lampshades): fraction of light hitting the
+    // back side that comes out diffusely on the front, tinted by the albedo.
+    float transmission = 0.0f;
     MaterialGPU gpu() const {
         MaterialGPU m;
         m.albedoRough = vec4(albedo, roughness);
@@ -64,6 +68,7 @@ struct Material {
         m.emission = vec4(emission, alphaMask ? 1.0f : 0.0f);
         m.tint = vec4(tint, variation);
         m.tex = vec4(float(albedoTexture), float(normalTexture), uvScaleU, uvScaleV);
+        m.extra = vec4(transmission, 0.0f, 0.0f, 0.0f);
         return m;
     }
 };

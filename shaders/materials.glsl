@@ -8,6 +8,7 @@ struct Material {
     vec4 emission;      // rgb cd/m2, w unused
     vec4 tint;          // rgb secondary color for patterns, w variation amount
     vec4 tex;           // x albedo layer (-1 none), y normal layer (-1 none), z,w UV scale
+    vec4 extra;         // x diffuse transmission
 };
 
 layout(std430, set = 0, binding = 3) readonly buffer Materials { Material mats[]; };
@@ -59,6 +60,8 @@ vec3 perturbNormal(vec3 N, vec3 P, vec2 uv, vec3 tn) {
     float invmax = inversesqrt(max(dot(T, T), dot(B, B)) + 1e-20);
     return normalize(T * (tn.x * invmax) + B * (tn.y * invmax) + N * tn.z);
 }
+
+float materialTransmission(uint id) { return mats[id].extra.x; }
 
 // Opacity of alpha-masked materials (normal texture blue channel); 1 otherwise.
 float materialOpacity(uint id, vec2 uv) {

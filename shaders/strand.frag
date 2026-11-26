@@ -24,6 +24,7 @@ void main() {
     evalMaterialUv(vMaterial, vWorld, vUv, nDummy, s.albedo, s.rough, s.metal, s.emission);
     s.rough = max(s.rough, 0.6);
     s.metal = 0.0;
+    s.transmission = 0.0;
     // The lower part of each strand sits inside the pile and gets little light; the tip
     // is a touch brighter (fibre ends catch light). F.info.z is not available here, so
     // use a fixed physically-motivated profile.

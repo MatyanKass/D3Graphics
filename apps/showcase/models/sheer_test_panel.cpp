@@ -22,6 +22,7 @@ D3_MODEL(sheer_test_panel, "Sheer striped fabric demo", 1.0f, 1.6f, 0.05f) {
         });
     mat.normalTexture = mat.albedoTexture;
     mat.alphaMask = true;
+    mat.transmission = 0.55f;
     mat.uvScaleU = 1.0f / 1.2f;
     mat.uvScaleV = 1.0f / 1.2f;
     uint32_t fab = m.material(mat);
