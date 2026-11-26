@@ -39,6 +39,8 @@ struct RenderSettings {
     float giRadius = 2.0f;        // gather radius, m
     int giSamples = 48;
     float giStrength = 1.0f;
+    bool ssr = true;              // screen-space reflections (glossy floor, glass at night)
+    int ssrSteps = 32;
     bool lampShadows = true;      // soft shadows from the ceiling lamp
     int lampShadowResolution = 1024;
     bool pileDetail = true;       // real strands on rugs near the camera
@@ -118,7 +120,7 @@ private:
     VkFramebuffer prepassFb_ = VK_NULL_HANDLE, aoFb_ = VK_NULL_HANDLE;
     VkPipeline prepassPipe_ = VK_NULL_HANDLE, aoPipe_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout screenLayout_ = VK_NULL_HANDLE;
-    VkDescriptorSet screenSet_ = VK_NULL_HANDLE;
+    VkDescriptorSet screenSet_ = VK_NULL_HANDLE, screenSetB_ = VK_NULL_HANDLE;  // prev colour = taa_[0] / taa_[1]
     // Reflective shadow map + one-bounce gather
     static constexpr uint32_t kRsmRes = 512;
     Image rsmFlux_, rsmNormal_, rsmDepth_, gi_;

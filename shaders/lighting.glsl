@@ -188,6 +188,68 @@ vec3 ambientCube(vec3 n) {
     return n2.x * x + n2.y * y + n2.z * z;
 }
 
+// ---- Screen-space reflections ------------------------------------------------
+// March the reflected ray against the prepass depth, then fetch the colour of the hit
+// from last frame's resolved image (reprojected). Returns radiance (rgb, absolute) and
+// confidence (a). Only for glossy surfaces; rough ones keep the probe/ambient term.
+#ifdef D3_SSR
+layout(set = 1, binding = 0) uniform sampler2D uSceneDepth;
+layout(set = 1, binding = 6) uniform sampler2D uPrevColor;
+vec4 traceSSR(vec3 P, vec3 R, float rough, vec2 pixel) {
+    if (F.ssr.x < 0.5 || rough > 0.6) return vec4(0.0);
+    // Glossy blur: jitter the ray inside the GGX lobe width; TAA averages the samples.
+    float a2 = rough * rough;
+    vec2 xi = vec2(ignT(pixel), ignT(pixel.yx + 17.0));
+    vec3 tA = normalize(abs(R.y) < 0.9 ? cross(R, vec3(0, 1, 0)) : cross(R, vec3(1, 0, 0)));
+    vec3 tB = cross(R, tA);
+    float spread = a2 * 0.9;
+    float ph = xi.x * 6.2831853, rr = sqrt(xi.y) * spread;
+    R = normalize(R + (tA * cos(ph) + tB * sin(ph)) * rr);
+    float nearZ = F.ssr.w;
+    int steps = int(F.ssr.y);
+    float maxD = F.ssr.z;
+    float t = 0.02 + 0.04 * ignT(pixel), dt = 0.04;
+    float tPrev = 0.0;
+    bool hit = false;
+    for (int i = 0; i < 64; ++i) {
+        if (i >= steps || t > maxD) break;
+        vec4 c = F.viewProj * vec4(P + R * t, 1.0);
+        if (c.w <= 1e-4) break;
+        vec3 ndc = c.xyz / c.w;
+        vec2 uv = ndc.xy * 0.5 + 0.5;
+        if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) break;
+        float ds = textureLod(uSceneDepth, uv, 0.0).r;
+        if (ndc.z < ds) {  // reverse-Z: the ray went behind the visible surface
+            float zr = nearZ / max(ndc.z, 1e-7), zs = nearZ / max(ds, 1e-7);
+            if (zr - zs < 0.10 + 0.08 * t) hit = true;
+            break;
+        }
+        tPrev = t;
+        t += dt;
+        dt *= 1.12;
+    }
+    if (!hit) return vec4(0.0);
+    // Refine between the last two samples.
+    float a = tPrev, b = t;
+    for (int k = 0; k < 5; ++k) {
+        float m = 0.5 * (a + b);
+        vec4 c = F.viewProj * vec4(P + R * m, 1.0);
+        vec3 ndc = c.xyz / c.w;
+        float ds = textureLod(uSceneDepth, ndc.xy * 0.5 + 0.5, 0.0).r;
+        if (ndc.z < ds) b = m; else a = m;
+    }
+    vec3 Q = P + R * b;
+    vec4 pc = F.prevViewProj * vec4(Q, 1.0);
+    vec2 puv = pc.xy / pc.w * 0.5 + 0.5;
+    if (any(lessThan(puv, vec2(0.0))) || any(greaterThan(puv, vec2(1.0)))) return vec4(0.0);
+    vec3 col = textureLod(uPrevColor, puv, 0.0).rgb / max(E.exposure, 1e-12);
+    vec2 e = min(puv, 1.0 - puv);
+    float w = smoothstep(0.0, 0.08, min(e.x, e.y)) * (1.0 - smoothstep(maxD * 0.6, maxD, b)) *
+              (1.0 - smoothstep(0.35, 0.6, rough));
+    return vec4(col, w);
+}
+#endif
+
 vec3 skyLut(vec3 d) { return textureLod(uSkyLut, skyLutUv(d), 0.0).rgb * 1000.0 + F.nightSky.rgb; }
 
 // Full shading in absolute units (cd/m2). Caller applies pre-exposure.
@@ -220,12 +282,22 @@ vec3 shade(Surface s, vec2 pixel, float ao) {
             col += diffAlb / PI * Ew * mix(1.0, ao, 0.6);
         }
         // Interreflected light: uniform estimate from the split-flux method.
-        col += (diffAlb / PI * F.indirect.rgb + specAmb * F.indirect.rgb / PI) * ao;
+        vec3 envSpec = F.indirect.rgb / PI;
+#ifdef D3_SSR
+        vec4 rr = traceSSR(s.P, reflect(-s.V, s.N), s.rough, pixel);
+        envSpec = mix(envSpec, rr.rgb, rr.a);
+#endif
+        col += (diffAlb / PI * F.indirect.rgb + specAmb * envSpec) * ao;
     } else {
         col += diffAlb / PI * ambientCube(s.N) * ao;
         vec3 R = reflect(-s.V, s.N);
         R.y = max(R.y, 0.01);
-        col += specAmb * skyLut(normalize(R)) * ao;
+        vec3 envSpec = skyLut(normalize(R));
+#ifdef D3_SSR
+        vec4 rr = traceSSR(s.P, reflect(-s.V, s.N), s.rough, pixel);
+        envSpec = mix(envSpec, rr.rgb, rr.a);
+#endif
+        col += specAmb * envSpec * ao;
     }
 
     // Lamp: sphere light, representative-point widening of the lobe (Karis 2013).

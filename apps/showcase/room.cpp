@@ -65,7 +65,7 @@ int laminateTexture(Scene& sc) {
             float seamX = std::fmin(lx, 1 - lx) * 1.38f, seamY = std::fmin(ly, 1 - ly) * 0.19f;
             float seam = std::fmin(seamX, seamY);
             if (seam < 0.0008f) c = c * 0.55f;
-            float rough = 0.38f + 0.12f * grain;
+            float rough = 0.24f + 0.10f * grain;  // lacquered laminate: clear sheen
             return vec4(c.x, c.y, c.z, rough);
         },
         [](float u, float v) {
@@ -191,7 +191,7 @@ void buildRoom(Scene& sc, uint64_t seed) {
         // Profile in (distance from wall d, height y), from the floor at the front, up the
         // face, over the rounded top, back to the wall.
         std::vector<vec2> prof;
-        prof.push_back({0.016f, 0.0f});
+        prof.push_back({0.016f, 0.0006f});  // a hair above the floor plane: no z-fighting
         prof.push_back({0.016f, 0.040f});
         prof.push_back({0.0135f, 0.041f});   // groove
         prof.push_back({0.0135f, 0.044f});

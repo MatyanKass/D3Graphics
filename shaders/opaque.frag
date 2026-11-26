@@ -1,6 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #define D3_FRAGMENT_DERIVATIVES
+#define D3_SSR
 #include "lighting.glsl"
 #include "materials.glsl"
 
@@ -10,7 +11,6 @@ layout(location = 2) in vec2 vUv;
 layout(location = 3) flat in uint vMaterial;
 
 layout(location = 0) out vec4 outColor;
-layout(set = 1, binding = 0) uniform sampler2D uDepthTex;
 layout(set = 1, binding = 1) uniform sampler2D uAo;   // full or half resolution
 layout(set = 1, binding = 2) uniform sampler2D uGi;   // half resolution, one-bounce sun (lux)
 
@@ -26,11 +26,11 @@ void main() {
     // Reverse-Z infinite projection: view depth ~ 1/d, so depth ratios are scale-free.
     vec2 uv = gl_FragCoord.xy * F.screen.zw;
     vec2 at = 1.0 / vec2(textureSize(uAo, 0));
-    float dC = max(textureLod(uDepthTex, uv, 0.0).r, 1e-6);
+    float dC = max(textureLod(uSceneDepth, uv, 0.0).r, 1e-6);
     float ao = 0.0, aw = 0.0;
     for (int k = 0; k < 4; ++k) {
         vec2 o = vec2((k & 1) == 0 ? -0.75 : 0.75, (k & 2) == 0 ? -0.75 : 0.75) * at;
-        float dT = max(textureLod(uDepthTex, uv + o, 0.0).r, 1e-6);
+        float dT = max(textureLod(uSceneDepth, uv + o, 0.0).r, 1e-6);
         float w = exp(-abs(dC / dT - 1.0) * 60.0) + 1e-3;
         ao += textureLod(uAo, uv + o, 0.0).r * w;
         aw += w;

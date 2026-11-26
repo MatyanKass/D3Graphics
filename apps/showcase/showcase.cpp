@@ -49,6 +49,8 @@ const TrEntry kTr[] = {
     {"taa", "Temporal anti-aliasing (TAA)", "Временное сглаживание (TAA)"},
     {"aoFull", "AO at full resolution", "AO в полном разрешении"},
     {"lampShadows", "Ceiling lamp shadows", "Тени от люстры"},
+    {"ssr", "Screen-space reflections", "Отражения (SSR)"},
+    {"ssrSteps", "Reflection ray steps", "Шагов луча отражений"},
     {"pile", "Close-up detail: rug fibres", "Детализация вблизи: ворс ковра"},
     {"pileRadius", "Detail radius", "Радиус детализации"},
     {"pileDensity", "Fibre density", "Густота ворса"},
@@ -376,6 +378,8 @@ void App::drawSettings() {
             if (ImGui::Checkbox(tr("aoFull"), &settings.aoFullRes))
                 renderer_.resize(logicalW_, logicalH_, settings.renderScale, settings.aoFullRes);
             ImGui::Checkbox(tr("lampShadows"), &settings.lampShadows);
+            ImGui::Checkbox(tr("ssr"), &settings.ssr);
+            ImGui::SliderInt(tr("ssrSteps"), &settings.ssrSteps, 8, 64);
             ImGui::Checkbox(tr("pile"), &settings.pileDetail);
             ImGui::SliderFloat(tr("pileRadius"), &settings.pileRadius, 0.3f, 2.5f, "%.1f m");
             ImGui::SliderFloat(tr("pileDensity"), &settings.pileDensity, 0.25f, 3.0f, "x%.2f");

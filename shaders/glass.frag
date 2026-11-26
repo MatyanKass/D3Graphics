@@ -3,6 +3,7 @@
 // Thin flat glass pane (v0.1): Fresnel reflection of what the pane faces, the rest
 // transmitted by blending (src = reflected radiance, dst *= transmittance).
 // A flat pane shifts the image by ~1 mm, so no refraction offset is applied.
+#define D3_SSR
 #include "lighting.glsl"
 
 layout(location = 0) in vec3 vWorld;
@@ -34,6 +35,8 @@ void main() {
     vec3 env;
     if (fromInside) {
         env = F.indirect.rgb / PI;            // room reflected in the pane
+        vec4 rr = traceSSR(vWorld, Rdir, 0.0, gl_FragCoord.xy);
+        env = mix(env, rr.rgb, rr.a);
     } else {
         env = skyLut(normalize(vec3(Rdir.x, max(Rdir.y, 0.01), Rdir.z)));
     }

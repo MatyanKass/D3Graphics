@@ -41,6 +41,7 @@ layout(std140, set = 0, binding = 0) uniform Frame {
     mat4 lampViewProj;      // ceiling lamp shadow (perspective, forward Z, looking down)
     vec4 lampShadowParams;  // x near, y far, z tan(fov/2), w enabled
     vec4 lampDir;           // xyz emission axis (flat fixture: down), w 1 = cosine (disk) emitter
+    vec4 ssr;               // x enabled, y max steps, z max distance (m), w camera near plane
 } F;
 
 layout(std430, set = 0, binding = 4) buffer Exposure {

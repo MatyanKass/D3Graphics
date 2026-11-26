@@ -40,7 +40,7 @@ struct FrameUBO {
     mat4 prevViewProj, invShadowViewProj;
     vec4 taa, giParams, sunRadiance;
     mat4 lampViewProj;
-    vec4 lampShadowParams, lampDir;
+    vec4 lampShadowParams, lampDir, ssr;
 };
 
 struct PushConstants {
@@ -451,10 +451,10 @@ void Renderer::createStaticResources() {
     lci.pBindings = &h;
     D3_VK_CHECK(vkCreateDescriptorSetLayout(dev, &lci, nullptr, &hdrLayout_));
 
-    // Screen set: 0 depth, 1 AO, 2 GI, 3 RSM flux, 4 RSM normal, 5 RSM depth
-    VkDescriptorSetLayoutBinding sb[6];
-    for (uint32_t i = 0; i < 6; ++i) sb[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-    lci.bindingCount = 6;
+    // Screen set: 0 depth, 1 AO, 2 GI, 3 RSM flux, 4 RSM normal, 5 RSM depth, 6 previous colour
+    VkDescriptorSetLayoutBinding sb[7];
+    for (uint32_t i = 0; i < 7; ++i) sb[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    lci.bindingCount = 7;
     lci.pBindings = sb;
     D3_VK_CHECK(vkCreateDescriptorSetLayout(dev, &lci, nullptr, &screenLayout_));
     // TAA set: 0 current HDR, 1 history, 2 depth
@@ -479,7 +479,7 @@ void Renderer::createStaticResources() {
     D3_VK_CHECK(vkCreatePipelineLayout(dev, &plci, nullptr, &taaPipeLayout_));
 
     VkDescriptorPoolSize sizes[3] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 8},
-                                     {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 48},
+                                     {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 64},
                                      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 12}};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
@@ -499,6 +499,7 @@ void Renderer::createStaticResources() {
     D3_VK_CHECK(vkAllocateDescriptorSets(dev, &ai, &hdrSet_));
     ai.pSetLayouts = &screenLayout_;
     D3_VK_CHECK(vkAllocateDescriptorSets(dev, &ai, &screenSet_));
+    D3_VK_CHECK(vkAllocateDescriptorSets(dev, &ai, &screenSetB_));
     for (int i = 0; i < 2; ++i) {
         ai.pSetLayouts = &taaLayout_;
         D3_VK_CHECK(vkAllocateDescriptorSets(dev, &ai, &taaSets_[i]));
@@ -866,16 +867,19 @@ void Renderer::createSizeDependent() {
                                        {nearestClamp_, rsmFlux_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                                        {nearestClamp_, rsmNormal_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                                        {nearestClamp_, rsmDepth_.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}};
-        VkWriteDescriptorSet sw[6]{};
-        for (int i = 0; i < 6; ++i) {
-            sw[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            sw[i].dstSet = screenSet_;
-            sw[i].dstBinding = uint32_t(i);
-            sw[i].descriptorCount = 1;
-            sw[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            sw[i].pImageInfo = &di[i];
+        for (int k = 0; k < 2; ++k) {
+            VkDescriptorImageInfo prev{linearClamp_, taa_[k].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkWriteDescriptorSet sw[7]{};
+            for (int i = 0; i < 7; ++i) {
+                sw[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                sw[i].dstSet = k ? screenSetB_ : screenSet_;
+                sw[i].dstBinding = uint32_t(i);
+                sw[i].descriptorCount = 1;
+                sw[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                sw[i].pImageInfo = i < 6 ? &di[i] : &prev;
+            }
+            vkUpdateDescriptorSets(dev, 7, sw, 0, nullptr);
         }
-        vkUpdateDescriptorSets(dev, 6, sw, 0, nullptr);
         // TAA sets: write into taa_[i], history taa_[1-i]; post set i reads taa_[i].
         for (int i = 0; i < 2; ++i) {
             VkDescriptorImageInfo ti[3] = {{linearClamp_, hdr_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
@@ -1076,6 +1080,8 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     u.lampViewProj = perspectiveVk(lampFov, 1.0f, lampNear, lampFar) *
                      lookDir(room.lampPos - vec3(0, 0.02f, 0), vec3(0, -1, 0), vec3(0, 0, 1));
     bool lampShadowOn = lampOn && s.lampShadows;
+    // SSR needs last frame's resolved image: only with TAA and a valid history.
+    u.ssr = vec4(s.ssr && s.taa && historyValid_ ? 1.0f : 0.0f, float(std::clamp(s.ssrSteps, 8, 64)), 5.0f, 0.03f);
     u.lampShadowParams = vec4(lampNear, lampFar, std::tan(lampFov * 0.5f), lampShadowOn ? 1.0f : 0.0f);
     // Blocker search radius: penumbra for blockers up to 6 m away.
     float searchTex = std::fmax(2.0f, 6.0f * 2.0f * std::tan(atmo_.sunAngularRadius) / texel);
@@ -1143,7 +1149,8 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     // ---- GPU ----
     fullBarrier(cmd);
     VkDescriptorSet gset = globalSet_[frameSlot];
-    VkDescriptorSet meshSets[2] = {gset, screenSet_};
+    // Previous resolved frame for SSR: TAA wrote taa_[taaCur_ ^ 1] last frame.
+    VkDescriptorSet meshSets[2] = {gset, (taaCur_ ^ 1) ? screenSetB_ : screenSet_};
     VkDeviceSize zero = 0;
     // sided: 0 = one-sided only, 1 = two-sided only, 2 = all
     // mask: 0 = not alpha-masked only, 1 = masked only, 2 = all
