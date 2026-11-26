@@ -1,5 +1,6 @@
 /build*/
 apps/showcase/android/.gradle/
+apps/showcase/android/build/
 apps/showcase/android/app/build/
 apps/showcase/android/app/.cxx/
 apps/showcase/android/local.properties
