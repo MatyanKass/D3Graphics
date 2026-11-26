@@ -46,6 +46,11 @@ const TrEntry kTr[] = {
     {"aoRadius", "AO radius", "Радиус AO"},
     {"aoPower", "AO strength", "Сила AO"},
     {"aoSamples", "AO samples", "Выборок AO"},
+    {"taa", "Temporal anti-aliasing (TAA)", "Временное сглаживание (TAA)"},
+    {"gi", "Bounce light from sun patches", "Отражённый свет от солнечных пятен"},
+    {"giStrength", "Bounce light strength", "Сила отражённого света"},
+    {"giSamples", "Bounce light samples", "Выборок отражённого света"},
+    {"output", "Output (image, rotation)", "Вывод (кадр, поворот)"},
     {"optNote", "Level-of-detail streaming, culling and the close-up detail radius arrive in the next versions. "
                 "This tab will control them.",
      "Подгрузка детализации, отсечение невидимого и радиус детализации вблизи появятся в следующих версиях. "
@@ -362,6 +367,10 @@ void App::drawSettings() {
             ImGui::SliderFloat(tr("aoRadius"), &settings.aoRadius, 0.05f, 1.0f, "%.2f m");
             ImGui::SliderFloat(tr("aoPower"), &settings.aoPower, 0.5f, 3.0f, "%.2f");
             ImGui::SliderInt(tr("aoSamples"), &settings.aoSamples, 4, 16);
+            ImGui::Checkbox(tr("taa"), &settings.taa);
+            ImGui::Checkbox(tr("gi"), &settings.gi);
+            ImGui::SliderFloat(tr("giStrength"), &settings.giStrength, 0.0f, 2.0f, "%.2f");
+            ImGui::SliderInt(tr("giSamples"), &settings.giSamples, 8, 64);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem(tr("time"))) {
@@ -417,6 +426,7 @@ void App::drawSettings() {
             ImGui::Text("%s: %.2f ms", tr("frame"), frameMs_);
             ImGui::TextWrapped("%s: %s", tr("gpu"), gpuName.c_str());
             ImGui::Text("%s: %u x %u", tr("resolution"), unsigned(logicalW_ * settings.renderScale), unsigned(logicalH_ * settings.renderScale));
+            ImGui::Text("%s: %u x %u, rot %d, view %u x %u", tr("output"), physW_, physH_, transform_ * 90, logicalW_, logicalH_);
             ImGui::Text("%s: %.1f deg", tr("sunElev"), st.sunElevationDeg);
             ImGui::Text("%s: %.0f lx", tr("indirect"), st.interiorIndirectLux);
             ImGui::Checkbox(tr("hud"), &g_showHud);
