@@ -1,0 +1,459 @@
+# D3Graphics + D3Physics — technical plan
+
+Working document for the implementer (Claude). The owner reads Russian; this file is in English
+on purpose. It records every requirement the owner stated, the decisions taken, the order of
+work and what is still open. Update it whenever something is decided, done or changed.
+
+Markers, same discipline as FythOS docs:
+
+- `[VERIFIED]` checked by running code or reading a primary source.
+- `[FROM MEMORY]` believed true, not checked in this repo.
+- `[NEEDS TEST]` only real hardware (owner's PC or phones) can answer.
+- `[OPEN]` waiting for an owner decision (see section 12).
+
+---
+
+## 0. Status
+
+| Date | State |
+|---|---|
+| 2026-11-26 | Plan written. No engine code yet. Decisions D1–D8 proposed, not all confirmed. |
+
+---
+
+## 1. Vision (owner's words, condensed)
+
+- Three engines, one family: **D3Sound** (exists, spatial audio, JS), **D3Graphics** (new, light and
+  rendering), **D3Physics** (new, "realistic physics of everything").
+- Fully **open source**, built to earn reputation. Must be **embeddable anywhere**: own native
+  games, Unreal, Unity, Minecraft mods (later "D3ComboMC"), mobile.
+- Must run on **strong and weak hardware**: owner's PC (GTX 1660 6 GB) and phones
+  (Redmi Note 8 Pro / Mali-G76 MC4, Redmi 9 / Mali-G52 MC2).
+- Main accents: **light through glass and water** (refraction, non-uniform blur, dirt, scratches,
+  patterned glass), **tiny close-up detail** (fibers, dust, wall roughness), **physically correct
+  shadows** (sharp or soft depending on source size and distances), **water physics**.
+- Showcases for TikTok / friends: slow-motion stone into an iced river, bottles sliding down stairs
+  and shattering, a mug breaking, a fully detailed room on a phone (APK).
+- Later: Udemy courses on D3Physics and D3Graphics; a game engine "Kinex" (MCP server for agents,
+  Scratch-like visual blocks, many scripting languages); a Minecraft combo mod. Not now.
+
+Current priority (2026-11-26): **D3Graphics first**, first drafts of D3Physics, D3Sound untouched.
+Not for Minecraft yet.
+
+---
+
+## 2. Requirements register
+
+IDs are stable; refer to them in commits and reviews.
+
+### 2.1 D3Graphics
+
+| ID | Requirement | Source |
+|---|---|---|
+| G1 | Two modes: **real-time** renderer and **offline** ("one-time") renderer, like Eevee vs Cycles. Offline may take minutes for ~30 s of video, at very high resolution. | owner |
+| G2 | Same scene, same materials, same physics of light in both modes. Offline is the reference the real-time mode is checked against. | owner + plan |
+| G3 | Glass is the flagship: IOR, dispersion, absorption, thickness, roughness, **non-uniform blur** (not a uniform Gaussian), dirt, smudges, fingerprints, **scratches**, condensation, own texture maps. | owner |
+| G4 | **Patterned glass** (owner's door inserts: smooth on one side, ribbed / textured on the other). Close up the pattern distorts the image; from afar it reads as a soft, blurred transmission; the light it passes gives a diffuse shadow with barely visible bright/dark variations. | owner |
+| G5 | Shadows follow physics: penumbra from source size and distances. Spotlight → sharp. Window / large source → soft. | owner |
+| G6 | Close-up detail: walk up to a painted wall and see its roughness and every dust particle; a hoodie on a hanger shows fibers; a speaker grille fabric shows individual threads. | owner |
+| G7 | **Detail radius**: quality increases near the camera; far objects simplified, but never visibly (no 2–4 px textures). Reflections stay decent. | owner |
+| G8 | **Optimizer level** setting. High: nothing outside the view is processed; detail streams in smoothly when approached or turned to (hide with fade / motion blur). Low: more is processed off-screen for stability. | owner |
+| G9 | **Seeded procedural materials**: textures (e.g. metal, paint, dust) generated at load from a seed, identical on every launch. | owner |
+| G10 | Time of day, scrubbable to the second, instant and optimized. Air haze / fog / transparency of air depends on "climate" (humidity, dust), computed by D3Physics in the showcase. | owner |
+| G11 | An algorithmic "DLSS-like" upscaler / reconstruction (noise-based, temporal), no neural network required. | owner |
+| G12 | Huge settings menu: graphics level, optimizer level, color, everything, up to "looks real". | owner |
+| G13 | Owner dislikes ray casting as "unoptimized"; prefers analytic / coordinate-based methods. Rays acceptable when there is no other way, and freely in offline mode. | owner |
+| G14 | Runs on GTX 1660 and Mali phones; 30 FPS is acceptable for "cinematic" scenes. | owner |
+
+### 2.2 D3Physics
+
+| ID | Requirement | Source |
+|---|---|---|
+| P1 | Multi-domain: rigid bodies (falling, bouncing, elasticity, friction), fracture (glass, ceramic, ice), water, ice, sand, snow, grass, wind / air, cloth. "Basic things any game has." | owner |
+| P2 | Realistic but **cheap**. 1000 independent physical objects must not lag. | owner |
+| P3 | Two modes: **real-time** (lower update rate / quality, used in editor and games) and **offline** (full quality, as configured, may compute ahead). Editor preview should not differ much from the final render. | owner |
+| P4 | Per-object and per-parameter settings, usable in games, animations, editor. | owner |
+| P5 | "Physics of light" shared with D3Graphics (same optics), D3Graphics does the heavy rendering. | owner |
+| P6 | "Physics of sound" simplified, for compatibility with D3Sound (same geometry and materials, events). | owner |
+| P7 | Ice showcase: stone / clod into a river covered by ice, snow around, slow motion; impact makes a wave (owner calls it "shock wave"), ice cracks progressively, dense cracks at the center, barely visible far away. | owner + reference video, see section 8 S1 |
+| P8 | Bottles sliding / tumbling down stairs and shattering; mug breaking. | owner |
+| P9 | Splashes that land on the ground soak in / fade (visual only). | owner (MC discussion) |
+| P10 | Backlog jokes / far future: plate tectonics, "everything physics". | owner |
+
+### 2.3 Room showcase (Android APK, also desktop)
+
+| ID | Requirement |
+|---|---|
+| R1 | One small room, extreme detail; view to the street through a window; flying outside allowed but outside detail is much lower (near-window objects 2 levels, far houses ~20 polygons). |
+| R2 | Contents: creative mess, coat hanger with hoodie, half-open wardrobe, aquarium, running PC, 3D printers, filament spools, trash, dust, painted walls (maybe wallpaper), floor of wood-look tiles / laminate ([OPEN] exact type), speaker with fabric grille, door with ribbed glass insert. |
+| R3 | Controls: left-bottom virtual stick (slightly larger radius for fine speed control) for forward/back/strafe; above it a **speed multiplier** (e.g. 0.2x, 0.5x, …) to crawl up to details; drag anywhere else on the right side to rotate camera (no multiplier); top-right corner settings button. |
+| R4 | Settings: graphics level, optimizer level, color, time of day and the rest of G12. |
+| R5 | Built and delivered as an APK for the owner to evaluate. |
+
+### 2.4 Cross-cutting
+
+| ID | Requirement |
+|---|---|
+| X1 | Open source; embeddable in native games, Unreal, Unity, Minecraft mods. |
+| X2 | Content via a multi-agent pipeline (owner's method): stage 1 — N agents each make 3–5 models "detailed but moderate"; stage 2 — new agents refine (more polygons, small details, irregularities, normal/roughness maps); stage 3 — polish to "ideal". 5–7 agents per stage, Sonnet 5.5 High. Room objects get 3 stages, outside objects 1–2. Needs explicit Workflow opt-in at that time. |
+| X3 | Combined branding for videos: "D3Combo (Sound, Physics, Graphics)". |
+
+---
+
+## 3. Decisions
+
+| ID | Decision | Status |
+|---|---|---|
+| D1 | Core language **C++20**, public boundary is a **C API** (Unity P/Invoke, Unreal plugin, JNI for Android and Minecraft, any native game). | proposed, owner earlier leaned to native; [OPEN] confirm |
+| D2 | GPU API **Vulkan 1.1 baseline** with optional features (ray query, descriptor indexing, subgroups, fp16) probed at runtime. Works on Mali-G52/G76 and GTX 1660. | proposed; G52 Vulkan 1.1 [FROM MEMORY][NEEDS TEST] |
+| D3 | Shaders in **Slang**: one source, emitted as SPIR-V (Vulkan), HLSL (Unity / Unreal), GLSL (Iris for Minecraft later). Fallback if Slang is a problem on Android builds: GLSL + glslang. | proposed |
+| D4 | **Monorepo** in `MatyanKass/D3Graphics` for d3core + d3graphics + d3physics until the owner creates separate repos (Claude cannot create repos in this environment). | owner agreed "keep everything in D3Graphics" |
+| D5 | Build: CMake; Android via Gradle + NDK, GameActivity; desktop window via GLFW (or SDL3). | proposed |
+| D6 | **Everything seeded and deterministic** (procedural textures, fracture patterns, particle emission, noise). Physics fixed time step. | from G9, P3 |
+| D7 | SI units everywhere; light in photometric units (lux, cd, cd/m²), camera in EV. | plan |
+| D8 | License: **Apache-2.0** recommended (permissive, patent grant, good for adoption in Unity/Unreal projects). | [OPEN] |
+
+Note on G13 (no ray casting): "ray tracing" only means answering "what is visible from here in
+that direction". Real-time mode uses rasterization, analytic models, screen-space methods,
+precomputed transfer and low-resolution distance fields wherever they give the same answer.
+Rays are used only where nothing else is correct (offline mode, and optionally on strong GPUs).
+The GTX 1660 and the Mali GPUs have no RT cores, so the real-time baseline cannot depend on rays
+anyway.
+
+---
+
+## 4. Architecture
+
+```
+d3core/        math, SI units, seeded RNG and noise, job system (thread pool), scene graph,
+               asset loading (glTF 2.0), material database (optical + acoustic + mechanical)
+d3physics/     solvers (section 6), events, caches for offline mode
+d3graphics/
+  rhi/         thin Vulkan layer: device, memory, pipelines, descriptors, swapchain
+  graph/       render graph: passes declare inputs/outputs, transient memory aliasing
+  realtime/    real-time pipeline (section 5.2)
+  offline/     offline path tracer (section 5.3), CPU and GPU-compute backends
+  materials/   material model + procedural generators (section 5.4)
+shaders/       Slang sources, shared by realtime and offline where possible
+bindings/      C API, later Unity / Unreal / JNI wrappers
+apps/
+  showcase-room/   desktop + Android (R1–R5)
+  ice-river/       offline render of P7 (+ real-time preview)
+  sandbox/         developer test scenes
+tools/         asset baking, texture generation CLI, bench runner
+tests/         unit tests, image tests vs reference, physics tests vs theory
+docs/          this plan, architecture notes, measured results
+```
+
+### 4.1 Shared material record
+
+One record describes a material for all three engines:
+
+- **Optical**: base color / albedo, metalness, roughness (+ anisotropy), IOR, Abbe number,
+  transmission, absorption coefficient per channel (or spectral), thickness / thin-walled flag,
+  subsurface mean free path per channel, sheen (fabric), clearcoat (paint, car paint), emission.
+- **Acoustic** (from D3Sound `materials.js`): α, s, R per octave 125–8000 Hz, density, thickness.
+- **Mechanical**: density, restitution, static / dynamic friction, Young's modulus, Poisson ratio,
+  fracture toughness / tensile strength, fracture style (brittle / ductile).
+
+Glass therefore looks, sounds and breaks like glass from a single entry.
+
+### 4.2 Hardware tiers
+
+| Tier | Example | Notes |
+|---|---|---|
+| T0 | Mali-G52 MC2 (Redmi 9) | lowest; 4 GB RAM device |
+| T1 | Mali-G76 MC4 (Redmi Note 8 Pro) | |
+| T2 | GTX 1660 6 GB (owner's PC), any GPU without RT | main desktop target |
+| T3 | GPU with RT cores | optional extras only |
+
+Tier is chosen from probed features + a short first-launch benchmark, then a runtime governor
+(p95 frame time, thermal state) lowers render resolution first, then expensive effects, with
+hysteresis, never mid-animation. Same principle as FythOS `FythGlassGovernor`.
+
+---
+
+## 5. D3Graphics
+
+### 5.1 Physics of light that both modes share
+
+- **Penumbra** width `w = D · (d_r − d_b) / d_b` (D source size, d_b source→blocker,
+  d_r source→receiver). Sun angular diameter 0.53° → `w ≈ 0.0093 · (blocker→receiver distance)`.
+  Every light has a physical size; there is no "softness" slider.
+- **Fresnel** from IOR (dielectric, n = 1.5 glass → 4 % at normal incidence; water n = 1.33),
+  conductor Fresnel for metals.
+- **GGX** microfacet with multiple-scattering energy compensation.
+- **Beer–Lambert** absorption by path length (thick glass edges turn green, deep water loses red).
+- **Dispersion** via Abbe number (crown glass V ≈ 59 → weak; only prisms / gems show rainbows).
+- **Physical sky** (Rayleigh + Mie + ozone), sun and moon in lux, eye adaptation.
+- **Participating media**: fog / haze density, anisotropy (Henyey–Greenstein), driven by humidity
+  and dust from D3Physics.
+
+### 5.2 Real-time pipeline
+
+Forward+ (clustered) on mobile to respect tile-based GPUs; visibility-buffer or deferred on
+desktop. Temporal reconstruction everywhere.
+
+| Feature | T0–T1 (phones) | T2 (GTX 1660) | T3 |
+|---|---|---|---|
+| Sun / spot shadows | 1–3 cascades, PCSS with the physical formula, contact shadows | virtual / high-res cascades + PCSS | ray-traced option |
+| Area lights | LTC (analytic, no noise) | LTC | LTC |
+| Window light | window as area light ("portal") carrying sky radiance | same | same |
+| GI static room | **precomputed transfer**: per-probe / lightmap SH visibility of sky and sun, baked offline (rays at bake time only); runtime relight for any time of day is dot products | same + small dynamic additions | + dynamic GI |
+| GI dynamic objects | probe grid sampling, capsule / SDF occlusion | same | same |
+| Reflections | baked probes + parallax correction | + hierarchical-Z SSR | + traced |
+| Volumetrics | froxel fog, low res | froxel fog | same |
+| Upscaling | own temporal upscaler (TAAU) — G11 | same; FSR 2 (MIT) as an option [FROM MEMORY] | same |
+
+#### Glass in real time (G3, G4) — no ray tracing needed
+
+1. **Screen-space refraction with a color pyramid.** Opaque scene → mip pyramid. Each glass pixel
+   refracts its view ray (Snell, using the surface normal + normal map), finds the background
+   point, and samples the pyramid at a **mip chosen from roughness × distance behind the glass**.
+   Physical consequence: what touches frosted glass is sharp, what is far behind is blurred
+   (blur radius ≈ distance_behind · tan(scatter angle)). This is the "non-uniform blur".
+2. **Thickness**: back-face depth pass → two-interface refraction for solid objects (bottles,
+   aquarium walls, glass blocks). Flat thin panes: almost no displacement (4 mm at 45° shifts
+   ≈ 1.3 mm), only Fresnel, tint and reflection.
+3. **Patterned / ribbed glass, analytic** (G4): the rib profile is a periodic function
+   (cylindrical lens, pitch p, radius R). Per pixel: evaluate profile → normal → Snell → offset.
+   Each rib is a cylindrical lens with focal length `f = R / (n − 1)` (= 2R for n = 1.5), so it
+   spreads transmitted light across roughly `±atan(p / (2f))` perpendicular to the ribs.
+   Far away (rib pitch below a pixel) the pattern is replaced by its statistical equivalent:
+   an **anisotropic roughness lobe** of that width. Near: the real pattern. Same physics, no seam.
+4. **Shadows through glass**: shadow lookups multiply by transmittance (colored, Beer–Lambert).
+   Patterned / frosted glass also widens the penumbra by the spread angle of item 3 — this gives
+   the owner's "diffuse shadow with faint bright/dark variation".
+5. **Caustics without ray tracing**: *caustic mapping* — rasterize a grid of light-space samples
+   through the glass / water surface, refract in the vertex shader, splat into a light-space
+   caustic texture, sample it when shading receivers. Used for the aquarium (water surface
+   caustics on walls and floor) and bottles.
+6. **Surface layers** on any glass: dirt (albedo + roughness), smudges / fingerprints (roughness
+   + slight normal), dust (top-facing), condensation (droplet normal map + roughness), **scratches**
+   (a scratch layer with direction: each scratch glints as a line toward the light — anisotropic
+   micro-groove BRDF).
+
+#### Water in real time
+
+Heightfield wave simulation from D3Physics (interactive ripples), normal from the heightfield,
+optics as for glass with n = 1.33 + Beer–Lambert per channel + Snell's window from below,
+caustic mapping, foam and bubbles. **Distance LOD**: sub-pixel waves become roughness
+(LEAN / Toksvig-style), reflection steps budgeted by distance and roughness — this is exactly
+what the old Minecraft pack (MatyanRT) did wrong (30 SSR steps + 8-fetch parallax per pixel at
+any distance) [VERIFIED in `Noncency-shaders` code, 2026-11-24].
+
+### 5.3 Offline renderer (G1)
+
+- Unidirectional **path tracer**, spectral (hero-wavelength sampling) so dispersion, thin-film and
+  water absorption are exact.
+- Next-event estimation + MIS; **manifold next event estimation (MNEE)** for caustics through
+  glass / water (light through the aquarium, bottles, ice).
+- Volumetric path tracing for fog, ice bubbles, snow sub-surface.
+- Same materials and scene as real time. Outputs EXR / PNG frame sequences; video via ffmpeg.
+- **CPU backend first**: it runs in Claude's container (no GPU here), so images can be produced
+  and checked during development. GPU compute backend (Vulkan, software BVH) after that.
+- Also used as the **baker** for real-time precomputed transfer (5.2) and as the reference for
+  image tests (FLIP / PSNR thresholds per tier).
+
+### 5.4 Materials and close-up detail (G6, G7, G9)
+
+- Texture map vocabulary used in this project: base color (albedo), **normal map** (changes how
+  light hits the surface, not the polygons), bump / height map, displacement (moves actual
+  geometry), roughness, metallic, ambient occlusion, emissive, opacity, transmission, thickness,
+  subsurface color / radius, anisotropy direction, clearcoat, sheen.
+- **Seeded procedural generators** (run on GPU at load, cached on disk, deterministic): paint
+  orange-peel and roller texture, plaster, wood grain, laminate print, brushed / cast metal,
+  plastic (3D-printed layer lines on printed parts!), fabric weaves (knit, plain, grille mesh),
+  dust accumulation (by up-facing normal × cavity × age), scratches, fingerprints, rust.
+- **Detail radius system**:
+  - far: base material, LOD mesh;
+  - mid: + micro-normal layers;
+  - near (≈ < 1 m): + high-res procedural tiles, parallax;
+  - macro (≈ < 20–30 cm): + **strand geometry** generated around the camera only (fabric fibers,
+    fuzz, hairs), dust particles as real tiny meshes, shell / volumetric fuzz for fabrics.
+  Transitions by dithered fade over several frames, hidden by temporal reconstruction.
+- **Streaming**: virtual-texture pages and mesh LODs requested by distance + screen coverage;
+  optimizer level (G8) controls off-screen processing and look-ahead.
+
+---
+
+## 6. D3Physics
+
+### 6.1 Core
+
+- Fixed time step, substepping. **XPBD** (extended position-based dynamics) as the unified
+  constraint solver: rigid bodies, joints, soft bodies, cloth, ropes / chains, particles.
+- Rigid bodies: sphere, box, capsule, convex hull, compound; static triangle meshes. Restitution,
+  static / dynamic friction, rolling resistance.
+- Broad phase: dynamic AABB tree (+ uniform grid for particles). Narrow phase: GJK/EPA + SAT
+  for boxes.
+- **Performance for P2** (1000 objects): islands + sleeping, data in SoA arrays with SIMD, job
+  system across cores, CCD only for fast small objects, LOD for distant bodies (lower substeps).
+  Target: 1000 active rigid bodies at 60 Hz within ~4 ms on Ryzen 5 3600 [NEEDS TEST].
+- **Events**: contact begin / impact (impulse, relative speed, materials, point) → D3Sound
+  (impact sounds, modal synthesis like D3SoundMC panels) and D3Graphics (decals, wetness, dust
+  puffs).
+
+### 6.2 Domains
+
+| Domain | Real-time | Offline |
+|---|---|---|
+| Fracture (glass, ceramic) | pre-fractured seeded Voronoi pieces held by breakable constraints; break when impulse / stress exceeds material strength | runtime fracture at impact point, finer pieces, crack propagation |
+| **Ice sheet (P7)** | 2D **bonded lattice / peridynamics plate** over a heightfield water layer; impact → flexural wave in ice + water; bonds break when strain exceeds the limit → radial + concentric cracks emerge naturally, dense at center, sparse far | same model at much higher resolution and time resolution (slow motion) |
+| Water surface | heightfield / shallow-water waves, buoyancy by submerged volume | higher res + FLIP splash |
+| Splashes / droplets | particles (position-based fluids), soak-in / fade on ground (P9) | FLIP / SPH |
+| Sand, snow | heightfield with angle-of-repose relaxation + particles in active areas | MPM (material point method) |
+| Grass, foliage | wind field + rotational springs, displacement field from contacts | same |
+| Cloth | XPBD cloth (hoodie, curtains) | higher res |
+| Air / wind / climate | low-res grid fluid → wind, dust motes, humidity → fog density for D3Graphics | same, finer |
+| Light | uses d3core optics; e.g. sunlight heating, nothing heavy | — |
+| Sound | geometry + materials + events export for D3Sound | — |
+
+### 6.3 Real-time vs offline (P3)
+
+Same solver, different settings (substeps, resolution, iteration counts). Chaotic systems
+(fracture, splashes) diverge between settings, so the showcase pipeline is: **simulate offline →
+store a cache → render the cache**; the editor preview uses real-time settings and is close but
+not identical. Determinism with identical settings is guaranteed (D6).
+
+---
+
+## 7. Integration (X1)
+
+- C API over d3core / d3physics / d3graphics.
+- **Physics** embeds easily everywhere (Unity, Unreal, native, JNI).
+- **Graphics**: a full second renderer inside Unreal / Unity is impractical. Integration means
+  (a) the material / shading models (glass, water, fabric, procedural generators) emitted from
+  Slang as HLSL for their pipelines, (b) render-to-texture for special views, (c) the offline
+  renderer as an external tool. Honest limit, to be revisited.
+- Minecraft: later, as D3ComboMC (D3SoundMC + D3GraphicsMC shader pack + D3PhysicsMC visual
+  effects). Notes from 2026-11-24: Iris supports only OpenGL up to 26.3; its Vulkan successor
+  Aperture is in private beta [VERIFIED via web, 2026-11-24]. MatyanRT is a Complementary
+  Reimagined fork under the Complementary License — its code must not be reused [VERIFIED].
+
+---
+
+## 8. Showcases
+
+### S1 Ice river (P7) — TikTok, offline render
+
+Reference video received 2026-11-26 (owner upload; third-party footage, so it is **not**
+committed to the repo — only this analysis). Format: 1080×1920, 60 fps, 14.8 s, with audio
+[VERIFIED by ffprobe].
+
+What the reference actually shows [VERIFIED by frame extraction]:
+
+1. Camera on a high rock ledge (lichen-covered granite, dry grass in the foreground), looking
+   down at a lake / slow river. Low, warm sun (late autumn / early winter), bare birches and
+   pines on the far bank, blue sky.
+2. A large angular boulder (~1–2 m, layered rock with cracks) is pushed off the ledge and falls
+   for several seconds (part of it is slowed down — free fall alone would need >100 m).
+3. The surface is **thin, perfectly clear "black ice"**: it reads as open water — mirror
+   reflections of trees and sky, dark blue depth, a sunlit band. Only frozen-in twigs, leaves
+   and white frost / snow specks reveal that it is solid. The owner remembers snow; the video
+   shows specks, not snow cover.
+4. Impact (≈ 6.5 s): within ~0.1 s a **spider-web fracture** appears: a dense fan of radial cracks
+   from a bright crushed center, plus **concentric rings made of straight chords** between radial
+   cracks. Over ~0.5 s more rings appear further out in pulses — they follow the outgoing
+   **flexural (bending) wave** of the ice plate (what the owner calls a "shock wave"). Outer
+   rings are faint, incomplete arcs; radial cracks thin out with distance.
+5. Cracks are **white / pale blue lines**: thin air-filled gaps scatter and totally reflect
+   light; in direct sun they glitter.
+6. ≈ 1 s after impact a **plume of crushed ice + water spray** bursts up from the hole, glitters
+   in the sun and drifts to the left (wind); the center becomes a white disc of slush.
+
+Physics to reproduce: elastic ice plate on a water foundation (characteristic length
+`l = (D / (ρ_w g))^(1/4)`, `D = E h³ / (12 (1 − ν²))`) — radial cracks from tensile hoop
+stress first, ring cracks at multiples of the flexural wavelength as the wave travels outward;
+brittle bonds in a lattice / peridynamics plate reproduce both. Then particles (ice fragments +
+water droplets, wind drift) for the plume. Rendering: clear ice as a thin dielectric slab over
+deep water (reflections, depth absorption), crack network as thin scattering sheets, sun glints.
+
+Output: vertical 1080×1920, 60 fps like the reference (TikTok), offline render; real-time
+preview at lower quality.
+
+### S2 Bottles down stairs, S3 mug break
+
+Rigid bodies + fracture + glass rendering + D3Sound impact sounds.
+
+### S4 Room (R1–R5) — APK + desktop
+
+See 2.3. The room is also the test bed for G3–G12.
+
+---
+
+## 9. Milestones
+
+Order follows the owner's priority (graphics first). Each milestone ends with something
+runnable and a proof (test output, image, or owner measurement).
+
+| M | Content | Proof |
+|---|---|---|
+| M0 | Repo skeleton, CMake, d3core (math, units, seeded RNG / noise, job system), CI on GitHub Actions (Linux, Windows, Android) | CI green, unit tests |
+| M1 | **Offline CPU path tracer v0**: camera, BVH, dielectric / rough dielectric / metal / diffuse, textures, sky, area lights, spectral; image tests | rendered PNGs committed under `docs/renders/` |
+| M2 | Vulkan RHI + render graph; desktop window; Android shell (GameActivity) with stick, speed multiplier, look-drag, settings button | runs on desktop; APK installs [NEEDS TEST on phone] |
+| M3 | Real-time PBR base: physical camera / exposure, physical sky + time-of-day, sun / spot / area lights with physical penumbra, tonemapping | screenshots vs M1 reference |
+| M4 | **Glass** real time (5.2 items 1–6) + offline MNEE caustics | glass test scene, both modes side by side |
+| M5 | Water: heightfield sim + optics + caustics; aquarium prototype | |
+| M6 | Procedural seeded materials, detail radius, LOD / streaming, optimizer levels | |
+| M7 | Precomputed transfer GI (baked with M1) + time scrubbing; volumetric fog | |
+| M8 | Room content via multi-agent pipeline (X2) → APK + desktop build | APK to owner |
+| M9 | D3Physics v1: rigid bodies, 1000-body benchmark, fracture, events → D3Sound | bench numbers |
+| M10 | Ice showcase S1 (ice lattice + water + snow), offline render | video |
+| M11 | S2 / S3 | videos |
+| M12 | C API, Unity / Unreal plugin prototypes | |
+
+Backlog: sand / snow MPM, cloth, wind field, Minecraft combo, Kinex engine, Udemy material,
+plate tectonics.
+
+---
+
+## 10. Verification
+
+- Claude's container has **no GPU**. What can be proven here: unit tests, physics tests against
+  theory (like D3Sound vs Sabine), the CPU path tracer and its images, Vulkan correctness through
+  a software driver (Mesa lavapipe) [NEEDS check that it installs here].
+- **Performance and look on real hardware** only from the owner: GTX 1660 (Windows), Redmi Note
+  8 Pro, Redmi 9. Each milestone ships a bench mode that writes a CSV / screenshot the owner sends
+  back.
+- Real-time vs offline image comparison per scene with per-tier error thresholds.
+
+---
+
+## 11. Risks and honest limits
+
+- Scope: this is years of work for a team in industry. Plan for vertical slices: a narrow,
+  impressive scene first, generality later. A first showcase in weeks is realistic; "all of it in
+  a week" is not.
+- Fibers / dust at macro distance on a Mali phone: strand rendering must stay inside a small
+  radius and budget [NEEDS TEST].
+- Precomputed GI does not react to moved furniture; dynamic objects use probes.
+- Chaotic physics: preview ≠ final unless baked (6.3).
+- **D3Sound open-sourcing**: `D3Sound/public/music/` contains Portal / Portal Stories: Mel tracks;
+  they cannot be published in an open-source repository.
+- Asset pipeline by agents produces code-generated models (procedural generators → glTF);
+  quality depends on stages; Blender headless (`bpy`) is an option if installable [NEEDS check].
+
+---
+
+## 12. Open questions (asked 2026-11-26)
+
+1. ~~Reference video for S1~~ received, analysed in section 8. Open: exact copy of the reference
+   (cliff + clear ice) or the owner's variant with snow on the banks?
+2. First target: desktop (GTX 1660) or phone APK? First showcase: room or ice river?
+3. D1 C++20 + C API, D2 Vulkan, D3 Slang — confirm.
+4. D8 license.
+5. Room: real photos of the owner's room / door glass / speaker for reference? Floor type?
+6. Offline video format for TikTok (1080×1920? fps? length? slow-motion factor).
+7. Ice scene details: river width, light (sunny / overcast), time of day, stone vs mud clod.
+8. Udemy "player with blurred water background" — what exactly it is.
+9. UI language of the showcase (RU / EN).
+
+---
+
+## 13. Log
+
+| Date | What |
+|---|---|
+| 2026-11-24 | Discussion: tiers, glass physics, FythOS context, Minecraft / Iris status, MatyanRT review. |
+| 2026-11-26 | Requirements captured, plan written. |
