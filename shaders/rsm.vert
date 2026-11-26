@@ -16,11 +16,13 @@ layout(push_constant) uniform Push {
 layout(location = 0) out vec3 vWorld;
 layout(location = 1) out vec3 vNormal;
 layout(location = 2) flat out uint vMaterial;
+layout(location = 3) out vec2 vUv;
 
 void main() {
     vec4 w = pc.model * vec4(inPos, 1.0);
     vWorld = w.xyz;
     vNormal = normalize(mat3(pc.model) * inNormal);
     vMaterial = pc.material;
+    vUv = inUv;
     gl_Position = F.shadowViewProj * w;
 }

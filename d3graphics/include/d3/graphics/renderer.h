@@ -51,6 +51,9 @@ struct RenderSettings {
     double timeOfDayHours = 14.0;
     float aerosol = 10.0f;        // air clarity (1 = pristine)
     int lampMode = 0;             // 0 auto (on at dusk), 1 on, 2 off
+    // Compass direction the room's window faces (0 N, 90 E, 180 S, 270 W). The room's
+    // +Z axis points out of the window; the sun is rotated into that frame.
+    float windowFacingDeg = 90.0f;
 };
 
 struct FrameStats {
@@ -83,6 +86,7 @@ public:
     const FrameStats& stats() const { return stats_; }
     // Reads back the exposure state written by the GPU in earlier frames (for the HUD).
     float lastEV100() const;
+    void resetHistory() { historyValid_ = false; }
 
 private:
     Context* ctx_ = nullptr;
@@ -125,6 +129,13 @@ private:
     VkDescriptorSet taaSets_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkDescriptorSet postSets_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     int taaCur_ = 0;
+    // Procedural texture arrays (albedo+roughness sRGB, normal) and their sampler
+    VkImage texArr_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkImageView texView_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VmaAllocation texAlloc_[2] = {nullptr, nullptr};
+    VkSampler texSampler_ = VK_NULL_HANDLE;
+    VkPipeline opaque2Pipe_ = VK_NULL_HANDLE, prepass2Pipe_ = VK_NULL_HANDLE;
+    void createTextureArrays();
     bool historyValid_ = false;
     uint32_t frameIndex_ = 0;
     mat4 prevViewProj_ = mat4::identity();

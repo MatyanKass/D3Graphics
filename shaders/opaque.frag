@@ -1,5 +1,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#define D3_FRAGMENT_DERIVATIVES
 #include "lighting.glsl"
 #include "materials.glsl"
 
@@ -18,7 +19,7 @@ void main() {
     s.N = normalize(vNormal);
     if (!gl_FrontFacing) s.N = -s.N;
     s.V = normalize(F.camPos.xyz - vWorld);
-    evalMaterial(vMaterial, vWorld, s.N, s.albedo, s.rough, s.metal, s.emission);
+    evalMaterialUv(vMaterial, vWorld, vUv, s.N, s.albedo, s.rough, s.metal, s.emission);
     s.rough = clamp(s.rough, 0.02, 1.0);
     // 4-tap blur while upsampling the half-resolution AO (hides the sample pattern).
     vec2 uv = gl_FragCoord.xy * F.screen.zw;

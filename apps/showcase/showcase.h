@@ -13,6 +13,7 @@ struct ImDrawData;
 namespace showcase {
 
 void buildRoom(d3::gfx::Scene& sc, uint64_t seed);
+void buildModelStudio(d3::gfx::Scene& sc, const std::string& model);
 
 enum class Lang { En = 0, Ru = 1 };
 
@@ -49,6 +50,8 @@ public:
     bool settingsOpen = false;
     Lang lang = Lang::En;
     std::string gpuName;
+    std::string modelOnly;  // set before init(): show one model in the studio instead of the room
+    void resetHistory() { renderer_.resetHistory(); }
 
 private:
     d3::gfx::Context* ctx_ = nullptr;

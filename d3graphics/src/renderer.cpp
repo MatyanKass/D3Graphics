@@ -413,16 +413,18 @@ void Renderer::createStaticResources() {
     skyLutFb_ = makeFb(dev, skyLutPass_, {skyLut_.view}, kSkyLutW, kSkyLutH);
 
     // Descriptor layouts
-    VkDescriptorSetLayoutBinding g[6] = {
+    VkDescriptorSetLayoutBinding g[8] = {
         {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_ALL, nullptr},
         {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL, nullptr},
         {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        {7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        {8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
     };
     VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    lci.bindingCount = 6;
+    lci.bindingCount = 8;
     lci.pBindings = g;
     D3_VK_CHECK(vkCreateDescriptorSetLayout(dev, &lci, nullptr, &globalLayout_));
     VkDescriptorSetLayoutBinding h{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
@@ -505,8 +507,108 @@ void Renderer::createStaticResources() {
         ctx_->endOneShot(cmd);
     }
 
+    createTextureArrays();
     createShadowMap(2048);
     updateMultiScatter(10.0f);
+}
+
+void Renderer::createTextureArrays() {
+    VkDevice dev = ctx_->device;
+    const std::vector<Texture>& tex = scene_->textures;
+    uint32_t layers = std::max<uint32_t>(1, uint32_t(tex.size()));
+    uint32_t size = tex.empty() ? 4 : kTextureSize;
+    uint32_t mips = 1;
+    while ((size >> mips) > 0) ++mips;
+    const VkFormat fmts[2] = {VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_UNORM};
+    for (int a = 0; a < 2; ++a) {
+        VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = fmts[a];
+        ici.extent = {size, size, 1};
+        ici.mipLevels = mips;
+        ici.arrayLayers = layers;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        VmaAllocationCreateInfo aci{};
+        aci.usage = VMA_MEMORY_USAGE_AUTO;
+        D3_VK_CHECK(vmaCreateImage(ctx_->allocator, &ici, &aci, &texArr_[a], &texAlloc_[a], nullptr));
+        VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vci.image = texArr_[a];
+        vci.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+        vci.format = fmts[a];
+        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mips, 0, layers};
+        D3_VK_CHECK(vkCreateImageView(dev, &vci, nullptr, &texView_[a]));
+
+        // Upload level 0 of every layer, then build the mip chain with blits.
+        VkDeviceSize layerBytes = VkDeviceSize(size) * size * 4;
+        Buffer staging = ctx_->createBuffer(layerBytes * layers, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
+        for (uint32_t l = 0; l < layers; ++l) {
+            uint32_t* dst = reinterpret_cast<uint32_t*>(static_cast<char*>(staging.mapped) + layerBytes * l);
+            const std::vector<uint32_t>* src = nullptr;
+            if (l < tex.size()) src = a == 0 ? &tex[l].albedoRough : &tex[l].normal;
+            if (src && src->size() == size_t(size) * size) std::memcpy(dst, src->data(), layerBytes);
+            else std::fill(dst, dst + size_t(size) * size, a == 0 ? 0xFFFFFFFFu : 0xFFFF8080u);
+        }
+        vmaFlushAllocation(ctx_->allocator, staging.alloc, 0, VK_WHOLE_SIZE);
+        VkCommandBuffer cmd = ctx_->beginOneShot();
+        VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = texArr_[a];
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mips, 0, layers};
+        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers};
+        region.imageExtent = {size, size, 1};
+        vkCmdCopyBufferToImage(cmd, staging.buffer, texArr_[a], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        for (uint32_t m = 1; m < mips; ++m) {
+            b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, m - 1, 1, 0, layers};
+            b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+            VkImageBlit blit{};
+            int32_t s0 = int32_t(std::max(1u, size >> (m - 1))), s1 = int32_t(std::max(1u, size >> m));
+            blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m - 1, 0, layers};
+            blit.srcOffsets[1] = {s0, s0, 1};
+            blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, layers};
+            blit.dstOffsets[1] = {s1, s1, 1};
+            vkCmdBlitImage(cmd, texArr_[a], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, texArr_[a], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           1, &blit, VK_FILTER_LINEAR);
+        }
+        // All levels but the last are TRANSFER_SRC now; the last is TRANSFER_DST.
+        VkImageMemoryBarrier f[2] = {b, b};
+        f[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mips - 1, 0, layers};
+        f[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        f[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, mips - 1, 1, 0, layers};
+        f[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        for (auto& x : f) {
+            x.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            x.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+            x.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        }
+        uint32_t nb = mips > 1 ? 2 : 1;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr,
+                             nb, mips > 1 ? f : &f[1]);
+        ctx_->endOneShot(cmd);
+        ctx_->destroyBuffer(staging);
+    }
+    VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    si.magFilter = si.minFilter = VK_FILTER_LINEAR;
+    si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    si.maxLod = float(mips);
+    VkPhysicalDeviceFeatures pf;
+    vkGetPhysicalDeviceFeatures(ctx_->physical, &pf);
+    if (pf.samplerAnisotropy) {
+        si.anisotropyEnable = VK_TRUE;
+        si.maxAnisotropy = std::min(8.0f, ctx_->props.limits.maxSamplerAnisotropy);
+    }
+    D3_VK_CHECK(vkCreateSampler(dev, &si, nullptr, &texSampler_));
 }
 
 void Renderer::createShadowMap(int res) {
@@ -551,7 +653,9 @@ void Renderer::writeGlobalSets() {
         VkDescriptorImageInfo sh{nearestClamp_, shadow_.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
         VkDescriptorImageInfo sl{linearClamp_, skyLut_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkDescriptorImageInfo ms{linearClamp_, multiScatter_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        VkWriteDescriptorSet w[6]{};
+        VkDescriptorImageInfo ta{texSampler_, texView_[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkDescriptorImageInfo tn{texSampler_, texView_[1], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet w[8]{};
         for (auto& x : w) {
             x.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             x.dstSet = globalSet_[f];
@@ -563,7 +667,9 @@ void Renderer::writeGlobalSets() {
         w[3].dstBinding = 3; w[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[3].pBufferInfo = &mb;
         w[4].dstBinding = 4; w[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[4].pBufferInfo = &eb;
         w[5].dstBinding = 6; w[5].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w[5].pImageInfo = &ms;
-        vkUpdateDescriptorSets(ctx_->device, 6, w, 0, nullptr);
+        w[6].dstBinding = 7; w[6].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w[6].pImageInfo = &ta;
+        w[7].dstBinding = 8; w[7].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w[7].pImageInfo = &tn;
+        vkUpdateDescriptorSets(ctx_->device, 8, w, 0, nullptr);
     }
 }
 
@@ -590,11 +696,16 @@ void Renderer::createPipelines() {
     d.layout = meshLayout_; d.vs = meshVs; d.fs = VK_NULL_HANDLE; d.pass = prepass_; d.meshInput = true;
     d.depthTest = true; d.depthWrite = true; d.hasColor = false;
     prepassPipe_ = makePipeline(dev, d);
+    d.cull = VK_CULL_MODE_NONE;
+    prepass2Pipe_ = makePipeline(dev, d);
     // Opaque: depth already known, shade only the visible surface
     d = PipeDesc{};
     d.layout = meshLayout_; d.vs = meshVs; d.fs = opaqueFs; d.pass = mainPass_; d.meshInput = true;
     d.depthTest = true; d.depthWrite = false; d.depthOp = VK_COMPARE_OP_EQUAL;
     opaquePipe_ = makePipeline(dev, d);
+    d.cull = VK_CULL_MODE_NONE;
+    opaque2Pipe_ = makePipeline(dev, d);
+    d.cull = VK_CULL_MODE_BACK_BIT;
     d.depthOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
     // Glass: both faces, blended, no depth write
     d.fs = glassFs; d.depthWrite = false; d.cull = VK_CULL_MODE_NONE; d.blend = 1;
@@ -819,7 +930,10 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     if (s.aerosol != msAerosol_) updateMultiScatter(s.aerosol);
 
     // ---- CPU: sun, sky lighting, room light balance ----
-    vec3 sunDir = sunDirection(s.latitude, s.dayOfYear, float(s.timeOfDayHours));
+    // Sun in world compass frame (+X east, +Z south), rotated into room space where +Z
+    // is the direction the window faces: angle = facing - 180 deg.
+    vec3 sunWorld = sunDirection(s.latitude, s.dayOfYear, float(s.timeOfDayHours));
+    vec3 sunDir = normalize(transformPoint(rotateY((s.windowFacingDeg - 180.0f) * kDegToRad), sunWorld));
     updateSkyLighting(sunDir);
     float sunElev = std::asin(sunDir.y) / kDegToRad;
     bool lampOn = s.lampMode == 1 || (s.lampMode == 0 && sunElev < 3.0f);
@@ -927,7 +1041,8 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     VkDescriptorSet gset = globalSet_[frameSlot];
     VkDescriptorSet meshSets[2] = {gset, screenSet_};
     VkDeviceSize zero = 0;
-    auto drawMeshes = [&](VkPipeline pipe, DrawKind kind, bool shadowPass) {
+    // sided: 0 = one-sided only, 1 = two-sided only, 2 = all
+    auto drawMeshesSided = [&](VkPipeline pipe, DrawKind kind, bool shadowPass, int sided) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, meshLayout_, 0, 2, meshSets, 0, nullptr);
         vkCmdBindVertexBuffers(cmd, 0, 1, &vbo_.buffer, &zero);
@@ -935,11 +1050,13 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         for (const DrawItem& d : scene_->draws) {
             if (d.kind != kind) continue;
             if (shadowPass && !d.castsShadow) continue;
+            if (sided != 2 && int(d.twoSided) != sided) continue;
             PushConstants pc{d.model, d.material, 0, {0, 0}};
             vkCmdPushConstants(cmd, meshLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
             vkCmdDrawIndexed(cmd, d.indexCount, 1, d.firstIndex, d.vertexOffset, 0);
         }
     };
+    auto drawMeshes = [&](VkPipeline pipe, DrawKind kind, bool shadowPass) { drawMeshesSided(pipe, kind, shadowPass, 2); };
 
     // Shadow map
     {
@@ -996,7 +1113,8 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         bi.pClearValues = &cv;
         vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
         setViewport(cmd, renderW_, renderH_);
-        drawMeshes(prepassPipe_, DrawKind::Opaque, false);
+        drawMeshesSided(prepassPipe_, DrawKind::Opaque, false, 0);
+        drawMeshesSided(prepass2Pipe_, DrawKind::Opaque, false, 1);
         vkCmdEndRenderPass(cmd);
     }
     fullBarrier(cmd);
@@ -1035,7 +1153,8 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         bi.renderArea = {{0, 0}, {renderW_, renderH_}};
         vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
         setViewport(cmd, renderW_, renderH_);
-        drawMeshes(opaquePipe_, DrawKind::Opaque, false);
+        drawMeshesSided(opaquePipe_, DrawKind::Opaque, false, 0);
+        drawMeshesSided(opaque2Pipe_, DrawKind::Opaque, false, 1);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, skyPipe_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, meshLayout_, 0, 2, meshSets, 0, nullptr);
         vkCmdDraw(cmd, 3, 1, 0, 0);
@@ -1098,8 +1217,13 @@ void Renderer::shutdown() {
     finalFbs_.clear();
     if (shadowFb_) vkDestroyFramebuffer(dev, shadowFb_, nullptr);
     if (skyLutFb_) vkDestroyFramebuffer(dev, skyLutFb_, nullptr);
+    for (int a = 0; a < 2; ++a) {
+        if (texView_[a]) vkDestroyImageView(dev, texView_[a], nullptr);
+        if (texArr_[a]) vmaDestroyImage(ctx_->allocator, texArr_[a], texAlloc_[a]);
+    }
+    if (texSampler_) vkDestroySampler(dev, texSampler_, nullptr);
     for (VkPipeline p : {shadowPipe_, prepassPipe_, aoPipe_, opaquePipe_, glassPipe_, skyPipe_, skyLutPipe_, exposurePipe_,
-                         postPipe_, rsmPipe_, giPipe_, taaPipe_})
+                         postPipe_, rsmPipe_, giPipe_, taaPipe_, opaque2Pipe_, prepass2Pipe_})
         if (p) vkDestroyPipeline(dev, p, nullptr);
     if (rsmFb_) vkDestroyFramebuffer(dev, rsmFb_, nullptr);
     ctx_->destroyImage(rsmFlux_);

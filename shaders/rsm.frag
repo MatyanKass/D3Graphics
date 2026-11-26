@@ -9,6 +9,7 @@
 layout(location = 0) in vec3 vWorld;
 layout(location = 1) in vec3 vNormal;
 layout(location = 2) flat in uint vMaterial;
+layout(location = 3) in vec2 vUv;
 layout(location = 0) out vec4 outFlux;
 layout(location = 1) out vec4 outNormal;
 
@@ -17,7 +18,7 @@ void main() {
     if (!gl_FrontFacing) N = -N;
     vec3 albedo, emission;
     float rough, metal;
-    evalMaterial(vMaterial, vWorld, N, albedo, rough, metal, emission);
+    evalMaterialUv(vMaterial, vWorld, vUv, N, albedo, rough, metal, emission);
     float lit = dot(N, F.sunDir.xyz) > 0.0 ? 1.0 : 0.0;
     vec3 E = F.sunRadiance.rgb * (insideRoom(vWorld) ? F.windowMin.w : 1.0);
     outFlux = vec4(albedo * (1.0 - metal) * E * lit, 1.0);

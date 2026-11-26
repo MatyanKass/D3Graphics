@@ -1,5 +1,16 @@
-// The showcase room: a lived-in bedroom/workroom with a south window, built from
-// primitives for v0.1. Units: metres. World: +X east, +Y up, +Z south.
+// The showcase room: a replica of the owner's room (photos 2026-11-27), metres.
+// Room space: +X along the window wall, +Z towards the window (the window wall is
+// z = D), +Y up. The compass direction the window faces is a setting
+// (RenderSettings::windowFacingDeg); the renderer rotates the sun into room space.
+//
+// Layout (owner's room, approximate until measured):
+//   window wall  z = D : window + deep sill + two radiators, aquarium on the sill
+//   desk wall    x = W : chest of drawers (near the door wall), desk, ring light
+//   bed wall     x = 0 : bunk bed, wardrobe in the corner by the window wall
+//   door wall    z = 0 : door near the desk corner, world map, clothes rack
+// Furniture and objects are models (apps/showcase/models/*.cpp) placed by name;
+// a model that does not exist yet is simply skipped.
+#include "models/model.h"
 #include "showcase.h"
 
 using namespace d3;
@@ -7,173 +18,253 @@ using namespace d3::gfx;
 
 namespace showcase {
 
-static Material mat(const char* name, vec3 albedo, float rough, float metal = 0.0f, Pattern pat = Pattern::Plain,
-                    float scale = 1.0f, vec3 tint = vec3(0.5f), float variation = 0.0f, float seed = 0.0f) {
+namespace {
+
+constexpr float W = 4.40f;   // along the window wall
+constexpr float D = 3.20f;   // from the door wall to the window wall
+constexpr float H = 2.65f;   // ceiling
+constexpr float T = 0.20f;   // inner wall thickness
+constexpr float TW = 0.45f;  // window wall thickness (outer wall)
+// Window opening in the window wall (inner face at z = D)
+constexpr float WX0 = 1.30f, WX1 = 3.50f, WY0 = 0.86f, WY1 = 2.36f;
+// Door opening in the door wall
+constexpr float DX0 = 3.05f, DX1 = 3.90f, DY1 = 2.05f;
+
+Material mat(const char* name, vec3 albedo, float rough, float metal = 0.0f) {
     Material m;
     m.name = name;
     m.albedo = albedo;
     m.roughness = rough;
     m.metallic = metal;
-    m.pattern = pat;
-    m.patternScale = scale;
-    m.tint = tint;
-    m.variation = variation;
-    m.seed = seed;
     return m;
 }
 
+// Light laminate (pale birch/maple look), 1.38 x 0.19 m boards, seeded per board.
+int laminateTexture(Scene& sc) {
+    return sc.addTexture(
+        "room/laminate",
+        [](float u, float v) {
+            // One texture tile = 4 board rows x 1 board length (1.38 m x 0.76 m).
+            float rowF = v * 4.0f;
+            int row = int(rowF);
+            float off = float((row * 7) % 5) / 5.0f;
+            float x = u + off;
+            int board = int(std::floor(x * 1.0f)) + row * 13;
+            float lx = x - std::floor(x), ly = rowF - row;
+            float tone = noise2(float(board) * 3.1f, 0.5f, 77);
+            float grain = fbm2(lx * 6.0f + board * 1.7f, ly * 60.0f, 78, 4);
+            float streak = fbm2(lx * 1.5f + board, ly * 8.0f, 79, 3);
+            vec3 base = srgb(222, 204, 172) * (0.92f + 0.12f * tone);
+            vec3 dark = srgb(196, 172, 136);
+            float k = clampf(0.35f * grain + 0.45f * streak - 0.25f, 0.0f, 1.0f);
+            vec3 c = base * (1 - k) + dark * k;
+            // Bevel seams between boards: thin darker lines.
+            float seamX = std::fmin(lx, 1 - lx) * 1.38f, seamY = std::fmin(ly, 1 - ly) * 0.19f;
+            float seam = std::fmin(seamX, seamY);
+            if (seam < 0.0008f) c = c * 0.55f;
+            float rough = 0.38f + 0.12f * grain;
+            return vec4(c.x, c.y, c.z, rough);
+        },
+        [](float u, float v) {
+            float rowF = v * 4.0f;
+            int row = int(rowF);
+            float x = u + float((row * 7) % 5) / 5.0f;
+            float lx = x - std::floor(x), ly = rowF - row;
+            float seam = std::fmin(std::fmin(lx, 1 - lx) * 1.38f, std::fmin(ly, 1 - ly) * 0.19f);
+            float h = seam < 0.0012f ? 0.0f : 1.0f;
+            h -= 0.05f * fbm2(lx * 6.0f, ly * 60.0f, 78, 3);
+            return h;
+        },
+        2.0f);
+}
+
+// Wall paint: light blue, roller texture ("orange peel") in the normal map.
+int paintTexture(Scene& sc) {
+    return sc.addTexture(
+        "room/paint-blue",
+        [](float u, float v) {
+            float n = fbm2(u * 64.0f, v * 64.0f, 11, 4, 64);
+            float stain = fbm2(u * 6.0f, v * 6.0f, 12, 3, 6);
+            vec3 c = srgb(170, 196, 222) * (0.97f + 0.05f * n - 0.03f * stain);
+            return vec4(c.x, c.y, c.z, 0.82f + 0.08f * n);
+        },
+        [](float u, float v) { return fbm2(u * 160.0f, v * 160.0f, 13, 3, 160); }, 0.06f);
+}
+
+}  // namespace
+
 void buildRoom(Scene& sc, uint64_t seed) {
-    Rng rng(seed);
-    MeshBuilder b;
+    (void)seed;
     RoomInfo& R = sc.room;
     R.interiorMin = vec3(0, 0, 0);
-    R.interiorMax = vec3(4.0f, 2.7f, 3.5f);
-    R.windowMin = vec3(1.2f, 0.9f, 3.5f);
-    R.windowMax = vec3(2.8f, 2.3f, 3.5f);
-    const float t = 0.15f;  // wall thickness
+    R.interiorMax = vec3(W, H, D);
+    R.windowMin = vec3(WX0, WY0, D);
+    R.windowMax = vec3(WX1, WY1, D);
+    R.lampPos = vec3(W * 0.5f, H - 0.06f, D * 0.5f);
+    R.lampRadius = 0.18f;
+    R.lampLumens = 1800.0f;
+    R.lampColor = vec3(1.0f, 0.80f, 0.60f);  // ~3000 K
+    R.averageReflectance = 0.55f;            // light walls, white ceiling, light floor
 
-    uint32_t paint = sc.addMaterial(mat("wall paint", {0.78f, 0.76f, 0.72f}, 0.85f, 0, Pattern::Paint, 9.0f, {}, 0.05f, 1));
-    uint32_t ceiling = sc.addMaterial(mat("ceiling", {0.86f, 0.86f, 0.84f}, 0.9f, 0, Pattern::Paint, 6.0f, {}, 0.03f, 2));
-    uint32_t floor = sc.addMaterial(mat("wood-look tiles", {0.40f, 0.27f, 0.16f}, 0.42f, 0, Pattern::Planks, 1.0f,
-                                        {0.60f, 0.44f, 0.28f}, 1.0f, 3));
-    uint32_t pvc = sc.addMaterial(mat("window frame", {0.82f, 0.82f, 0.80f}, 0.35f));
-    uint32_t oak = sc.addMaterial(mat("oak", {0.34f, 0.22f, 0.12f}, 0.5f, 0, Pattern::WoodGrain, 1.0f, {0.52f, 0.36f, 0.20f}, 0.7f, 4));
-    uint32_t steel = sc.addMaterial(mat("steel", {0.56f, 0.57f, 0.58f}, 0.35f, 1.0f));
-    uint32_t blackPlastic = sc.addMaterial(mat("black plastic", {0.03f, 0.03f, 0.035f}, 0.35f));
-    uint32_t screen = sc.addMaterial(mat("screen", {0.01f, 0.01f, 0.01f}, 0.08f));
-    sc.materials[screen].emission = vec3(140.0f, 150.0f, 165.0f);  // ~150 cd/m2 desktop
-    uint32_t blanket = sc.addMaterial(mat("blanket", {0.22f, 0.30f, 0.45f}, 0.9f, 0, Pattern::Fabric, 140.0f,
-                                          {0.14f, 0.19f, 0.30f}, 1.0f, 5));
-    uint32_t sheet = sc.addMaterial(mat("sheet", {0.80f, 0.78f, 0.74f}, 0.85f, 0, Pattern::Fabric, 200.0f, {0.7f, 0.68f, 0.64f}, 0.5f, 6));
-    uint32_t wardrobe = sc.addMaterial(mat("wardrobe", {0.72f, 0.68f, 0.62f}, 0.4f, 0, Pattern::WoodGrain, 0.6f, {0.62f, 0.57f, 0.5f}, 0.3f, 7));
-    uint32_t hoodie = sc.addMaterial(mat("hoodie", {0.08f, 0.09f, 0.10f}, 0.95f, 0, Pattern::Fabric, 160.0f, {0.12f, 0.13f, 0.15f}, 1.0f, 8));
-    uint32_t matte = sc.addMaterial(mat("white matte", {0.80f, 0.80f, 0.80f}, 0.9f));
-    uint32_t redPlastic = sc.addMaterial(mat("red plastic", {0.60f, 0.05f, 0.04f}, 0.25f));
-    uint32_t gold = sc.addMaterial(mat("gold", {1.0f, 0.78f, 0.34f}, 0.2f, 1.0f));
-    uint32_t chrome = sc.addMaterial(mat("chrome", {0.55f, 0.56f, 0.57f}, 0.04f, 1.0f));
-    uint32_t copper = sc.addMaterial(mat("copper", {0.95f, 0.64f, 0.54f}, 0.5f, 1.0f));
-    uint32_t plaOrange = sc.addMaterial(mat("PLA orange", {0.80f, 0.28f, 0.04f}, 0.4f));
-    uint32_t plaGreen = sc.addMaterial(mat("PLA green", {0.10f, 0.45f, 0.18f}, 0.4f));
-    uint32_t petgClear = sc.addMaterial(mat("PETG grey", {0.35f, 0.36f, 0.38f}, 0.3f));
-    uint32_t paper = sc.addMaterial(mat("paper", {0.82f, 0.82f, 0.80f}, 0.9f));
-    uint32_t gravel = sc.addMaterial(mat("gravel", {0.30f, 0.27f, 0.22f}, 0.9f, 0, Pattern::Ground, 30.0f, {0.45f, 0.42f, 0.36f}, 1.0f, 9));
-    uint32_t glass = sc.addMaterial(mat("glass", {1, 1, 1}, 0.0f));
-    uint32_t lamp = sc.addMaterial(mat("lamp", {0.9f, 0.9f, 0.9f}, 0.5f));
-    R.lampMaterial = lamp;
-    uint32_t ground = sc.addMaterial(mat("ground", {0.16f, 0.17f, 0.10f}, 0.95f, 0, Pattern::Ground, 0.3f, {0.26f, 0.23f, 0.17f}, 1.0f, 10));
-    uint32_t asphalt = sc.addMaterial(mat("asphalt", {0.07f, 0.07f, 0.075f}, 0.85f, 0, Pattern::Ground, 2.0f, {0.10f, 0.10f, 0.10f}, 1.0f, 11));
-    uint32_t facadeOwn = sc.addMaterial(mat("facade", {0.62f, 0.56f, 0.48f}, 0.85f, 0, Pattern::Facade, 1.0f, {}, 0.0f, 12));
-    uint32_t facadeA = sc.addMaterial(mat("facade A", {0.55f, 0.52f, 0.50f}, 0.85f, 0, Pattern::Facade, 1.0f, {}, 0.0f, 13));
-    uint32_t facadeB = sc.addMaterial(mat("facade B", {0.66f, 0.50f, 0.40f}, 0.85f, 0, Pattern::Facade, 1.0f, {}, 0.0f, 14));
+    MeshBuilder b;
+    // ---- Materials ----
+    Material lam = mat("room/laminate", vec3(1.0f), 0.4f);
+    lam.albedoTexture = laminateTexture(sc);
+    lam.normalTexture = lam.albedoTexture;
+    lam.uvScaleU = 1.0f / 1.38f;
+    lam.uvScaleV = 1.0f / 0.76f;
+    uint32_t floorM = sc.addMaterial(lam);
+    Material paint = mat("room/paint-blue", vec3(1.0f), 0.85f);
+    paint.albedoTexture = paintTexture(sc);
+    paint.normalTexture = paint.albedoTexture;
+    paint.uvScaleU = paint.uvScaleV = 1.0f / 1.5f;
+    uint32_t wallM = sc.addMaterial(paint);
+    uint32_t ceilM = sc.addMaterial(mat("room/ceiling", srgb(236, 236, 232), 0.9f));
+    uint32_t trimM = sc.addMaterial(mat("room/trim-white", srgb(240, 240, 236), 0.45f));
+    uint32_t revealM = sc.addMaterial(mat("room/reveal", srgb(238, 238, 234), 0.7f));
+    uint32_t lampM = sc.addMaterial(mat("room/ceiling-lamp", srgb(250, 248, 240), 0.5f));
+    R.lampMaterial = lampM;
+    uint32_t facadeM = sc.addMaterial(mat("room/facade", srgb(190, 182, 168), 0.85f));
+    uint32_t groundM = sc.addMaterial(mat("room/ground", srgb(70, 78, 52), 0.95f));
+    uint32_t glassM = sc.addMaterial(mat("room/glass", vec3(1.0f), 0.0f));
 
-    // ---- Shell: floor, ceiling, walls (window opening in the south wall) ----
-    b.box({-t, -t, -t}, {4 + t, 0, 3.5f + t}); sc.add(b, floor);
-    b.box({-t, 2.7f, -t}, {4 + t, 2.7f + t, 3.5f + t}); sc.add(b, ceiling);
-    b.box({-t, 0, -t}, {0, 2.7f, 3.5f + t}); sc.add(b, paint);          // west
-    b.box({4, 0, -t}, {4 + t, 2.7f, 3.5f + t}); sc.add(b, paint);       // east
-    b.box({0, 0, -t}, {4, 2.7f, 0}); sc.add(b, paint);                  // north
-    // south wall around the opening
-    b.box({0, 0, 3.5f}, {1.2f, 2.7f, 3.5f + t}); sc.add(b, paint);
-    b.box({2.8f, 0, 3.5f}, {4, 2.7f, 3.5f + t}); sc.add(b, paint);
-    b.box({1.2f, 0, 3.5f}, {2.8f, 0.9f, 3.5f + t}); sc.add(b, paint);
-    b.box({1.2f, 2.3f, 3.5f}, {2.8f, 2.7f, 3.5f + t}); sc.add(b, paint);
-    // window frame (thin) and sill, glass pane in the middle of the wall
-    b.box({1.2f, 0.9f, 3.53f}, {2.8f, 0.96f, 3.6f}); sc.add(b, pvc);
-    b.box({1.2f, 2.24f, 3.53f}, {2.8f, 2.3f, 3.6f}); sc.add(b, pvc);
-    b.box({1.2f, 0.9f, 3.53f}, {1.26f, 2.3f, 3.6f}); sc.add(b, pvc);
-    b.box({2.74f, 0.9f, 3.53f}, {2.8f, 2.3f, 3.6f}); sc.add(b, pvc);
-    b.box({1.97f, 0.96f, 3.53f}, {2.03f, 2.24f, 3.6f}); sc.add(b, pvc);  // mullion
-    b.box({1.1f, 0.86f, 3.25f}, {2.9f, 0.9f, 3.55f}); sc.add(b, pvc);    // sill inside
-    b.quad({1.26f, 0.96f, 3.565f}, {1.48f, 0, 0}, {0, 1.28f, 0}); sc.add(b, glass, DrawKind::Glass, false);
+    // ---- Shell ----
+    auto add = [&](uint32_t m) { sc.add(b, m); };
+    b.box({-T, -0.2f, -T}, {W + T, 0, D + TW}); add(floorM);
+    b.box({-T, H, -T}, {W + T, H + 0.2f, D + TW}); add(ceilM);
+    b.box({-T, 0, -T}, {0, H, D}); add(wallM);                 // bed wall
+    b.box({W, 0, -T}, {W + T, H, D}); add(wallM);              // desk wall
+    // door wall with the door opening
+    b.box({0, 0, -T}, {DX0, H, 0}); add(wallM);
+    b.box({DX1, 0, -T}, {W, H, 0}); add(wallM);
+    b.box({DX0, DY1, -T}, {DX1, H, 0}); add(wallM);
+    // window wall around the opening (thick outer wall)
+    b.box({-T, 0, D}, {WX0, H, D + TW}); add(wallM);
+    b.box({WX1, 0, D}, {W + T, H, D + TW}); add(wallM);
+    b.box({WX0, 0, D}, {WX1, WY0, D + TW}); add(wallM);
+    b.box({WX0, WY1, D}, {WX1, H, D + TW}); add(wallM);
+    // Reveal (plastered window jambs) painted white: thin skins inside the opening
+    b.box({WX0, WY0, D}, {WX0 + 0.01f, WY1, D + TW - 0.12f}); add(revealM);
+    b.box({WX1 - 0.01f, WY0, D}, {WX1, WY1, D + TW - 0.12f}); add(revealM);
+    b.box({WX0, WY1 - 0.01f, D}, {WX1, WY1, D + TW - 0.12f}); add(revealM);
+    // Crown moulding: quarter-round-ish profile along all four walls
+    // Crown moulding: concave quarter-round (cove) of radius 7.5 cm along each wall.
+    auto crown = [&](vec3 a, vec3 c) {
+        bool alongX = std::fabs(c.x - a.x) > std::fabs(c.z - a.z);
+        float len = alongX ? std::fabs(c.x - a.x) : std::fabs(c.z - a.z);
+        b.sheet(24, 6, [&](float s, float t) {
+            const float r = 0.075f;
+            float ang = t * 1.5707963f;
+            float out = r - r * std::cos(ang);     // distance from the wall
+            float yy = H - r * (1.0f - std::sin(ang));
+            float along = s * len;
+            if (alongX) return vec3(std::fmin(a.x, c.x) + along, yy, a.z + (a.z < 0.5f ? out : -out));
+            return vec3(a.x + (a.x < 0.5f ? out : -out), yy, std::fmin(a.z, c.z) + along);
+        });
+        sc.add(b, trimM);
+        sc.draws.back().twoSided = true;
+    };
+    crown({0, 0, 0}, {W, 0, 0});
+    crown({0, 0, D}, {W, 0, D});
+    crown({0, 0, 0}, {0, 0, D});
+    crown({W, 0, 0}, {W, 0, D});
+    // Baseboards (laminate-matching skirting, 6 cm)
+    uint32_t skirtM = sc.addMaterial(mat("room/skirting", srgb(214, 196, 166), 0.45f));
+    b.roundedBox({0, 0, 0}, {DX0, 0.06f, 0.012f}, 0.003f); add(skirtM);
+    b.roundedBox({DX1, 0, 0}, {W, 0.06f, 0.012f}, 0.003f); add(skirtM);
+    b.roundedBox({0, 0, 0}, {0.012f, 0.06f, D}, 0.003f); add(skirtM);
+    b.roundedBox({W - 0.012f, 0, 0}, {W, 0.06f, D}, 0.003f); add(skirtM);
+    // Ceiling light: flat round fixture
+    b.lathe(vec3(R.lampPos.x, H - 0.07f, R.lampPos.z), {{0.0f, 0.0f}, {0.20f, 0.0f}, {0.22f, 0.03f}, {0.22f, 0.07f}}, 48, true, false);
+    sc.add(b, lampM, DrawKind::Opaque, false);
 
-    // ---- Desk under the window with a monitor and material spheres ----
-    b.box({1.3f, 0.72f, 2.75f}, {2.7f, 0.75f, 3.45f}); sc.add(b, oak);
-    for (float x : {1.33f, 2.63f})
-        for (float z : {2.78f, 3.38f}) { b.box({x, 0, z}, {x + 0.04f, 0.72f, z + 0.04f}); sc.add(b, steel); }
-    b.box({1.65f, 0.86f, 3.24f}, {2.35f, 1.26f, 3.27f}); sc.add(b, blackPlastic);  // monitor body
-    b.quad({2.33f, 0.88f, 3.238f}, {-0.66f, 0, 0}, {0, 0.36f, 0}); sc.add(b, screen);  // screen faces -Z
-    b.box({1.97f, 0.75f, 3.25f}, {2.03f, 0.88f, 3.3f}); sc.add(b, blackPlastic);
-    b.box({1.8f, 0.75f, 3.28f}, {2.2f, 0.76f, 3.38f}); sc.add(b, blackPlastic);   // stand foot
-    b.box({1.75f, 0.75f, 2.85f}, {2.2f, 0.77f, 3.0f}); sc.add(b, blackPlastic);   // keyboard
-    const uint32_t sphereMats[5] = {matte, redPlastic, gold, chrome, copper};
-    for (int i = 0; i < 5; ++i) { b.sphere({1.42f + i * 0.055f, 0.775f, 3.05f}, 0.025f, 24, 12); sc.add(b, sphereMats[i]); }
-    // PC case on the floor
-    b.box({2.75f, 0.0f, 2.85f}, {2.95f, 0.46f, 3.35f}); sc.add(b, blackPlastic);
-    // Chair
-    b.box({1.75f, 0.45f, 2.2f}, {2.25f, 0.5f, 2.65f}); sc.add(b, hoodie);
-    b.box({1.75f, 0.5f, 2.15f}, {2.25f, 1.05f, 2.2f}); sc.add(b, hoodie);
-    b.cylinder({2.0f, 0.0f, 2.42f}, 0.025f, 0.45f, 12); sc.add(b, steel);
+    // ---- Window glass (a window model may add frames and sashes) ----
+    b.quad({WX0, WY0, D + 0.25f}, {WX1 - WX0, 0, 0}, {0, WY1 - WY0, 0});
+    sc.add(b, glassM, DrawKind::Glass, false);
 
-    // ---- Bed along the west wall ----
-    b.box({0.02f, 0.0f, 0.15f}, {1.0f, 0.28f, 2.2f}); sc.add(b, oak);
-    b.box({0.04f, 0.28f, 0.17f}, {0.98f, 0.48f, 2.18f}); sc.add(b, sheet);
-    b.box({0.03f, 0.40f, 0.85f}, {0.99f, 0.53f, 2.19f}); sc.add(b, blanket);
-    b.box({0.12f, 0.48f, 0.22f}, {0.88f, 0.6f, 0.58f}); sc.add(b, sheet);  // pillow
+    // ---- Outside: building and street ----
+    b.box({-40, -12.05f, -20}, {40, -12.0f, 60}); sc.add(b, groundM, DrawKind::Opaque, false);
+    b.box({-12, -12, -10}, {-T, 14, D + TW}); sc.add(b, facadeM);
+    b.box({W + T, -12, -10}, {16, 14, D + TW}); sc.add(b, facadeM);
+    b.box({-T, -12, -10}, {W + T, -0.2f, D + TW}); sc.add(b, facadeM);
+    b.box({-T, H + 0.2f, -10}, {W + T, 14, D + TW}); sc.add(b, facadeM);
 
-    // ---- Wardrobe in the north-east corner, right door ajar ----
-    b.box({2.9f, 0.0f, 0.02f}, {3.98f, 2.2f, 0.62f}); sc.add(b, wardrobe);
-    {
-        // Door: 0.53 x 2.1 m panel hinged at its east edge, opened 28 degrees.
-        b.box({-0.53f, 0.05f, 0.0f}, {0.0f, 2.15f, 0.02f});
-        sc.add(b, wardrobe);
-        sc.draws.back().model = translate({3.97f, 0.0f, 0.62f}) * rotateY(28.0f * kDegToRad);
-    }
+    // ---- Furniture and objects (models; missing ones are skipped) ----
+    struct P { const char* name; mat4 xf; };
+    const P items[] = {
+        // window wall
+        {"window_unit", trs({(WX0 + WX1) * 0.5f, WY0, D + 0.25f}, 180.0f)},
+        {"window_sill", trs({(WX0 + WX1) * 0.5f, WY0 - 0.04f, D}, 180.0f)},
+        {"radiator_long", trs({2.95f, 0.12f, D - 0.06f}, 180.0f)},
+        {"radiator_short", trs({1.85f, 0.12f, D - 0.06f}, 180.0f)},
+        {"zebra_blind", trs({(WX0 + WX1) * 0.5f, WY1 + 0.20f, D - 0.06f}, 180.0f)},
+        {"aquarium", trs({1.70f, WY0 + 0.02f, D + 0.10f}, 180.0f)},
+        {"sill_clutter", trs({2.75f, WY0 + 0.02f, D + 0.08f}, 180.0f)},
+        {"bluetooth_speaker", trs({1.32f + 0.08f, WY0 + 0.02f, D - 0.05f}, 180.0f)},
+        // desk wall
+        {"chest_of_drawers", trs({W - 0.24f, 0, 0.75f}, -90.0f)},
+        {"kids_desk", trs({W - 0.36f, 0, 1.95f}, -90.0f)},
+        {"desk_clutter", trs({W - 0.36f, 0.76f, 1.95f}, -90.0f)},
+        {"bentwood_chair", trs({W - 1.05f, 0, 2.05f}, -110.0f)},
+        {"ring_light", trs({W - 0.55f, 0, D - 0.45f}, -135.0f)},
+        {"cardboard_boxes", trs({W - 0.30f, 0.80f, 0.70f}, -90.0f)},
+        // bed wall
+        {"bunk_bed", trs({0.47f, 0, 1.20f}, 90.0f)},
+        {"wardrobe", trs({0.31f, 0, D - 0.48f}, 90.0f)},
+        {"wooden_stool", trs({0.85f, 0, D - 0.18f}, 180.0f)},
+        // door wall
+        {"interior_door", trs({(DX0 + DX1) * 0.5f, 0, 0}, 0.0f)},
+        {"world_map_poster", trs({1.75f, 1.25f, 0.005f}, 0.0f)},
+        {"clothes_rack", trs({1.65f, 0, 0.42f}, 0.0f)},
+        {"valet_stand", trs({0.80f, 0, 0.30f}, 0.0f)},
+        // floor
+        {"play_rug", trs({2.30f, 0, 1.55f}, 90.0f)},
+        {"floor_clutter", trs({1.40f, 0, 0.75f}, 0.0f)},
+    };
+    uint64_t s = 1;
+    for (const P& p : items) placeModel(sc, p.name, p.xf, s++);
 
-    // ---- 3D printer on a side table by the east wall, filament spools ----
-    b.box({3.3f, 0.68f, 1.35f}, {3.96f, 0.72f, 2.25f}); sc.add(b, oak);
-    for (float x : {3.32f, 3.9f})
-        for (float z : {1.37f, 2.19f}) { b.box({x, 0, z}, {x + 0.04f, 0.68f, z + 0.04f}); sc.add(b, steel); }
-    b.box({3.42f, 0.72f, 1.5f}, {3.88f, 0.8f, 2.05f}); sc.add(b, blackPlastic);  // base
-    b.box({3.45f, 0.8f, 1.52f}, {3.48f, 1.25f, 1.55f}); sc.add(b, blackPlastic); // posts
-    b.box({3.45f, 0.8f, 2.0f}, {3.48f, 1.25f, 2.03f}); sc.add(b, blackPlastic);
-    b.box({3.45f, 1.22f, 1.52f}, {3.5f, 1.27f, 2.03f}); sc.add(b, blackPlastic); // gantry
-    b.box({3.6f, 0.8f, 1.62f}, {3.82f, 0.81f, 1.95f}); sc.add(b, steel);         // bed plate
-    b.box({3.66f, 0.81f, 1.72f}, {3.74f, 0.88f, 1.84f}); sc.add(b, plaGreen);    // a print
-    b.cylinder({3.72f, 1.27f, 1.78f}, 0.1f, 0.07f, 28); sc.add(b, plaOrange);   // spool on top
-    const uint32_t spoolMats[3] = {plaOrange, plaGreen, petgClear};
-    for (int i = 0; i < 3; ++i) { b.cylinder({3.55f + 0.0f, 0.0f, 2.6f + i * 0.24f}, 0.1f, 0.07f, 28); sc.add(b, spoolMats[i]); }
+    sc.shadowCenter = vec3(W * 0.5f, 1.2f, D * 0.5f + 0.3f);
+    sc.shadowRadius = 5.5f;
+}
 
-    // ---- Coat stand with a hoodie in the south-east corner ----
-    b.cylinder({3.7f, 0.0f, 3.25f}, 0.018f, 1.75f, 12); sc.add(b, steel);
-    b.cylinder({3.7f, 0.0f, 3.25f}, 0.18f, 0.02f, 24); sc.add(b, steel);
-    b.box({3.52f, 0.95f, 3.12f}, {3.88f, 1.62f, 3.3f}); sc.add(b, hoodie);
-    b.box({3.58f, 1.55f, 3.08f}, {3.82f, 1.72f, 3.34f}); sc.add(b, hoodie);  // hood
-
-    // ---- Aquarium on a stand by the west wall ----
-    b.box({0.05f, 0.0f, 2.55f}, {0.55f, 0.7f, 3.4f}); sc.add(b, oak);
-    b.box({0.08f, 0.7f, 2.58f}, {0.52f, 0.74f, 3.37f}); sc.add(b, gravel);
-    b.box({0.07f, 0.7f, 2.57f}, {0.53f, 1.12f, 3.38f}); sc.add(b, glass, DrawKind::Glass, false);
-    b.box({0.07f, 1.12f, 2.57f}, {0.53f, 1.15f, 3.38f}); sc.add(b, blackPlastic);  // lid
-
-    // ---- Ceiling lamp ----
-    b.cylinder({R.lampPos.x, R.lampPos.y + 0.1f, R.lampPos.z}, 0.006f, 0.1f, 8); sc.add(b, blackPlastic, DrawKind::Opaque, false);
-    b.sphere(R.lampPos, R.lampRadius, 32, 16); sc.add(b, lamp, DrawKind::Opaque, false);
-
-    // ---- Clutter: crumpled paper, a bottle, a box (seeded) ----
-    for (int i = 0; i < 7; ++i) {
-        float r = rng.range(0.025f, 0.045f);
-        vec3 p(rng.range(1.1f, 3.0f), r * 0.8f, rng.range(1.2f, 2.6f));
-        b.sphere(p, r, 10, 6); sc.add(b, paper);
-    }
-    b.cylinder({1.15f, 0.0f, 2.6f}, 0.035f, 0.26f, 20); sc.add(b, plaGreen);
-    b.box({2.95f, 0.0f, 1.0f}, {3.35f, 0.25f, 1.3f}); sc.add(b, paper);
-
-    // ---- Our building (outside the room) and the street ----
-    b.box({-8, -9, -10}, {12, -t, 3.5f + t}); sc.add(b, facadeOwn);        // floors below
-    b.box({-8, 2.7f + t, -10}, {12, 12, 3.5f + t}); sc.add(b, facadeOwn);  // floors above
-    b.box({-8, -t, -10}, {-t, 2.7f + t, 3.5f + t}); sc.add(b, facadeOwn);  // neighbours west
-    b.box({4 + t, -t, -10}, {12, 2.7f + t, 3.5f + t}); sc.add(b, facadeOwn);
-    b.box({-t, -t, -10}, {4 + t, 2.7f + t, -t}); sc.add(b, facadeOwn);     // behind north wall
-    b.box({-300, -9.05f, -300}, {300, -9.0f, 300}); sc.add(b, ground, DrawKind::Opaque, false);
-    b.box({-300, -9.0f, 12}, {300, -8.98f, 22}); sc.add(b, asphalt, DrawKind::Opaque, false);
-    // Houses across the street
-    struct H { float x0, x1, z0, z1, h; uint32_t m; };
-    const H houses[] = {{-60, -25, 30, 45, 24, facadeA}, {-18, 14, 32, 46, 18, facadeB}, {20, 52, 30, 44, 27, facadeA},
-                        {-40, -10, 70, 85, 36, facadeB}, {5, 40, 75, 90, 30, facadeA}};
-    for (const H& h : houses) { b.box({h.x0, -9, h.z0}, {h.x1, -9 + h.h, h.z1}); sc.add(b, h.m, DrawKind::Opaque, false); }
-
-    sc.shadowCenter = vec3(2.0f, 1.0f, 2.5f);
-    sc.shadowRadius = 6.0f;
+// Studio for checking a single model: an 8 x 8 m neutral room with a big south
+// window and a ceiling lamp. The model stands in the middle with its front (+Z in model
+// space) turned towards +X, so the window light comes from its side.
+void buildModelStudio(Scene& sc, const std::string& model) {
+    sc = Scene{};
+    const float SW = 8.0f, SD = 8.0f, SH = 3.2f, X0 = 2.5f, X1 = 5.5f, Y0 = 0.8f, Y1 = 2.6f;
+    RoomInfo& R = sc.room;
+    R.interiorMin = vec3(0, 0, 0);
+    R.interiorMax = vec3(SW, SH, SD);
+    R.windowMin = vec3(X0, Y0, SD);
+    R.windowMax = vec3(X1, Y1, SD);
+    R.lampPos = vec3(SW * 0.5f, SH - 0.1f, SD * 0.5f);
+    R.lampRadius = 0.15f;
+    R.lampLumens = 2500.0f;
+    R.lampColor = vec3(1.0f, 0.85f, 0.70f);
+    R.averageReflectance = 0.5f;
+    MeshBuilder b;
+    uint32_t floorM = sc.addMaterial(mat("studio/floor", srgb(150, 150, 146), 0.6f));
+    uint32_t wallM = sc.addMaterial(mat("studio/wall", srgb(205, 205, 200), 0.9f));
+    uint32_t lampM = sc.addMaterial(mat("studio/lamp", srgb(250, 248, 240), 0.5f));
+    uint32_t glassM = sc.addMaterial(mat("studio/glass", vec3(1.0f), 0.0f));
+    R.lampMaterial = lampM;
+    const float t = 0.2f;
+    b.box({-t, -0.2f, -t}, {SW + t, 0, SD + t}); sc.add(b, floorM);
+    b.box({-t, SH, -t}, {SW + t, SH + 0.2f, SD + t}); sc.add(b, wallM);
+    b.box({-t, 0, -t}, {0, SH, SD}); sc.add(b, wallM);
+    b.box({SW, 0, -t}, {SW + t, SH, SD}); sc.add(b, wallM);
+    b.box({0, 0, -t}, {SW, SH, 0}); sc.add(b, wallM);
+    b.box({-t, 0, SD}, {X0, SH, SD + t}); sc.add(b, wallM);
+    b.box({X1, 0, SD}, {SW + t, SH, SD + t}); sc.add(b, wallM);
+    b.box({X0, 0, SD}, {X1, Y0, SD + t}); sc.add(b, wallM);
+    b.box({X0, Y1, SD}, {X1, SH, SD + t}); sc.add(b, wallM);
+    b.sphere(R.lampPos, 0.1f, 24, 12); sc.add(b, lampM, DrawKind::Opaque, false);
+    b.quad({X0, Y0, SD + 0.1f}, {X1 - X0, 0, 0}, {0, Y1 - Y0, 0}); sc.add(b, glassM, DrawKind::Glass, false);
+    placeModel(sc, model, trs({SW * 0.5f, 0, SD * 0.5f}, 90.0f), 1);
+    sc.shadowCenter = vec3(SW * 0.5f, 1.0f, SD * 0.5f);
+    sc.shadowRadius = 4.5f;
 }
 
 }  // namespace showcase

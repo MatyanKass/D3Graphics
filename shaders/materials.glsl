@@ -7,9 +7,12 @@ struct Material {
     vec4 params;        // x metallic, y pattern id, z pattern scale (1/m), w seed
     vec4 emission;      // rgb cd/m2, w unused
     vec4 tint;          // rgb secondary color for patterns, w variation amount
+    vec4 tex;           // x albedo layer (-1 none), y normal layer (-1 none), z,w UV scale
 };
 
 layout(std430, set = 0, binding = 3) readonly buffer Materials { Material mats[]; };
+layout(set = 0, binding = 7) uniform sampler2DArray uAlbedoTex;   // sRGB albedo + linear roughness
+layout(set = 0, binding = 8) uniform sampler2DArray uNormalTex;   // tangent-space normal xy
 
 const uint PAT_PLAIN = 0u;
 const uint PAT_PLANKS = 1u;    // wood-look floor tiles
@@ -45,8 +48,24 @@ float fbm(vec3 p) {
     return s;
 }
 
+// Normal mapping without stored tangents: cotangent frame from screen derivatives
+// (Schueler 2013). Only valid in fragment shaders with derivatives.
+vec3 perturbNormal(vec3 N, vec3 P, vec2 uv, vec3 tn) {
+    vec3 dp1 = dFdx(P), dp2 = dFdy(P);
+    vec2 duv1 = dFdx(uv), duv2 = dFdy(uv);
+    vec3 dp2perp = cross(dp2, N), dp1perp = cross(N, dp1);
+    vec3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+    vec3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+    float invmax = inversesqrt(max(dot(T, T), dot(B, B)) + 1e-20);
+    return normalize(T * (tn.x * invmax) + B * (tn.y * invmax) + N * tn.z);
+}
+
 // Fills albedo/roughness/normal perturbation from the material and world position.
+void evalMaterialUv(uint id, vec3 P, vec2 uv, inout vec3 N, out vec3 albedo, out float rough, out float metal, out vec3 emission);
 void evalMaterial(uint id, vec3 P, inout vec3 N, out vec3 albedo, out float rough, out float metal, out vec3 emission) {
+    evalMaterialUv(id, P, vec2(0.0), N, albedo, rough, metal, emission);
+}
+void evalMaterialUv(uint id, vec3 P, vec2 uvIn, inout vec3 N, out vec3 albedo, out float rough, out float metal, out vec3 emission) {
     Material m = mats[id];
     albedo = m.albedoRough.rgb;
     rough = m.albedoRough.a;
@@ -110,6 +129,21 @@ void evalMaterial(uint id, vec3 P, inout vec3 N, out vec3 albedo, out float roug
         rough = win ? 0.05 : m.albedoRough.a;
         if (win && n > 0.7) emission = vec3(30.0, 24.0, 16.0) * (n - 0.6);  // some lit rooms
     }
+    // Procedural textures (generated on the CPU from code): albedo multiplies the
+    // material colour, alpha is the roughness.
+    vec2 tuv = uvIn * m.tex.zw;
+    if (m.tex.x >= 0.0) {
+        vec4 t = texture(uAlbedoTex, vec3(tuv, m.tex.x));
+        albedo *= t.rgb;
+        rough = t.a;
+    }
+#ifdef D3_FRAGMENT_DERIVATIVES
+    if (m.tex.y >= 0.0) {
+        vec2 nxy = texture(uNormalTex, vec3(tuv, m.tex.y)).rg * 2.0 - 1.0;
+        vec3 tn = vec3(nxy, sqrt(max(0.0, 1.0 - dot(nxy, nxy))));
+        N = perturbNormal(N, P, tuv, tn);
+    }
+#endif
 }
 
 #endif

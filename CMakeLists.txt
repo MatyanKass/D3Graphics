@@ -67,7 +67,10 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 # ---- Showcase -----------------------------------------------------------------
-add_library(showcase_core STATIC apps/showcase/showcase.cpp apps/showcase/room.cpp)
+# Models register themselves through static objects, so the showcase is an OBJECT
+# library: every model object file is linked even though nothing references it.
+file(GLOB D3_MODEL_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/apps/showcase/models/*.cpp)
+add_library(showcase_core OBJECT apps/showcase/showcase.cpp apps/showcase/room.cpp ${D3_MODEL_SOURCES})
 target_include_directories(showcase_core PUBLIC apps/showcase)
 target_link_libraries(showcase_core PUBLIC d3graphics imgui)
 

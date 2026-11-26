@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "../models/model.h"
 #include "../showcase.h"
 #include "d3/graphics/swapchain.h"
 
@@ -44,6 +45,8 @@ struct Options {
     int lamp = -1;
     float ev = -100;
     bool noShadows = false, noGi = false, noTaa = false, noAo = false;
+    std::string model;      // --model ID: studio with one model, 4-view contact sheet
+    float facing = -1;      // --facing DEG: compass direction of the window
 };
 
 Options parse(int argc, char** argv) {
@@ -67,6 +70,8 @@ Options parse(int argc, char** argv) {
         else if (a == "--ev") o.ev = float(std::atof(next()));
         else if (a == "--no-shadows") o.noShadows = true;
         else if (a == "--no-gi") o.noGi = true;
+        else if (a == "--model") o.model = next();
+        else if (a == "--facing") o.facing = float(std::atof(next()));
         else if (a == "--no-taa") o.noTaa = true;
         else if (a == "--no-ao") o.noAo = true;
     }
@@ -83,6 +88,7 @@ void applyOptions(showcase::App& app, const Options& o) {
         app.camera.pitch = o.cam[4] * kDegToRad;
     }
     if (o.lamp >= 0) app.settings.lampMode = o.lamp;
+    if (o.facing >= 0) app.settings.windowFacingDeg = o.facing;
     if (o.ev > -99) { app.settings.exposureMode = 1; app.settings.manualEV100 = o.ev; }
     app.settingsOpen = o.settings;
     app.lang = o.ru ? showcase::Lang::Ru : showcase::Lang::En;
@@ -107,6 +113,12 @@ int runHeadless(const Options& o) {
     Image target = ctx.createImage(pw, ph, VK_FORMAT_R8G8B8A8_UNORM,
                                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
     showcase::App app;
+    app.modelOnly = o.model;
+    if (!o.model.empty() && !showcase::findModel(o.model)) {
+        std::fprintf(stderr, "model '%s' is not registered. Known models:\n", o.model.c_str());
+        for (auto& m : showcase::modelRegistry()) std::fprintf(stderr, "  %s - %s\n", m.name, m.summary);
+        return 2;
+    }
     if (!app.init(ctx, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, o.uiScale, findFont(), 1)) return 1;
     if (o.preset >= 0) app.setPreset(o.preset);
     applyOptions(app, o);
@@ -123,12 +135,38 @@ int runHeadless(const Options& o) {
     VkCommandBuffer cmd;
     D3_VK_CHECK(vkAllocateCommandBuffers(ctx.device, &ai, &cmd));
     Buffer readback = ctx.createBuffer(VkDeviceSize(pw) * ph * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    // Model sheet: four views (front, front-left, back-right, top) of the studio model.
+    const bool sheet = !o.model.empty() && !o.hasCam;
+    const int views = sheet ? 4 : 1;
+    std::vector<unsigned char> sheetPx;
+    if (sheet) {
+        sheetPx.assign(size_t(pw) * ph * 4 * 4, 0);
+        app.settings.timeOfDayHours = o.time >= 0 ? o.time : 12.0;
+        if (o.facing < 0) app.settings.windowFacingDeg = 180.0f;
+    }
     auto t0 = std::chrono::steady_clock::now();
+    for (int view = 0; view < views; ++view) {
+    if (sheet) {
+        const showcase::ModelInfo* mi = showcase::findModel(o.model);
+        vec3 sz = mi->size;
+        vec3 c(4.0f, sz.y * 0.45f, 4.0f);
+        float r = std::fmax(sz.x, std::fmax(sz.y, sz.z));
+        float dist = clampf(r * 1.35f + 0.35f, 0.4f, 3.6f);
+        const float az[4] = {0.0f, 50.0f, -130.0f, 20.0f}, el[4] = {12.0f, 18.0f, 15.0f, 62.0f};
+        float a = az[view] * kDegToRad, e = el[view] * kDegToRad;
+        vec3 dir(std::cos(a) * std::cos(e), std::sin(e), std::sin(a) * std::cos(e));
+        app.camera.pos = c + dir * dist;
+        vec3 f = -dir;
+        app.camera.yaw = std::atan2(f.x, f.z);
+        app.camera.pitch = std::asin(clampf(f.y, -1.0f, 1.0f));
+        app.camera.fovY = 50.0f * kDegToRad;
+        app.resetHistory();
+    }
     for (int f = 0; f < o.frames; ++f) {
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         vkBeginCommandBuffer(cmd, &bi);
         app.frame(cmd, uint32_t(f % Renderer::kFramesInFlight), 0, 1.0f / 30.0f);
-        if (f == o.frames - 1) {
+        if (f == o.frames - 1) {  // last frame of this view
             fullBarrier(cmd);
             VkBufferImageCopy region{};
             region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -142,12 +180,22 @@ int runHeadless(const Options& o) {
         D3_VK_CHECK(vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE));
         vkQueueWaitIdle(ctx.queue);
     }
-    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / o.frames;
+    if (sheet) {
+        vmaInvalidateAllocation(ctx.allocator, readback.alloc, 0, VK_WHOLE_SIZE);
+        const unsigned char* src = static_cast<const unsigned char*>(readback.mapped);
+        uint32_t ox = (view % 2) * pw, oy = (view / 2) * ph;
+        for (uint32_t y = 0; y < ph; ++y)
+            std::memcpy(&sheetPx[(size_t(oy + y) * pw * 2 + ox) * 4], src + size_t(y) * pw * 4, size_t(pw) * 4);
+    }
+    }
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / (o.frames * views);
     vmaInvalidateAllocation(ctx.allocator, readback.alloc, 0, VK_WHOLE_SIZE);
     std::vector<unsigned char> px(size_t(pw) * ph * 4);
     std::memcpy(px.data(), readback.mapped, px.size());
+    uint32_t outW = pw, outH = ph;
+    if (sheet) { px = sheetPx; outW = pw * 2; outH = ph * 2; }
     for (size_t i = 3; i < px.size(); i += 4) px[i] = 255;
-    int ok = stbi_write_png(o.headlessOut.c_str(), int(pw), int(ph), 4, px.data(), int(pw) * 4);
+    int ok = stbi_write_png(o.headlessOut.c_str(), int(outW), int(outH), 4, px.data(), int(outW) * 4);
     logf("Wrote %s (%ux%u), %.1f ms/frame on %s, sun %.1f deg, interior indirect %.0f lx, lamp %s", o.headlessOut.c_str(),
          pw, ph, ms, ctx.deviceName.c_str(), app.stats().sunElevationDeg, app.stats().interiorIndirectLux,
          app.stats().lampOn ? "on" : "off");

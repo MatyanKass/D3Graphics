@@ -100,7 +100,8 @@ bool App::init(Context& ctx, VkFormat outFormat, VkImageLayout outLayout, float 
     ctx_ = &ctx;
     uiScale_ = uiScale;
     gpuName = ctx.deviceName;
-    buildRoom(scene_, 20261126);
+    if (modelOnly.empty()) buildRoom(scene_, 20261126);
+    else buildModelStudio(scene_, modelOnly);
     if (!renderer_.init(ctx, scene_, outFormat, outLayout)) return false;
     // Default preset by GPU class: flagship Adreno (7xx/8xx, e.g. Xiaomi 15 = Adreno 830)
     // starts on Ultra, desktop GPUs on High, other mobile GPUs (Mali etc.) on Medium.
@@ -482,8 +483,10 @@ void App::frame(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIndex, f
     io.DeltaTime = dt > 0 ? dt : 1.0f / 60.0f;
     ImGui_ImplVulkan_NewFrame();
     ImGui::NewFrame();
-    drawOverlay();
-    drawSettings();
+    if (modelOnly.empty()) {  // model sheets are clean renders
+        drawOverlay();
+        drawSettings();
+    }
     ImGui::Render();
     ImDrawData* dd = ImGui::GetDrawData();
     rotateDrawData(dd);

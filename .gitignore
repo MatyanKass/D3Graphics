@@ -7,3 +7,4 @@ apps/showcase/android/local.properties
 *.apk
 *.png
 !docs/renders/*.png
+/build-prebuilt/
