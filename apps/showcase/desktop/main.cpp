@@ -94,6 +94,7 @@ void applyOptions(showcase::App& app, const Options& o) {
     if (o.facing >= 0) app.settings.windowFacingDeg = o.facing;
     if (o.ev > -99) { app.settings.exposureMode = 1; app.settings.manualEV100 = o.ev; }
     app.settingsOpen = o.settings;
+    app.setAdaptive(false);  // offline renders: fixed quality whatever the speed
     app.lang = o.ru ? showcase::Lang::Ru : showcase::Lang::En;
 }
 

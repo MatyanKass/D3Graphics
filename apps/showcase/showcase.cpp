@@ -61,10 +61,14 @@ const TrEntry kTr[] = {
     {"giStrength", "Bounce light strength", "Сила отражённого света"},
     {"giSamples", "Bounce light samples", "Выборок отражённого света"},
     {"output", "Output (image, rotation)", "Вывод (кадр, поворот)"},
-    {"optNote", "Level-of-detail streaming, culling and the close-up detail radius arrive in the next versions. "
-                "This tab will control them.",
-     "Подгрузка детализации, отсечение невидимого и радиус детализации вблизи появятся в следующих версиях. "
-     "Эта вкладка будет ими управлять."},
+    {"optNote", "Adaptive quality keeps the frame rate at the target: when the device cannot keep up it shortens "
+                "the close-up detail radius, reflection rays and light samples (the resolution stays), and brings them "
+                "back when there is headroom.",
+     "Адаптивное качество держит частоту кадров на цели: если устройство не успевает, сокращает радиус детализации "
+     "вблизи, лучи отражений и выборки света (разрешение не меняется), а при запасе возвращает их."},
+    {"adaptive", "Adaptive quality", "Адаптивное качество"},
+    {"targetFps", "Target FPS", "Целевой FPS"},
+    {"adaptLevel", "Current reduction level", "Текущий уровень снижения"},
     {"timeOfDay", "Time of day", "Время суток"},
     {"timeFlow", "Time flow", "Ход времени"},
     {"stopped", "Stopped", "Стоит"},
@@ -209,6 +213,48 @@ void App::applyPreset(int p) {
             break;
     }
     if (logicalW_) renderer_.resize(logicalW_, logicalH_, settings.renderScale, settings.aoFullRes);
+    adaptLevel_ = 0;
+    adaptTimer_ = 0.0f;
+}
+
+void App::applyAdaptLevel(int level) {
+    if (adaptLevel_ == 0 && level > 0) adaptBase_ = settings;  // remember what the user chose
+    RenderSettings& r = settings;
+    if (adaptLevel_ > 0 || level > 0) {
+        const RenderSettings& b = adaptBase_;
+        float k = 1.0f - 0.2f * float(level);  // 1, 0.8, 0.6, 0.4, 0.2
+        r.pileRadius = b.pileRadius * std::max(0.35f, k);
+        r.pileDensity = b.pileDensity * std::max(0.5f, 1.0f - 0.12f * float(level));
+        r.ssrSteps = std::max(12, int(float(b.ssrSteps) * std::max(0.4f, k)));
+        r.giSamples = std::max(16, int(float(b.giSamples) * std::max(0.35f, k)));
+        r.aoSamples = std::max(6, int(float(b.aoSamples) * std::max(0.5f, k)));
+        r.shadowSamples = std::max(8, int(float(b.shadowSamples) * std::max(0.5f, k)));
+        r.planarReflection = b.planarReflection && level < 3;
+        r.bloom = b.bloom && level < 4;
+    }
+    adaptLevel_ = level;
+}
+
+void App::adaptQuality(float dt) {
+    if (!adaptive_ || dt <= 0) return;
+    adaptTimer_ += dt;
+    if (adaptTimer_ < 1.5f) return;  // let the smoothed rate settle after each change
+    // With vsync the rate never shows headroom above the display refresh, so going back
+    // up is a probe: after a while at the target, try one level better; if that drops
+    // the rate again soon, wait twice as long before the next probe.
+    float target = float(targetFps_);
+    if (fpsSmoothed_ < target * 0.9f && adaptLevel_ < 4) {
+        if (adaptJustRaised_ && adaptTimer_ < 4.0f) adaptProbe_ = std::min(adaptProbe_ * 2.0f, 120.0f);
+        applyAdaptLevel(adaptLevel_ + 1);
+        adaptTimer_ = 0.0f;
+        adaptJustRaised_ = false;
+    } else if (adaptLevel_ > 0 && fpsSmoothed_ >= target * 0.97f && adaptTimer_ > adaptProbe_) {
+        applyAdaptLevel(adaptLevel_ - 1);
+        adaptTimer_ = 0.0f;
+        adaptJustRaised_ = true;
+    } else if (adaptTimer_ > 4.0f) {
+        adaptJustRaised_ = false;
+    }
 }
 
 void App::setOutputs(const std::vector<VkImageView>& views, uint32_t physW, uint32_t physH, int transform) {
@@ -459,6 +505,10 @@ void App::drawSettings() {
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem(tr("optimizer"))) {
+            if (ImGui::Checkbox(tr("adaptive"), &adaptive_) && !adaptive_) applyAdaptLevel(0);
+            ImGui::SliderInt(tr("targetFps"), &targetFps_, 30, 120);
+            ImGui::Text("%s: %d / 4", tr("adaptLevel"), adaptLevel_);
+            ImGui::SliderFloat(tr("pileRadius"), &settings.pileRadius, 0.3f, 2.5f, "%.1f m");
             ImGui::TextWrapped("%s", tr("optNote"));
             ImGui::EndTabItem();
         }
@@ -517,6 +567,7 @@ void App::frame(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIndex, f
     settings.timeOfDayHours = std::fmod(settings.timeOfDayHours + dt * kTimeSpeeds[timeSpeedIndex_] / 3600.0, 24.0);
     layout();
     updateCamera(dt);
+    if (!settingsOpen) adaptQuality(dt);  // not while the user is tuning by hand
 
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2(float(logicalW_), float(logicalH_));

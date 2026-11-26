@@ -44,6 +44,7 @@ public:
     void mouseWheel(float d);
     const d3::gfx::FrameStats& stats() const { return renderer_.stats(); }
     void setPreset(int p) { applyPreset(p); }
+    void setAdaptive(bool on) { adaptive_ = on; if (!on) applyAdaptLevel(0); }
 
     d3::gfx::Camera camera;
     d3::gfx::RenderSettings settings;
@@ -83,6 +84,18 @@ private:
     void drawOverlay();
     void drawSettings();
     void applyPreset(int p);
+    // Adaptive quality: keeps the frame rate at the target by lowering the costliest
+    // per-pixel knobs (no resolution change, so no hitch), and restores them when there
+    // is headroom. Level 0 = the settings as chosen; each level trims more.
+    bool adaptive_ = true;
+    int targetFps_ = 60;
+    int adaptLevel_ = 0;
+    float adaptTimer_ = 0.0f;
+    float adaptProbe_ = 8.0f;     // seconds at target before trying one level up
+    bool adaptJustRaised_ = false;
+    d3::gfx::RenderSettings adaptBase_;
+    void adaptQuality(float dt);
+    void applyAdaptLevel(int level);
     void rotateDrawData(ImDrawData* dd);
     const char* tr(const char* key) const;
 };
