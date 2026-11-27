@@ -45,6 +45,8 @@ struct Options {
     int lamp = -1;
     float ev = -100;
     bool noShadows = false, noGi = false, noTaa = false, noAo = false, noPile = false, noSsr = false, noBloom = false;
+    bool gyro = false;      // --gyro: top-down "the phone is the tray" mode (demo motion)
+    int splashAt = -1;      // --splash N: splash the water at frame N
     std::string model;      // --model ID: studio with one model, 4-view contact sheet
     float facing = -1;      // --facing DEG: compass direction of the window
 };
@@ -77,6 +79,8 @@ Options parse(int argc, char** argv) {
         else if (a == "--no-pile") o.noPile = true;
         else if (a == "--no-ssr") o.noSsr = true;
         else if (a == "--no-bloom") o.noBloom = true;
+        else if (a == "--gyro") o.gyro = true;
+        else if (a == "--splash") o.splashAt = std::atoi(next());
     }
     return o;
 }
@@ -94,6 +98,7 @@ void applyOptions(showcase::App& app, const Options& o) {
     if (o.facing >= 0) app.settings.windowFacingDeg = o.facing;
     if (o.ev > -99) { app.settings.exposureMode = 1; app.settings.manualEV100 = o.ev; }
     app.settingsOpen = o.settings;
+    if (o.gyro) app.setGyroMode(true);
     app.setAdaptive(false);  // offline renders: fixed quality whatever the speed
     app.lang = o.ru ? showcase::Lang::Ru : showcase::Lang::En;
 }
@@ -172,6 +177,7 @@ int runHeadless(const Options& o) {
     for (int f = 0; f < o.frames; ++f) {
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         vkBeginCommandBuffer(cmd, &bi);
+        if (f == o.splashAt) app.splash();
         app.frame(cmd, uint32_t(f % Renderer::kFramesInFlight), 0, 1.0f / 30.0f);
         if (f == o.frames - 1) {  // last frame of this view
             fullBarrier(cmd);

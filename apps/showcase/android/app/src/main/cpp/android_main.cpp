@@ -4,6 +4,9 @@
 #include <android/configuration.h>
 #include <android/input.h>
 #include <android/log.h>
+#include <android/looper.h>
+#include <android/sensor.h>
+#include <jni.h>
 #include <android/window.h>
 #include <android_native_app_glue.h>
 #include <vulkan/vulkan.h>
@@ -30,7 +33,82 @@ struct Engine {
     bool needRecreate = false;
     bool focused = true;
     std::chrono::steady_clock::time_point last;
+    // Motion sensors
+    ASensorManager* sensorManager = nullptr;
+    const ASensor* accel = nullptr;
+    const ASensor* gyro = nullptr;
+    ASensorEventQueue* sensorQueue = nullptr;
+    float accSum[3] = {0, 0, 0};
+    int accCount = 0;
+    float lastAcc[3] = {0, 0, 9.81f};
+    float gyroZ = 0;
+    bool haveAccel = false;
+    int rotation = 1;          // Surface.ROTATION_*: 0, 1 (90), 2 (180), 3 (270)
+    float rotationTimer = 0;
+    JNIEnv* env = nullptr;
 };
+
+constexpr int kSensorLooperId = LOOPER_ID_USER;
+
+void enableSensors(Engine& e, bool on) {
+    if (!e.sensorQueue) return;
+    if (on) {
+        if (e.accel) { ASensorEventQueue_enableSensor(e.sensorQueue, e.accel); ASensorEventQueue_setEventRate(e.sensorQueue, e.accel, 5000); }
+        if (e.gyro) { ASensorEventQueue_enableSensor(e.sensorQueue, e.gyro); ASensorEventQueue_setEventRate(e.sensorQueue, e.gyro, 5000); }
+    } else {
+        if (e.accel) ASensorEventQueue_disableSensor(e.sensorQueue, e.accel);
+        if (e.gyro) ASensorEventQueue_disableSensor(e.sensorQueue, e.gyro);
+    }
+}
+
+void drainSensors(Engine& e) {
+    if (!e.sensorQueue) return;
+    ASensorEvent ev[16];
+    ssize_t n;
+    while ((n = ASensorEventQueue_getEvents(e.sensorQueue, ev, 16)) > 0)
+        for (ssize_t i = 0; i < n; ++i) {
+            if (ev[i].type == ASENSOR_TYPE_ACCELEROMETER) {
+                for (int k = 0; k < 3; ++k) e.accSum[k] += ev[i].acceleration.v[k];
+                ++e.accCount;
+                e.haveAccel = true;
+            } else if (ev[i].type == ASENSOR_TYPE_GYROSCOPE) {
+                e.gyroZ = ev[i].vector.z;
+            }
+        }
+}
+
+// Display rotation from the activity (sensor axes are fixed to the device, the picture is not).
+int queryRotation(Engine& e) {
+    if (!e.env) return e.rotation;
+    jobject act = e.app->activity->clazz;
+    jclass cls = e.env->GetObjectClass(act);
+    jmethodID mid = cls ? e.env->GetMethodID(cls, "displayRotation", "()I") : nullptr;
+    int r = e.rotation;
+    if (mid) r = e.env->CallIntMethod(act, mid);
+    if (e.env->ExceptionCheck()) { e.env->ExceptionClear(); r = e.rotation; }
+    if (cls) e.env->DeleteLocalRef(cls);
+    return (r >= 0 && r <= 3) ? r : e.rotation;
+}
+
+// Feeds the averaged accelerometer reading of this frame to the app, in the screen frame.
+void pushMotion(Engine& e, float dt) {
+    if (!e.haveAccel) return;
+    if (e.accCount > 0) {
+        for (int k = 0; k < 3; ++k) { e.lastAcc[k] = e.accSum[k] / float(e.accCount); e.accSum[k] = 0; }
+        e.accCount = 0;
+    }
+    e.rotationTimer -= dt;
+    if (e.rotationTimer <= 0) { e.rotation = queryRotation(e); e.rotationTimer = 0.5f; }
+    float ax = e.lastAcc[0], ay = e.lastAcc[1], az = e.lastAcc[2], sx, sy;
+    switch (e.rotation) {
+        case 1: sx = -ay; sy = ax; break;    // ROTATION_90
+        case 2: sx = -ax; sy = -ay; break;
+        case 3: sx = ay; sy = -ax; break;    // ROTATION_270
+        default: sx = ax; sy = ay; break;
+    }
+    // effective gravity = minus the specific force the accelerometer reports
+    e.showcase.setDeviceMotion(d3::vec3(-sx, -sy, -az), e.gyroZ);
+}
 
 const char* fontPath() {
     const char* cands[] = {"/system/fonts/Roboto-Regular.ttf", "/system/fonts/RobotoStatic-Regular.ttf",
@@ -92,10 +170,12 @@ void onCmd(android_app* app, int32_t cmd) {
             e.needRecreate = true;
             break;
         case APP_CMD_GAINED_FOCUS:
+            enableSensors(e, true);
             e.focused = true;
             e.last = std::chrono::steady_clock::now();
             break;
         case APP_CMD_LOST_FOCUS:
+            enableSensors(e, false);
             e.focused = false;
             break;
         default:
@@ -148,6 +228,14 @@ void android_main(android_app* app) {
     app->onAppCmd = onCmd;
     app->onInputEvent = onInput;
     ANativeActivity_setWindowFlags(app->activity, AWINDOW_FLAG_KEEP_SCREEN_ON | AWINDOW_FLAG_FULLSCREEN, 0);
+    app->activity->vm->AttachCurrentThread(&e.env, nullptr);
+    e.sensorManager = ASensorManager_getInstance();
+    if (e.sensorManager) {
+        e.accel = ASensorManager_getDefaultSensor(e.sensorManager, ASENSOR_TYPE_ACCELEROMETER);
+        e.gyro = ASensorManager_getDefaultSensor(e.sensorManager, ASENSOR_TYPE_GYROSCOPE);
+        e.sensorQueue = ASensorManager_createEventQueue(e.sensorManager, app->looper, kSensorLooperId, nullptr, nullptr);
+        enableSensors(e, true);
+    }
 
     while (true) {
         int events;
@@ -156,7 +244,9 @@ void android_main(android_app* app) {
         int timeout = (e.windowReady && e.focused) ? 0 : -1;
         while (ALooper_pollOnce(timeout, nullptr, &events, reinterpret_cast<void**>(&source)) >= 0) {
             if (source) source->process(app, source);
+            drainSensors(e);
             if (app->destroyRequested) {
+                app->activity->vm->DetachCurrentThread();
                 if (e.showcaseReady) e.showcase.shutdown();
                 destroySurface(e);
                 if (e.ctxReady) e.ctx.shutdown();
@@ -177,6 +267,8 @@ void android_main(android_app* app) {
         auto now = std::chrono::steady_clock::now();
         float dt = std::chrono::duration<float>(now - e.last).count();
         e.last = now;
+        drainSensors(e);
+        pushMotion(e, dt);
         uint32_t img, slot;
         VkCommandBuffer cmd;
         if (!e.sc.acquire(img, cmd, slot)) { e.needRecreate = true; continue; }

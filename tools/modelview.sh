@@ -16,9 +16,9 @@ SRC="$ROOT/apps/showcase/models/$ID.cpp"
 WORK="${TMPDIR:-/tmp}/d3mv-$ID"
 mkdir -p "$WORK"
 CXX="${CXX:-g++}"
-INC=(-I"$ROOT/d3core/include" -I"$ROOT/d3graphics/include" -I"$ROOT/third_party/vma" -I"$ROOT/third_party/imgui"
+INC=(-I"$ROOT/d3core/include" -I"$ROOT/d3graphics/include" -I"$ROOT/d3physics/include" -I"$ROOT/third_party/vma" -I"$ROOT/third_party/imgui"
      -I"$ROOT/apps/showcase" -I"$ROOT/apps/showcase/models")
 "$CXX" -std=c++20 -O2 -Wall -Wextra -Wno-missing-field-initializers "${INC[@]}" -c "$SRC" -o "$WORK/$ID.o"
-"$CXX" -o "$WORK/viewer" "$PRE"/obj/*.o "$WORK/$ID.o" "$PRE/libd3graphics.a" "$PRE/libimgui.a" -lvulkan -lpthread
+"$CXX" -o "$WORK/viewer" "$PRE"/obj/*.o "$WORK/$ID.o" "$PRE/libd3graphics.a" "$PRE/libd3physics.a" "$PRE/libimgui.a" -lvulkan -lpthread
 VK_ICD_FILENAMES="${VK_ICD_FILENAMES:-/opt/lavapipe/lvp_icd.json}" \
   "$WORK/viewer" --headless "$OUT" --model "$ID" --size 960x540 --frames 24 "$@"

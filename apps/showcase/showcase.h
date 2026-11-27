@@ -7,12 +7,14 @@
 #include <vector>
 
 #include "d3/graphics/renderer.h"
+#include "d3/physics/water.h"
 
 struct ImDrawData;
 
 namespace showcase {
 
 void buildRoom(d3::gfx::Scene& sc, uint64_t seed);
+void buildVoid(d3::gfx::Scene& sc);
 void buildModelStudio(d3::gfx::Scene& sc, const std::string& model);
 
 enum class Lang { En = 0, Ru = 1 };
@@ -46,6 +48,19 @@ public:
     void setPreset(int p) { applyPreset(p); }
     void setAdaptive(bool on) { adaptive_ = on; if (!on) applyAdaptLevel(0); }
 
+    // Device motion (phone sensors), in the screen frame: +X right, +Y up on the screen,
+    // +Z out of the screen towards the viewer.
+    //   gravity: effective gravity felt by the device = minus the accelerometer reading
+    //            (lying flat, screen up: (0, 0, -9.81)); m/s^2.
+    //   yawRate: angular velocity about +Z, rad/s (gyroscope).
+    void setDeviceMotion(d3::vec3 gravity, float yawRate) { devGravity_ = gravity; devYawRate_ = yawRate; haveSensors_ = true; }
+    // Top-down "the phone is the tray" mode.
+    void setGyroMode(bool on);
+    bool gyroMode() const { return gyroMode_; }
+    // A sideways shove of the tray (m/s^2, tray frame) that fades in a fraction of a second.
+    void kick(d3::vec3 a) { kick_ = a; }
+    void splash();
+
     d3::gfx::Camera camera;
     d3::gfx::RenderSettings settings;
     bool settingsOpen = false;
@@ -63,6 +78,7 @@ private:
     float uiScale_ = 1.0f;
     bool imguiReady_ = false;
 
+    struct Btn { float x, y, w, h; };
     std::vector<Touch> touches_;
     d3::vec3 keyMove_{0, 0, 0};
     // Stick state
@@ -76,8 +92,27 @@ private:
     // Layout (logical px), recomputed each frame
     float stickCx_ = 0, stickCy_ = 0, stickR_ = 0;
     float gearX_ = 0, gearY_ = 0, gearR_ = 0;
-    struct Btn { float x, y, w, h; };
     std::vector<Btn> speedBtns_;
+
+    // Water
+    d3::phys::WaterTank tank_;
+    bool hasWater_ = false;
+    bool gyroMode_ = false;
+    bool haveSensors_ = false;
+    d3::vec3 devGravity_{0, 0, -9.81f};
+    float devYawRate_ = 0;
+    d3::vec3 kick_{0, 0, 0};
+    float simTime_ = 0, idleTimer_ = 2.0f;
+    float sensitivity_ = 1.0f;
+    float pokeCooldown_ = 0;
+    d3::gfx::Camera freeCamera_;
+    d3::vec3 tankCenter_{0, 0, 0};   // world, centre of the tray bottom
+    float tankViewHalfH_ = 0.1f;     // half of the visible height at the bottom plane in gyro mode
+    std::vector<float> profMax_, profMean_;
+    Btn gyroBtn_{}, splashBtn_{}, resetBtn_{};
+    void stepWater(float dt);
+    void pokeAtScreen(float x, float y, float depth);
+    void drawWaterUi();
 
     void layout();
     void updateCamera(float dt);

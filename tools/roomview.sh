@@ -14,7 +14,7 @@ OUT="$1"; shift
 WORK="${TMPDIR:-/tmp}/d3room"
 mkdir -p "$WORK/obj"
 CXX="${CXX:-g++}"
-INC=(-I"$ROOT/d3core/include" -I"$ROOT/d3graphics/include" -I"$ROOT/third_party/vma" -I"$ROOT/third_party/imgui"
+INC=(-I"$ROOT/d3core/include" -I"$ROOT/d3graphics/include" -I"$ROOT/d3physics/include" -I"$ROOT/third_party/vma" -I"$ROOT/third_party/imgui"
      -I"$ROOT/apps/showcase" -I"$ROOT/apps/showcase/models")
 for src in "$ROOT"/apps/showcase/models/*.cpp; do
   id="$(basename "$src" .cpp)"
@@ -28,7 +28,7 @@ done
 for obj in "$WORK"/obj/*.o; do
   [ -f "$ROOT/apps/showcase/models/$(basename "$obj" .o).cpp" ] || rm -f "$obj"
 done
-"$CXX" -o "$WORK/viewer.$$" "$PRE"/obj/*.o "$WORK"/obj/*.o "$PRE/libd3graphics.a" "$PRE/libimgui.a" -lvulkan -lpthread
+"$CXX" -o "$WORK/viewer.$$" "$PRE"/obj/*.o "$WORK"/obj/*.o "$PRE/libd3graphics.a" "$PRE/libd3physics.a" "$PRE/libimgui.a" -lvulkan -lpthread
 VK_ICD_FILENAMES="${VK_ICD_FILENAMES:-/opt/lavapipe/lvp_icd.json}" \
   "$WORK/viewer.$$" --headless "$OUT" --size 1280x720 --frames 24 "$@"
 rm -f "$WORK/viewer.$$"

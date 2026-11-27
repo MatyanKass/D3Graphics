@@ -17,6 +17,7 @@ struct Camera {
     float yaw = 0.0f;    // radians, 0 = looking towards +Z (south)
     float pitch = 0.0f;  // radians
     float fovY = 70.0f * kDegToRad;
+    vec3 up{0.0f, 1.0f, 0.0f};  // must not be parallel to forward()
     vec3 forward() const {
         return normalize(vec3(std::sin(yaw) * std::cos(pitch), std::sin(pitch), std::cos(yaw) * std::cos(pitch)));
     }
@@ -100,6 +101,8 @@ public:
     // Reads back the exposure state written by the GPU in earlier frames (for the HUD).
     float lastEV100() const;
     void resetHistory() { historyValid_ = false; }
+    // Water surface heights for Scene::waters[0]: nx * nz depths above the bottom, m.
+    void updateWater(const float* depth, size_t count);
 
 private:
     Context* ctx_ = nullptr;
@@ -170,6 +173,15 @@ private:
     uint32_t bloomW_[kBloomLevels] = {}, bloomH_[kBloomLevels] = {};
     VkRenderPass bloomDownPass_ = VK_NULL_HANDLE, bloomUpPass_ = VK_NULL_HANDLE;
     VkPipeline bloomDownPipe_ = VK_NULL_HANDLE, bloomUpPipe_ = VK_NULL_HANDLE;
+    // Water: height field in a per-frame buffer, its grid mesh, and a copy of the lit
+    // opaque scene that the water (refraction) reads.
+    std::array<Buffer, kFramesInFlight> waterBuf_{};
+    std::vector<float> waterDepth_;
+    Buffer waterVbo_, waterIbo_;
+    uint32_t waterIndexCount_ = 0;
+    Image sceneColor_;
+    VkRenderPass transPass_ = VK_NULL_HANDLE;
+    VkPipeline waterPipe_ = VK_NULL_HANDLE, glassOuterPipe_ = VK_NULL_HANDLE;
     int lampShadowRes_ = 0;
     void createLampShadow(int res);
     std::array<Buffer, kFramesInFlight> pileBuf_{};

@@ -1,17 +1,10 @@
-// The showcase room: a lived-in bedroom with the shell (size, window, radiators, door) of
-// a real flat; all furniture and objects are original designs. Metres.
+// The showcase room: an almost empty room (window, radiators, door) that exists for
+// its light, with a lab table and a glass tray of water in the middle. Metres.
 // Room space: +X along the window wall, +Z towards the window (the window wall is
 // z = D), +Y up. The compass direction the window faces is a setting
 // (RenderSettings::windowFacingDeg); the renderer rotates the sun into room space.
 //
-// Layout:
-//   window wall  z = D : window + deep sill + two radiators, curtains, sill decor
-//   desk wall    x = W : bookshelf (near the door wall), desk + chair by the window
-//   bed wall     x = 0 : single bed (head towards the door wall), nightstand, wall art
-//   door wall    z = 0 : wardrobe, floor plant, door near the desk corner
-//   floor              : rug, knitted pouf
-// Furniture and objects are models (apps/showcase/models/*.cpp) placed by name;
-// a model that does not exist yet is simply skipped.
+// Models are placed by name (apps/showcase/models/*.cpp); a missing one is skipped.
 #include <algorithm>
 #include <cmath>
 
@@ -34,6 +27,8 @@ constexpr float TW = 0.45f;  // window wall thickness (outer wall)
 constexpr float WX0 = 1.30f, WX1 = 3.50f, WY0 = 0.86f, WY1 = 2.36f;
 // Door opening in the door wall
 constexpr float DX0 = 3.05f, DX1 = 3.90f, DY1 = 2.05f;
+// Lab table with the water tray: near the window, in the sun patch
+constexpr float kLabTableX = 7.0f, kLabTableZ = 7.5f;
 
 Material mat(const char* name, vec3 albedo, float rough, float metal = 0.0f) {
     Material m;
@@ -297,38 +292,64 @@ void buildRoom(Scene& sc, uint64_t seed) {
     b.box({-T, H + 0.2f, -10}, {W + T, 14, D + TW}); sc.add(b, facadeM);
 
     // ---- Furniture and objects (models; missing ones are skipped) ----
+    // The room is a quiet backdrop for the light: window, sill, radiators, door. In the
+    // middle stands a lab table with a glass tray of water (D3Physics).
     struct P { const char* name; mat4 xf; };
     const P items[] = {
-        // window wall: architecture, curtains, a few things on the sill
         {"window_unit", trs({(WX0 + WX1) * 0.5f, WY0, D + 0.25f}, 180.0f)},
         {"window_sill", trs({(WX0 + WX1) * 0.5f, WY0 - 0.04f, D}, 180.0f)},
         {"radiator_long", trs({2.95f, 0.12f, D - 0.06f}, 180.0f)},
         {"radiator_short", trs({1.85f, 0.12f, D - 0.06f}, 180.0f)},
-        {"curtains", trs({2.40f, 0, D - 0.17f}, 180.0f)},
-        {"sill_decor", trs({2.40f, WY0 - 0.01f, D + 0.10f}, 180.0f)},
-        // bed wall (x = 0): bed with its head towards the door wall, nightstand, art
-        {"bed_frame", trs({0.52f, 0, 1.95f}, 90.0f)},
-        {"bed_linen", trs({0.52f, 0, 1.95f}, 90.0f)},
-        {"nightstand", trs({0.26f, 0, 0.56f}, 90.0f)},
-        {"wall_art", trs({0.012f, 1.55f, 1.95f}, 90.0f)},
-        // door wall (z = 0): wardrobe, plant between wardrobe and door
         {"interior_door", trs({(DX0 + DX1) * 0.5f, 0, 0}, 0.0f)},
-        {"wardrobe", trs({1.55f, 0, 0.30f}, 0.0f)},
-        {"floor_plant", trs({2.50f, 0, 0.32f}, 20.0f)},
-        // desk wall (x = W): bookshelf near the door, desk by the window
-        {"bookshelf", trs({W - 0.17f, 0, 1.30f}, -90.0f)},
-        {"desk", trs({W - 0.34f, 0, 2.45f}, -90.0f)},
-        {"desk_set", trs({W - 0.34f, 0.75f, 2.45f}, -90.0f)},
-        {"desk_chair", trs({W - 0.98f, 0, 2.38f}, 78.0f)},
-        // floor
-        {"rug", trs({2.30f, 0, 1.75f}, 0.0f)},
-        {"knit_pouf", trs({3.55f, 0, 1.15f}, 15.0f)},
+        {"lab_table", trs({kLabTableX, 0, kLabTableZ}, 0.0f)},
+        {"water_tank", trs({kLabTableX, 0.75f + 0.0016f, kLabTableZ}, 0.0f)},
     };
     uint64_t s = 1;
     for (const P& p : items) placeModel(sc, p.name, p.xf, s++);
 
     sc.shadowCenter = vec3(W * 0.5f, 1.2f, D * 0.5f + 0.3f);
     sc.shadowRadius = 5.5f;
+}
+
+// The water scene: nothing but a table top floating in a grey void, a glass tray on it
+// and the water. The "void" is a very large seamless matte grey box; one wall has a big
+// opening to the sky that works as the light source (soft daylight and the sun), because
+// water without anything bright to reflect and refract does not read as water.
+void buildVoid(Scene& sc) {
+    sc = Scene{};
+    const float SW = 14.0f, SD = 12.0f, SH = 7.0f, FY = -3.0f;   // floor far below the table
+    const float X0 = 3.5f, X1 = 10.5f, Y0 = 0.9f, Y1 = 5.6f;
+    RoomInfo& R = sc.room;
+    R.interiorMin = vec3(0, FY, 0);
+    R.interiorMax = vec3(SW, SH, SD);
+    R.windowMin = vec3(X0, Y0, SD);
+    R.windowMax = vec3(X1, Y1, SD);
+    R.lampPos = vec3(SW * 0.5f, SH - 0.1f, SD * 0.5f);
+    R.lampRadius = 0.5f;
+    R.lampLumens = 30000.0f;
+    R.lampColor = vec3(1.0f, 0.92f, 0.84f);
+    R.averageReflectance = 0.55f;
+    MeshBuilder b;
+    uint32_t greyM = sc.addMaterial(mat("void/grey", srgb(200, 200, 200), 0.95f));
+    uint32_t lampM = sc.addMaterial(mat("void/lamp", srgb(250, 248, 240), 0.5f));
+    uint32_t groundM = sc.addMaterial(mat("void/outside", srgb(120, 120, 120), 0.95f));
+    R.lampMaterial = lampM;
+    const float t = 0.3f;
+    b.box({-t, FY - t, -t}, {SW + t, FY, SD + t}); sc.add(b, greyM);
+    b.box({-t, SH, -t}, {SW + t, SH + t, SD + t}); sc.add(b, greyM);
+    b.box({-t, FY, -t}, {0, SH, SD}); sc.add(b, greyM);
+    b.box({SW, FY, -t}, {SW + t, SH, SD}); sc.add(b, greyM);
+    b.box({0, FY, -t}, {SW, SH, 0}); sc.add(b, greyM);
+    b.box({-t, FY, SD}, {X0, SH, SD + t}); sc.add(b, greyM);
+    b.box({X1, FY, SD}, {SW + t, SH, SD + t}); sc.add(b, greyM);
+    b.box({X0, FY, SD}, {X1, Y0, SD + t}); sc.add(b, greyM);
+    b.box({X0, Y1, SD}, {X1, SH, SD + t}); sc.add(b, greyM);
+    b.sphere(R.lampPos, 0.3f, 24, 12); sc.add(b, lampM, DrawKind::Opaque, false);
+    b.box({-200, FY - 0.6f, SD + t}, {200, FY - 0.5f, 400}); sc.add(b, groundM, DrawKind::Opaque, false);
+    placeModel(sc, "lab_table", trs({kLabTableX, 0, kLabTableZ}, 0.0f), 1);
+    placeModel(sc, "water_tank", trs({kLabTableX, 0.75f + 0.0016f, kLabTableZ}, 0.0f), 2);
+    sc.shadowCenter = vec3(kLabTableX, 0.75f, kLabTableZ);
+    sc.shadowRadius = 1.6f;
 }
 
 // Studio for checking a single model: an 8 x 8 m neutral room with a big south

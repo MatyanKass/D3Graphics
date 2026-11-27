@@ -29,13 +29,20 @@ bool Swapchain::create(Context& ctx, VkSurfaceKHR surface, uint32_t width, uint3
         extent.width = std::clamp(width, caps.minImageExtent.width, caps.maxImageExtent.width);
         extent.height = std::clamp(height, caps.minImageExtent.height, caps.maxImageExtent.height);
     }
-    // Pre-rotation (Android): render rotated ourselves instead of paying the compositor.
+    // Rotated displays (Android): let the compositor rotate (identity pre-transform), so
+    // the image is always the size and orientation of the window. Rendering pre-rotated
+    // saves the compositor a pass on some devices, but a mismatch between the extent and
+    // the transform shows up as a stretched picture and misplaced touches; correctness first.
     VkSurfaceTransformFlagBitsKHR pre = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     transform = 0;
-    if (caps.currentTransform & VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR) { pre = VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR; transform = 1; }
-    else if (caps.currentTransform & VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR) { pre = VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR; transform = 2; }
-    else if (caps.currentTransform & VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR) { pre = VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR; transform = 3; }
-    if (!(caps.supportedTransforms & pre)) { pre = caps.currentTransform; transform = 0; }
+    if (!(caps.supportedTransforms & pre)) {
+        // No choice: draw rotated ourselves, into an image with swapped sides.
+        pre = caps.currentTransform;
+        if (pre & VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR) transform = 1;
+        else if (pre & VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR) transform = 2;
+        else if (pre & VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR) transform = 3;
+        if (transform == 1 || transform == 3) std::swap(extent.width, extent.height);
+    }
     createdTransform_ = caps.currentTransform;
     createdCurrentExtent_ = caps.currentExtent;
 

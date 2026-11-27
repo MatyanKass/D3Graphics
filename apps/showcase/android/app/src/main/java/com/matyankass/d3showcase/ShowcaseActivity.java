@@ -22,6 +22,12 @@ public class ShowcaseActivity extends NativeActivity {
         if (hasFocus) hideSystemUi();
     }
 
+    /** Called from native code: Surface.ROTATION_* of the display (sensor axes are device-fixed). */
+    @SuppressWarnings("deprecation")
+    public int displayRotation() {
+        return getWindowManager().getDefaultDisplay().getRotation();
+    }
+
     @SuppressWarnings("deprecation")
     private void hideSystemUi() {
         getWindow().getDecorView().setSystemUiVisibility(

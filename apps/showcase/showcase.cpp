@@ -99,6 +99,20 @@ const TrEntry kTr[] = {
     {"indirect", "Room interreflection", "Отражённый свет в комнате"},
     {"hud", "Show info overlay", "Показывать инфо на экране"},
     {"close", "Close", "Закрыть"},
+    {"water", "Water", "Вода"},
+    {"gyro", "Gyro", "Гироскоп"},
+    {"fly", "Fly", "Полёт"},
+    {"splash", "Splash", "Всплеск"},
+    {"reset", "Calm", "Успокоить"},
+    {"sensitivity", "Motion sensitivity", "Чувствительность к движению"},
+    {"waterNote", "Gyro mode: the phone is the tray. Hold it flat, screen up, then tilt, shake, swing or toss it - "
+                  "the water follows. Touch the water to poke it.",
+     "Режим гироскопа: телефон и есть ёмкость. Держите его горизонтально экраном вверх, наклоняйте, трясите, "
+     "водите по кругу или подбрасывайте - вода повторяет движение. Касание толкает воду."},
+    {"noSensors", "No motion sensors here: a demo motion is played.", "Датчиков движения нет: проигрывается демо-движение."},
+    {"depthMm", "depth, mm", "глубина, мм"},
+    {"waterVolume", "Water volume", "Объём воды"},
+    {"waveSpeed", "Fastest flow", "Макс. скорость потока"},
 };
 
 }  // namespace
@@ -116,7 +130,7 @@ bool App::init(Context& ctx, VkFormat outFormat, VkImageLayout outLayout, float 
     ctx_ = &ctx;
     uiScale_ = uiScale;
     gpuName = ctx.deviceName;
-    if (modelOnly.empty()) buildRoom(scene_, 20261126);
+    if (modelOnly.empty()) buildVoid(scene_);
     else buildModelStudio(scene_, modelOnly);
     if (!renderer_.init(ctx, scene_, outFormat, outLayout)) return false;
     // Default preset by GPU class: flagship Adreno (7xx/8xx, e.g. Xiaomi 15 = Adreno 830)
@@ -131,9 +145,19 @@ bool App::init(Context& ctx, VkFormat outFormat, VkImageLayout outLayout, float 
     }
     // Owner's rule: the quality bar is set by the flagship (Xiaomi 15). Ultra there.
     applyPreset(flagshipAdreno ? 3 : (mobileGpu ? 1 : 2));
-    camera.pos = vec3(2.0f, 1.5f, 0.55f);
-    camera.yaw = 0.05f;
-    camera.pitch = -0.12f;
+    camera.pos = vec3(6.62f, 1.06f, 7.05f);
+    camera.yaw = 0.70f;
+    camera.pitch = -0.52f;
+    hasWater_ = !scene_.waters.empty() && modelOnly.empty();
+    if (hasWater_) {
+        const WaterBody& wb = scene_.waters[0];
+        phys::WaterTankDesc td;
+        td.sizeX = wb.sizeX; td.sizeZ = wb.sizeZ; td.nx = int(wb.nx); td.nz = int(wb.nz);
+        td.restDepth = wb.restDepth;
+        td.wallHeight = 0.088f;
+        tank_.init(td);
+        tankCenter_ = transformPoint(wb.placement, vec3(0, 0, 0));
+    }
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -286,6 +310,11 @@ void App::layout() {
     float x0 = std::max(m, stickCx_ - total * 0.5f);
     float y = stickCy_ - stickR_ - 16.0f * s - bh;
     for (int i = 0; i < kSpeedCount; ++i) speedBtns_.push_back({x0 + i * (bw + gap), y, bw, bh});
+    // Water controls: bottom right
+    float ww = 132.0f * s, wh = 52.0f * s, wg = 10.0f * s;
+    gyroBtn_ = {logicalW_ - m - ww, logicalH_ - m - wh, ww, wh};
+    splashBtn_ = {gyroBtn_.x - wg - ww, gyroBtn_.y, ww, wh};
+    resetBtn_ = {splashBtn_.x - wg - ww, gyroBtn_.y, ww, wh};
 }
 
 void App::touchDown(int id, float x, float y) {
@@ -304,11 +333,18 @@ void App::touchDown(int id, float x, float y) {
         t.role = 0;
     } else {
         t.role = 0;
-        for (int i = 0; i < int(speedBtns_.size()); ++i) {
-            const Btn& b = speedBtns_[i];
-            if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) { speedIndex_ = i; t.role = -1; }
+        auto in = [&](const Btn& b) { return b.w > 0 && x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h; };
+        if (hasWater_ && in(gyroBtn_)) { setGyroMode(!gyroMode_); t.role = -1; }
+        else if (hasWater_ && in(splashBtn_)) { splash(); t.role = -1; }
+        else if (hasWater_ && in(resetBtn_)) { tank_.reset(); t.role = -1; }
+        else if (gyroMode_) {
+            t.role = 4;  // finger in the water
+            pokeAtScreen(x, y, 0.012f);
+        } else {
+            for (int i = 0; i < int(speedBtns_.size()); ++i)
+                if (in(speedBtns_[i])) { speedIndex_ = i; t.role = -1; }
+            if (t.role == 0) t.role = (x < logicalW_ * 0.45f && y > logicalH_ * 0.35f) ? 1 : 2;
         }
-        if (t.role == 0) t.role = (x < logicalW_ * 0.45f && y > logicalH_ * 0.35f) ? 1 : 2;
     }
     touches_.push_back(t);
 }
@@ -320,6 +356,7 @@ void App::touchMove(int id, float x, float y) {
         t.x = x;
         t.y = y;
         if (t.role == 2) mouseLook(dx, dy);
+        if (t.role == 4 && pokeCooldown_ <= 0 && std::hypot(dx, dy) > 0.5f) pokeAtScreen(x, y, 0.006f);
         if (t.role == 3) {
             ImGuiIO& io = ImGui::GetIO();
             io.AddMousePosEvent(x, y);
@@ -339,6 +376,7 @@ void App::touchUp(int id) {
 }
 
 void App::mouseLook(float dx, float dy) {
+    if (gyroMode_) return;
     float k = 0.0042f / std::max(uiScale_ * 0.6f, 1.0f);
     camera.yaw -= dx * k;
     camera.pitch = clampf(camera.pitch - dy * k, -1.5f, 1.5f);
@@ -346,8 +384,131 @@ void App::mouseLook(float dx, float dy) {
 
 void App::mouseWheel(float d) { ImGui::GetIO().AddMouseWheelEvent(0.0f, d); }
 
+void App::setGyroMode(bool on) {
+    if (on == gyroMode_ || !hasWater_) return;
+    gyroMode_ = on;
+    if (on) {
+        freeCamera_ = camera;
+    } else {
+        camera = freeCamera_;
+    }
+    renderer_.resetHistory();
+}
+
+void App::splash() {
+    if (!hasWater_) return;
+    const auto& d = tank_.desc();
+    tank_.poke(d.sizeX * 0.18f * std::sin(simTime_ * 7.0f), d.sizeZ * 0.15f * std::cos(simTime_ * 5.0f), 0.035f, 0.03f);
+    kick_ = vec3(2.5f * std::cos(simTime_ * 3.0f), 0, 1.5f * std::sin(simTime_ * 3.0f));
+}
+
+void App::pokeAtScreen(float x, float y, float depth) {
+    if (!hasWater_ || logicalW_ == 0) return;
+    // top-down view: screen right = tray +X, screen down = tray +Z
+    float aspect = float(logicalW_) / float(logicalH_);
+    float tx = (x / float(logicalW_) * 2.0f - 1.0f) * tankViewHalfH_ * aspect;
+    float tz = (y / float(logicalH_) * 2.0f - 1.0f) * tankViewHalfH_;
+    const auto& d = tank_.desc();
+    if (std::fabs(tx) > d.sizeX * 0.5f || std::fabs(tz) > d.sizeZ * 0.5f) return;
+    tank_.poke(tx, tz, 0.016f, depth);
+    pokeCooldown_ = 0.04f;
+}
+
+void App::stepWater(float dt) {
+    if (!hasWater_) return;
+    simTime_ += dt;
+    pokeCooldown_ -= dt;
+    vec3 g(0, -9.81f, 0);
+    float yaw = 0;
+    if (gyroMode_) {
+        if (haveSensors_) {
+            // screen frame -> tray frame: tray +X = screen right, tray +Y = out of the screen, tray +Z = screen down
+            vec3 s = devGravity_;
+            g = vec3(s.x * sensitivity_, s.z, -s.y * sensitivity_);
+            yaw = devYawRate_;
+        } else {
+            // no sensors (desktop): a slow swirl of the tray so there is something to see
+            float t = simTime_;
+            g = vec3(0.7f * std::sin(t * 2.3f) + 0.3f * std::sin(t * 5.1f), -9.81f, 0.5f * std::cos(t * 1.9f));
+        }
+    } else {
+        // The tray stands on the table: now and then something disturbs it a little.
+        idleTimer_ -= dt;
+        if (idleTimer_ <= 0) {
+            float a = simTime_ * 12.9898f;
+            const auto& d = tank_.desc();
+            tank_.poke(d.sizeX * 0.4f * std::sin(a), d.sizeZ * 0.35f * std::sin(a * 1.7f), 0.02f, 0.006f);
+            idleTimer_ = 3.5f + 2.0f * (0.5f + 0.5f * std::sin(a * 3.1f));
+        }
+    }
+    g += kick_;
+    kick_ = kick_ * std::exp(-dt * 9.0f);
+    tank_.step(dt, g, yaw);
+    renderer_.updateWater(tank_.depth().data(), tank_.depth().size());
+    if (gyroMode_) {
+        // Camera straight above the tray, the whole tray in view.
+        const auto& d = tank_.desc();
+        float aspect = logicalH_ ? float(logicalW_) / float(logicalH_) : 2.0f;
+        float fov = 38.0f * kDegToRad;
+        tankViewHalfH_ = std::max(d.sizeZ * 0.5f + 0.02f, (d.sizeX * 0.5f + 0.02f) / aspect);
+        float dist = tankViewHalfH_ / std::tan(fov * 0.5f);
+        camera.pos = tankCenter_ + vec3(0, dist, 0);   // distance measured from the tray bottom
+        camera.yaw = 0;
+        camera.pitch = -kPi * 0.5f;
+        camera.up = vec3(0, 0, -1);
+        camera.fovY = fov;
+    }
+}
+
+void App::drawWaterUi() {
+    if (!hasWater_) return;
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    float s = uiScale_;
+    auto button = [&](const Btn& b, const char* label, bool sel) {
+        dl->AddRectFilled(ImVec2(b.x, b.y), ImVec2(b.x + b.w, b.y + b.h), sel ? IM_COL32(90, 150, 255, 215) : IM_COL32(20, 22, 28, 170),
+                          10.0f * s);
+        ImVec2 ts = ImGui::CalcTextSize(label);
+        dl->AddText(ImVec2(b.x + (b.w - ts.x) * 0.5f, b.y + (b.h - ts.y) * 0.5f), IM_COL32(255, 255, 255, 235), label);
+    };
+    button(gyroBtn_, tr(gyroMode_ ? "fly" : "gyro"), gyroMode_);
+    button(splashBtn_, tr("splash"), false);
+    button(resetBtn_, tr("reset"), false);
+    if (!gyroMode_) return;
+    // Side view of the tray: where the water stands high. Bottom left.
+    tank_.profileX(profMax_, profMean_);
+    const auto& d = tank_.desc();
+    float m = 24.0f * s, w = std::min(logicalW_ * 0.30f, 330.0f * s), h = w * 0.34f;
+    float x0 = m, y0 = logicalH_ - m - h;
+    dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + w, y0 + h), IM_COL32(12, 14, 18, 175), 10.0f * s);
+    float pad = 10.0f * s, ix0 = x0 + pad, ix1 = x0 + w - pad, iy1 = y0 + h - pad, ih = h - 2 * pad - 14.0f * s;
+    auto Y = [&](float depth) { return iy1 - clampf(depth / d.wallHeight, 0.0f, 1.0f) * ih; };
+    int n = int(profMax_.size());
+    for (int pass = 0; pass < 2; ++pass) {
+        const std::vector<float>& p = pass ? profMean_ : profMax_;
+        ImU32 col = pass ? IM_COL32(70, 150, 235, 235) : IM_COL32(130, 190, 250, 110);
+        for (int i = 0; i + 1 < n; ++i) {
+            float xa = ix0 + (ix1 - ix0) * float(i) / float(n - 1), xb = ix0 + (ix1 - ix0) * float(i + 1) / float(n - 1);
+            dl->AddQuadFilled(ImVec2(xa, iy1), ImVec2(xa, Y(p[size_t(i)])), ImVec2(xb, Y(p[size_t(i + 1)])), ImVec2(xb, iy1), col);
+        }
+    }
+    float yr = Y(d.restDepth);
+    for (float xx = ix0; xx < ix1; xx += 10.0f * s) dl->AddLine(ImVec2(xx, yr), ImVec2(std::min(xx + 5.0f * s, ix1), yr), IM_COL32(255, 255, 255, 120), 1.5f * s);
+    // glass walls and bottom
+    ImU32 gc = IM_COL32(220, 235, 240, 210);
+    dl->AddLine(ImVec2(ix0, Y(d.wallHeight)), ImVec2(ix0, iy1), gc, 2.5f * s);
+    dl->AddLine(ImVec2(ix1, Y(d.wallHeight)), ImVec2(ix1, iy1), gc, 2.5f * s);
+    dl->AddLine(ImVec2(ix0, iy1), ImVec2(ix1, iy1), gc, 2.5f * s);
+    float hi = 0;
+    for (float v : profMax_) hi = std::max(hi, v);
+    char buf[64];
+    std::snprintf(buf, sizeof buf, "%s: %.0f / %.0f", tr("depthMm"), hi * 1000.0f, d.wallHeight * 1000.0f);
+    dl->AddText(ImVec2(x0 + pad, y0 + 4.0f * s), IM_COL32(255, 255, 255, 215), buf);
+}
+
 void App::updateCamera(float dt) {
     stickX_ = stickY_ = 0;
+    if (gyroMode_) return;
+    camera.up = vec3(0, 1, 0);
     for (const Touch& t : touches_)
         if (t.role == 1) {
             float dx = (t.x - stickCx_) / stickR_, dy = (t.y - stickCy_) / stickR_;
@@ -369,7 +530,9 @@ void App::updateCamera(float dt) {
 void App::drawOverlay() {
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     float s = uiScale_;
+    drawWaterUi();
     // Stick
+    if (!gyroMode_) {
     dl->AddCircleFilled(ImVec2(stickCx_, stickCy_), stickR_, IM_COL32(255, 255, 255, 28), 64);
     dl->AddCircle(ImVec2(stickCx_, stickCy_), stickR_, IM_COL32(255, 255, 255, 90), 64, 2.0f * s);
     float kx = stickCx_ + stickX_ * stickR_, ky = stickCy_ + stickY_ * stickR_;
@@ -384,6 +547,7 @@ void App::drawOverlay() {
         std::snprintf(buf, sizeof buf, "x%g", kSpeeds[i]);
         ImVec2 ts = ImGui::CalcTextSize(buf);
         dl->AddText(ImVec2(b.x + (b.w - ts.x) * 0.5f, b.y + (b.h - ts.y) * 0.5f), IM_COL32(255, 255, 255, 230), buf);
+    }
     }
     // Gear
     ImU32 gc = settingsOpen ? IM_COL32(90, 150, 255, 230) : IM_COL32(255, 255, 255, 200);
@@ -516,6 +680,19 @@ void App::drawSettings() {
             ImGui::TextWrapped("%s", tr("optNote"));
             ImGui::EndTabItem();
         }
+        if (hasWater_ && ImGui::BeginTabItem(tr("water"))) {
+            bool gm = gyroMode_;
+            if (ImGui::Checkbox(tr("gyro"), &gm)) setGyroMode(gm);
+            ImGui::SliderFloat(tr("sensitivity"), &sensitivity_, 0.2f, 3.0f, "%.1f");
+            if (ImGui::Button(tr("splash"))) splash();
+            ImGui::SameLine();
+            if (ImGui::Button(tr("reset"))) tank_.reset();
+            ImGui::Text("%s: %.0f ml", tr("waterVolume"), tank_.volume() * 1e6f);
+            ImGui::Text("%s: %.2f m/s", tr("waveSpeed"), tank_.maxSpeed());
+            ImGui::TextWrapped("%s", tr("waterNote"));
+            if (!haveSensors_) ImGui::TextWrapped("%s", tr("noSensors"));
+            ImGui::EndTabItem();
+        }
         if (ImGui::BeginTabItem(tr("info"))) {
             const FrameStats& st = renderer_.stats();
             ImGui::Text("%s: %.1f", tr("fps"), fpsSmoothed_);
@@ -571,6 +748,7 @@ void App::frame(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIndex, f
     settings.timeOfDayHours = std::fmod(settings.timeOfDayHours + dt * kTimeSpeeds[timeSpeedIndex_] / 3600.0, 24.0);
     layout();
     updateCamera(dt);
+    stepWater(dt);
     if (!settingsOpen) adaptQuality(dt);  // not while the user is tuning by hand
 
     ImGuiIO& io = ImGui::GetIO();

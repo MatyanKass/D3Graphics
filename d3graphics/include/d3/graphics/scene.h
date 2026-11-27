@@ -73,7 +73,9 @@ struct Material {
     }
 };
 
-enum class DrawKind : uint32_t { Opaque, Glass };
+// Glass: blended over the opaque scene (and seen through water). GlassOuter: the outer
+// shell of a transparent container holding water; drawn after the water, front faces only.
+enum class DrawKind : uint32_t { Opaque, Glass, GlassOuter };
 
 struct DrawItem {
     uint32_t firstIndex = 0;
@@ -104,6 +106,17 @@ struct PileSurface {
     float density = 60000.0f;    // strands per m^2 near the camera
     float lean = 0.18f;          // tip offset relative to height
     float rootDarkening = 0.65f;
+};
+
+// A body of water with a free surface in an open rectangular container. The surface is
+// a height field supplied every frame (Renderer::updateWater), e.g. by d3::phys::WaterTank.
+// Local space: the bottom is the y = 0 plane, x in [-sizeX/2, sizeX/2], z likewise.
+struct WaterBody {
+    mat4 placement = mat4::identity();  // local -> world (rigid)
+    float sizeX = 0.36f, sizeZ = 0.17f;
+    uint32_t nx = 128, nz = 60;         // height samples
+    float restDepth = 0.045f;           // shown until the first updateWater
+    vec3 absorption{0.45f, 0.07f, 0.03f};  // 1/m, clear water
 };
 
 struct RoomInfo {
@@ -161,6 +174,7 @@ struct Scene {
     std::vector<DrawItem> draws;
     std::vector<Texture> textures;
     std::vector<PileSurface> piles;
+    std::vector<WaterBody> waters;  // the renderer draws the first one
     RoomInfo room;
     vec3 shadowCenter{2, 1.35f, 1.75f};
     float shadowRadius = 7.0f;
