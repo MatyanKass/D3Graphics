@@ -37,6 +37,7 @@ void main() {
 
     vec3 c = textureLod(uHdr, uv, 0.0).rgb;  // already exposed (x 1/(1.2 * 2^EV100))
     if (F.bloom.x > 0.0) c = mix(c, textureLod(uBloom, uv, 0.0).rgb * F.bloom.y, F.bloom.x);
+    c *= E.wb.rgb;  // auto white balance (1 when off)
     // Saturation-based exposure 1/(1.2 * 2^EV100) puts the metered average at ~0.104;
     // x1.8 lands it on 0.18, AgX's middle grey.
     c *= 1.8;

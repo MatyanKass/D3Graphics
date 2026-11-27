@@ -51,6 +51,7 @@ void main() {
             gw += w;
         }
     gi /= max(gw, 1e-4);
+    ao = aoMultiBounce(ao, (1.0 - s.metal) * s.albedo);
     vec3 L = shade(s, gl_FragCoord.xy, ao);
     L += (1.0 - s.metal) * s.albedo / PI * gi * F.giParams.w * mix(1.0, ao, 0.5);
     outColor = vec4(min(L * E.exposure, vec3(60000.0)), 1.0);

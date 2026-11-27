@@ -31,7 +31,10 @@ void main() {
     float rootDark = mix(0.45, 1.0, smoothstep(0.0, 0.7, vT));
     s.albedo *= rootDark * (1.0 + 0.12 * vT);
     vec2 uv = gl_FragCoord.xy * F.screen.zw;
-    float ao = textureLod(uAo, uv, 0.0).r;
+    // Screen-space AO between neighbouring strands is noise (each strand occludes the next
+    // in the depth buffer): keep only a little of it for large occluders (under a bed),
+    // the in-pile darkening is the root profile above.
+    float ao = mix(1.0, aoMultiBounce(textureLod(uAo, uv, 0.0).r, s.albedo), 0.3);
     vec3 L = shade(s, gl_FragCoord.xy, ao * rootDark);
     outColor = vec4(min(L * E.exposure, vec3(60000.0)), 1.0);
 }

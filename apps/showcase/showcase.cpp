@@ -82,6 +82,8 @@ const TrEntry kTr[] = {
     {"manual", "Manual", "Ручная"},
     {"ev", "EV100 (manual)", "EV100 (ручная)"},
     {"evComp", "Exposure compensation, EV", "Поправка экспозиции, EV"},
+    {"awb", "Auto white balance", "Автобаланс белого"},
+    {"awbStrength", "White balance strength", "Сила баланса белого"},
     {"fov", "Field of view", "Угол обзора"},
     {"saturation", "Saturation", "Насыщенность"},
     {"contrast", "Contrast", "Контраст"},
@@ -486,6 +488,8 @@ void App::drawSettings() {
             ImGui::Combo(tr("exposure"), &settings.exposureMode, modes, 2);
             ImGui::SliderFloat(tr("ev"), &settings.manualEV100, -2.0f, 16.0f, "%.1f");
             ImGui::SliderFloat(tr("evComp"), &settings.evCompensation, -4.0f, 4.0f, "%.1f");
+            ImGui::Checkbox(tr("awb"), &settings.autoWhiteBalance);
+            ImGui::SliderFloat(tr("awbStrength"), &settings.whiteBalanceStrength, 0.0f, 1.0f, "%.2f");
             float fov = camera.fovY / kDegToRad;
             if (ImGui::SliderFloat(tr("fov"), &fov, 30.0f, 100.0f, "%.0f")) camera.fovY = fov * kDegToRad;
             ImGui::EndTabItem();

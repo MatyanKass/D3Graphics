@@ -83,14 +83,14 @@ int laminateTexture(Scene& sc) {
         2.0f);
 }
 
-// Wall paint: light blue, roller texture ("orange peel") in the normal map.
+// Wall paint: warm off-white (greige), roller texture ("orange peel") in the normal map.
 int paintTexture(Scene& sc) {
     return sc.addTexture(
-        "room/paint-blue",
+        "room/paint",
         [](float u, float v) {
             float n = fbm2(u * 64.0f, v * 64.0f, 11, 4, 64);
             float stain = fbm2(u * 6.0f, v * 6.0f, 12, 3, 6);
-            vec3 c = srgb(170, 196, 222) * (0.97f + 0.05f * n - 0.03f * stain);
+            vec3 c = srgb(216, 207, 192) * (0.97f + 0.05f * n - 0.03f * stain);
             return vec4(c.x, c.y, c.z, 0.82f + 0.08f * n);
         },
         [](float u, float v) { return fbm2(u * 160.0f, v * 160.0f, 13, 3, 160); }, 0.06f);
@@ -120,7 +120,7 @@ void buildRoom(Scene& sc, uint64_t seed) {
     lam.uvScaleU = 1.0f / 1.38f;
     lam.uvScaleV = 1.0f / 0.76f;
     uint32_t floorM = sc.addMaterial(lam);
-    Material paint = mat("room/paint-blue", vec3(1.0f), 0.85f);
+    Material paint = mat("room/paint", vec3(1.0f), 0.85f);
     paint.albedoTexture = paintTexture(sc);
     paint.normalTexture = paint.albedoTexture;
     paint.uvScaleU = paint.uvScaleV = 1.0f / 1.5f;

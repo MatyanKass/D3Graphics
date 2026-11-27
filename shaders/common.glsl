@@ -44,7 +44,7 @@ layout(std140, set = 0, binding = 0) uniform Frame {
     vec4 ssr;               // x enabled, y max steps, z max distance (m), w camera near plane
     mat4 reflViewProj;      // camera mirrored in the window glass plane
     vec4 reflPlane;         // xyz normal (into the room), w = -dot(n, point): keep dot(n,P)+w > 0
-    vec4 bloom;             // x strength (0 = off), y 1 / number of levels
+    vec4 bloom;             // x bloom strength (0 = off), y 1 / number of levels, z window glass plane z (0 none), w auto white balance strength (0 off)
 } F;
 
 layout(std430, set = 0, binding = 4) buffer Exposure {
@@ -52,6 +52,7 @@ layout(std430, set = 0, binding = 4) buffer Exposure {
     float exposure;   // multiply radiance by this before writing HDR (pre-exposure)
     float avgLum;
     float pad;
+    vec4 wb;          // rgb white-balance gains (auto white balance), applied before tonemapping
 } E;
 
 float sq(float x) { return x * x; }

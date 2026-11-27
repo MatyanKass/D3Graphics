@@ -42,6 +42,14 @@ struct Surface {
     float transmission;  // thin sheets: diffuse light through from the back side
 };
 
+// Multi-bounce ambient occlusion (Jimenez et al. 2016, GTAO): light bounces inside the
+// occluded region, so bright surfaces lose much less than the raw visibility says.
+float aoMultiBounce(float ao, vec3 albedo) {
+    float a = luma(albedo);
+    float A = 2.0404 * a - 0.3324, B = -4.7951 * a + 0.6417, C = 2.7552 * a + 0.6903;
+    return max(ao, ((ao * A + B) * ao + C) * ao);
+}
+
 vec3 brdfDirect(Surface s, vec3 L, float aMin) {
     vec3 H = normalize(L + s.V);
     float NoL = max(dot(s.N, L), 0.0);

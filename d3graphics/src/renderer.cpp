@@ -60,6 +60,7 @@ struct PushConstants {
 
 struct ExposureState {
     float ev100, exposure, avgLum, pad;
+    float wb[4];
 };
 
 constexpr uint32_t kSkyLutW = 192, kSkyLutH = 108;
@@ -410,7 +411,7 @@ void Renderer::createStaticResources() {
     for (auto& u : ubo_) u = ctx_->createBuffer(sizeof(FrameUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
     for (auto& pb : pileBuf_) pb = ctx_->createBuffer(sizeof(PileGPU) * kMaxPiles, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
     exposure_ = ctx_->createBuffer(sizeof(ExposureState), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
-    ExposureState es{1000.0f, 1.0f / (1.2f * 1024.0f), 0, 0};
+    ExposureState es{1000.0f, 1.0f / (1.2f * 1024.0f), 0, 0, {0.0f, 0.0f, 0.0f, 0.0f}};  // wb 0 = snap on the first frame
     ctx_->uploadBuffer(exposure_, &es, sizeof es);
 
     // Samplers
@@ -1188,7 +1189,8 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     u.screen = vec4(float(renderW_), float(renderH_), 1.0f / renderW_, 1.0f / renderH_);
     u.exposureCtl = vec4(s.manualEV100, float(s.exposureMode), s.evCompensation, std::fmin(dt, 0.25f));
     u.post = vec4(s.saturation, s.contrast, s.dither, float(transform_));
-    u.bloom = vec4(s.bloom ? s.bloomStrength : 0.0f, 1.0f / kBloomLevels, 0.0f, 0.0f);
+    u.bloom = vec4(s.bloom ? s.bloomStrength : 0.0f, 1.0f / kBloomLevels, scene_ ? scene_->room.windowGlassZ : 0.0f,
+                   s.autoWhiteBalance ? s.whiteBalanceStrength : 0.0f);
     u.atmo0 = vec4(atmo_.groundRadius, atmo_.topRadius, atmo_.rayleighScaleHeight, atmo_.mieScaleHeight);
     u.atmoRayleigh = vec4(atmo_.rayleighScattering, atmo_.mieG);
     u.atmoMie = vec4(atmo_.mieScattering, atmo_.mieExtinction, atmo_.aerosol, atmo_.sunIlluminanceTOA);

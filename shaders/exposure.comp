@@ -2,7 +2,9 @@
 #extension GL_GOOGLE_include_directive : require
 // Automatic exposure like a camera meter: centre-weighted average of log2 luminance,
 // converted to EV100 for 18% grey (L_avg * 100 / 12.5 = 2^EV100), then eye adaptation
-// (fast to brighter, slower to darker).
+// (fast to brighter, slower to darker). Also auto white balance like a phone camera:
+// grey world on the geometric mean of each channel (robust to the bright window), applied
+// partially so a lamp-lit evening stays warm.
 #include "common.glsl"
 
 layout(local_size_x = 16, local_size_y = 16) in;
@@ -10,10 +12,12 @@ layout(set = 1, binding = 0) uniform sampler2D uHdr;   // pre-exposed radiance
 
 shared float sLog[256];
 shared float sW[256];
+shared vec3 sC[256];
 
 void main() {
     uint idx = gl_LocalInvocationIndex;
     float sumL = 0.0, sumW = 0.0;
+    vec3 sumC = vec3(0.0);
     // 16x16 threads, each takes a 2x2 block of a 32x32 sample grid.
     for (int j = 0; j < 2; ++j)
         for (int i = 0; i < 2; ++i) {
@@ -23,13 +27,15 @@ void main() {
             vec2 dc = g - 0.5;
             float w = exp(-dot(dc, dc) * 6.0);
             sumL += log2(l) * w;
+            sumC += log2(max(c, vec3(1e-4))) * w;
             sumW += w;
         }
     sLog[idx] = sumL;
     sW[idx] = sumW;
+    sC[idx] = sumC;
     barrier();
     for (uint s = 128u; s > 0u; s >>= 1) {
-        if (idx < s) { sLog[idx] += sLog[idx + s]; sW[idx] += sW[idx + s]; }
+        if (idx < s) { sLog[idx] += sLog[idx + s]; sW[idx] += sW[idx + s]; sC[idx] += sC[idx + s]; }
         barrier();
     }
     if (idx == 0u) {
@@ -50,5 +56,19 @@ void main() {
         E.ev100 = ev;
         E.exposure = 1.0 / (1.2 * exp2(ev));
         E.avgLum = Lavg;
+        // White balance gains, smoothed over ~1 s.
+        vec3 g = exp2(sC[0] / max(sW[0], 1e-6));
+        vec3 target = vec3(1.0);
+        if (F.bloom.w > 0.0) {
+            vec3 full = clamp(vec3(luma(g)) / max(g, vec3(1e-6)), vec3(0.6), vec3(1.6));
+            // Cameras neutralise cool daylight casts but keep part of a warm lamp's mood.
+            float k = full.b > full.r ? F.bloom.w * 0.5 : F.bloom.w;
+            target = mix(vec3(1.0), full, k);
+            target /= luma(target);  // keep brightness: exposure handles that
+        }
+        vec3 wb = E.wb.rgb;
+        if (!(wb.r > 0.1 && wb.r < 10.0 && wb.g > 0.1 && wb.g < 10.0 && wb.b > 0.1 && wb.b < 10.0)) wb = target;
+        else wb = mix(wb, target, 1.0 - exp(-F.exposureCtl.w / 1.0));
+        E.wb = vec4(wb, 1.0);
     }
 }

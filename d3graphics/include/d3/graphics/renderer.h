@@ -53,6 +53,8 @@ struct RenderSettings {
     int exposureMode = 0;         // 0 auto, 1 manual
     float manualEV100 = 10.0f;
     float evCompensation = 0.0f;
+    bool autoWhiteBalance = true;     // like a phone camera: neutralise the light's colour cast
+    float whiteBalanceStrength = 0.85f; // partial: evenings under a lamp stay a little warm
     float saturation = 1.0f;
     float contrast = 1.0f;
     float dither = 1.0f;
