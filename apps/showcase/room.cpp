@@ -318,6 +318,7 @@ void buildRoom(Scene& sc, uint64_t seed) {
         {"bunk_bedding", trs({0.47f, 0, 1.20f}, 90.0f)},
         {"wardrobe", trs({0.31f, 0, D - 0.48f}, 90.0f)},
         {"wooden_stool", trs({0.85f, 0, D - 0.18f}, 180.0f)},
+        {"pouf", trs({1.12f, 0, 2.52f}, 25.0f)},  // used to lie on the upper bunk
         // door wall
         {"interior_door", trs({(DX0 + DX1) * 0.5f, 0, 0}, 0.0f)},
         {"world_map_poster", trs({1.75f, 1.25f, 0.005f}, 0.0f)},
