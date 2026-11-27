@@ -62,6 +62,12 @@ vec4 fabricAlbedo(float u, float v) {
     float rough = 0.90f - 0.10f * (1.0f - c.inOp) - 0.05f * c.weave;
     return vec4(col.x, col.y, col.z, rough);
 }
+// Coverage: the opaque stripes block light, the gauze lets roughly half of it through
+// (alpha-masked: the renderer resolves it with stochastic transparency + TAA).
+float fabricOpacity(float u, float v) {
+    Cloth c = clothAt(u, v);
+    return c.inOp + (1.0f - c.inOp) * (0.30f + 0.50f * c.thread);
+}
 float fabricHeight(float u, float v) {
     Cloth c = clothAt(u, v);
     return 0.1f + 0.32f * c.thread * (1.0f - c.inOp) + (0.45f + 0.35f * c.weave) * c.inOp * 0.6f + 0.12f * c.hem;
@@ -119,7 +125,9 @@ D3_MODEL(zebra_blind, "Pair of orange day-night roller blinds, 2.25 m", 2.25f, 1
     Material fab;
     fab.name = "zebra_blind/fabric";
     fab.albedo = vec3(1.0f);
-    fab.albedoTexture = m.texture("zebra_blind/fabric", fabricAlbedo, fabricHeight, 0.35f);
+    fab.albedoTexture = m.texture("zebra_blind/fabric", fabricAlbedo, fabricHeight, 0.35f, fabricOpacity);
+    fab.alphaMask = true;
+    fab.transmission = 0.45f;  // thin polyester: back-lit stripes glow
     fab.normalTexture = fab.albedoTexture;
     fab.uvScaleU = fab.uvScaleV = 1.0f / kTile;
     uint32_t fabM = m.material(fab);

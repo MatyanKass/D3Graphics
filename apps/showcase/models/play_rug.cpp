@@ -393,4 +393,18 @@ D3_MODEL(play_rug, "Children's play rug with a town and roads", 2.30f, 0.012f, 1
         });
         m.emit(side, true);
     }
+    // Real strands near the camera (detail radius): rooted just under the top surface,
+    // coloured from the same art texture. Sheet UVs are metric: u = x + hx, v = hz - z.
+    d3::gfx::PileSurface p;
+    p.placement = translate({0.0f, kThick - 0.0035f, 0.0f});
+    p.sizeX = RW - 0.03f;
+    p.sizeZ = RH - 0.03f;
+    p.material = art;
+    p.uvU = vec3(1.0f, 0.0f, hx);
+    p.uvV = vec3(0.0f, -1.0f, hz);
+    p.height = 0.0065f;
+    p.strandWidth = 0.0008f;
+    p.density = 70000.0f;
+    p.lean = 0.22f;
+    m.pile(p);
 }
