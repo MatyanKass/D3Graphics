@@ -499,7 +499,7 @@ D3_MODEL(bunk_bedding, "Bedding on the bunk bed: dotted sheet, striped pillow, b
             float f3 = ridge(x * 2.4f + 1.5f * tf(s, t, 3, 3, 364, 2), t * 3.0f, 365, 2);
             float env = std::pow(std::sin(kPi * s), 0.5f);
             float crease = ridge(x * 7.0f + 2.5f * f3, t * 9.0f - 2.0f * s, 366, 3);
-            return 0.004f + env * (0.060f * f2 * f2 + 0.045f * f3 + 0.045f * hang * f1 + 0.022f * f1 + 0.026f * crease * crease * crease);
+            return 0.012f + env * (0.070f * f2 * f2 + 0.050f * f3 + 0.030f * hang * f1 + 0.010f * f1 + 0.018f * crease * crease * crease);
         };
         F2 f0 = displaced(base, amp, vec3(0.0f, 1.45f, 0.0f));
         F2 f = [=](float s, float t) {

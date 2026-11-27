@@ -31,44 +31,26 @@ float pnoise(float x, float y, int px, int py, uint32_t seed) {
     return (a + (b - a) * u) + ((c + (d - c) * u) - (a + (b - a) * u)) * v;
 }
 
-constexpr int kStrips = 8;  // glued strips per tile (tile = 0.6 m -> 7.5 cm strips)
-
-// Grain runs along u; strips are stacked along v. Returns glue-line factor in `seam`.
+// Lacquered beech, grain along u. No periodic sin() stripes (they alias into zig-zags):
+// grain is stretched, domain-warped value noise; finest detail >= 3 texels of the tile.
 vec4 beechSample(float u, float v, float& height) {
-    float sv = v * float(kStrips);
-    int strip = int(std::floor(sv));
-    float sf = sv - float(strip);
-    uint32_t sh = ihash(((strip % kStrips) + kStrips) % kStrips, 7, 4401);
-    float tone = float(sh & 0xff) / 255.0f;           // per-strip tone
-    float shift = float((sh >> 8) & 0xff) / 255.0f;   // per-strip grain phase
-
-    // long soft streaks (growth rings seen tangentially) and fine pores
-    float ring = pnoise(u * 3.0f + shift * 3.0f, v * 90.0f, 3, 90, 4402);
-    float ring2 = pnoise(u * 6.0f + shift * 6.0f, v * 210.0f, 6, 210, 4403);
-    float pore = pnoise(u * 90.0f, v * 420.0f, 90, 420, 4404);
-    float wave = 0.5f + 0.5f * std::sin((v * 160.0f + ring * 5.0f + shift * 6.0f) * 1.0f);
-    // medullary flecks: short dark dashes typical of beech
-    float fleck = pnoise(u * 70.0f + shift * 70.0f, v * 34.0f, 70, 34, 4405);
-    float fl = smooth(0.80f, 0.93f, fleck);
-    float cloud = pnoise(u * 3.0f, v * 3.0f, 3, 3, 4406);  // large soft colour variation
-
-    vec3 light = srgb(214, 146, 70), dark = srgb(180, 106, 44), fleckc = srgb(146, 86, 38);
-    float k = clampf(0.34f + 0.28f * wave + 0.30f * (ring - 0.5f) + 0.12f * (ring2 - 0.5f) + 0.16f * (tone - 0.5f), 0.0f, 1.0f);
+    float warp = pnoise(u * 2.0f, v * 3.0f, 2, 3, 4411) - 0.5f;
+    float vw = v + 0.045f * warp + 0.01f * (pnoise(u * 6.0f, v * 6.0f, 6, 6, 4412) - 0.5f);
+    float band = pnoise(u * 2.0f, vw * 28.0f, 2, 28, 4402);          // broad growth streaks
+    float line = pnoise(u * 4.0f, vw * 110.0f, 4, 110, 4403);       // grain lines (9 texels)
+    float pore = pnoise(u * 60.0f, v * 240.0f, 60, 240, 4404);      // pores (4 texels)
+    float fl = smooth(0.78f, 0.92f, pnoise(u * 48.0f, vw * 150.0f, 48, 150, 4405));  // ray flecks
+    float cloud = pnoise(u * 3.0f, v * 3.0f, 3, 3, 4406);
+    vec3 light = srgb(222, 162, 96), dark = srgb(192, 124, 66), fleckc = srgb(170, 104, 52);
+    float k = clampf(0.45f + 0.45f * (band - 0.5f) + 0.30f * (line - 0.5f), 0.0f, 1.0f);
+    k = k * k * (3.0f - 2.0f * k);
     vec3 c = light * (1.0f - k) + dark * k;
-    c = c * (1.0f - 0.35f * fl) + fleckc * (0.35f * fl);
-    c = c * (0.93f + 0.14f * cloud) * (0.97f + 0.06f * pore);
-
-    // glue lines: hair-thin, slightly darker and glossier
-    float seam = 1.0f - smooth(0.0f, 0.012f, std::fmin(sf, 1.0f - sf));
-    c = c * (1.0f - 0.09f * seam);
-
-    // worn lacquer: dull rubbed patches
+    c = c * (1.0f - 0.25f * fl) + fleckc * (0.25f * fl);
+    c = c * (0.94f + 0.12f * cloud) * (0.98f + 0.04f * pore);
     float wear = smooth(0.62f, 0.85f, pnoise(u * 6.0f, v * 6.0f, 6, 6, 4407) * 0.7f + pnoise(u * 24.0f, v * 24.0f, 24, 24, 4408) * 0.3f);
-    // hairline scratches in the lacquer: short pale streaks along the grain in a few areas
-    float scr = smooth(0.90f, 0.985f, pnoise(u * 16.0f, v * 700.0f, 16, 700, 4409)) * smooth(0.45f, 0.75f, pnoise(u * 4.0f, v * 4.0f, 4, 4, 4410));
-    c = c * (1.0f + 0.10f * scr);
-    float rough = 0.34f + 0.12f * scr + 0.08f * (1.0f - wave) + 0.16f * wear + 0.04f * pore;
-    height = clampf(0.55f + 0.035f * (pore - 0.5f) - 0.30f * seam + 0.012f * (wave - 0.5f) + 0.02f * (ring - 0.5f), 0.0f, 1.0f);
+    float smudge = smooth(0.70f, 0.90f, pnoise(u * 12.0f, v * 12.0f, 12, 12, 4410));
+    float rough = 0.32f + 0.06f * k + 0.14f * wear + 0.10f * smudge + 0.04f * pore;
+    height = clampf(0.55f + 0.05f * (pore - 0.5f) + 0.04f * (line - 0.5f), 0.0f, 1.0f);
     return vec4(c.x, c.y, c.z, clampf(rough, 0.2f, 0.9f));
 }
 vec4 beechA(float u, float v) { float h; return beechSample(u, v, h); }

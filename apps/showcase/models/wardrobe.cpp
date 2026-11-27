@@ -35,9 +35,9 @@ vec4 laminate(float u, float v, uint32_t seed, float& height) {
     float broad = pnoise(u * 4.0f, v * 2.0f, 4, 2, seed + 1);                 // soft tonal bands
     float ring = pnoise(u * 14.0f, v * 3.0f, 14, 3, seed + 2);               // long cathedral streaks
     float rays = pnoise(u * 90.0f, v * 6.0f, 90, 6, seed + 3);               // vertical fibres
-    float fine = pnoise(u * 260.0f, v * 16.0f, 260, 16, seed + 4);           // hair-thin grain lines
+    float fine = pnoise(u * 150.0f, v * 16.0f, 150, 16, seed + 4);           // hair-thin grain lines
     float fleck = smooth(0.84f, 0.95f, pnoise(u * 60.0f, v * 40.0f, 60, 40, seed + 5));
-    float wave = 0.5f + 0.5f * std::sin(u * 6.2831853f * 40.0f + ring * 5.0f + broad * 3.0f);
+    float wave = pnoise(u * 40.0f + 2.0f * ring, v * 2.0f, 40, 2, seed + 7);  // soft grain lines, no sin()
     vec3 light = srgb(228, 176, 122), mid = srgb(217, 158, 102), dark = srgb(200, 136, 86);
     float k = clampf(0.42f + 0.10f * (wave - 0.5f) + 0.22f * (ring - 0.5f) + 0.18f * (broad - 0.5f) + 0.08f * (rays - 0.5f), 0.0f, 1.0f);
     vec3 c = k < 0.5f ? light * (1.0f - 2.0f * k) + mid * (2.0f * k) : mid * (2.0f - 2.0f * k) + dark * (2.0f * k - 1.0f);
@@ -163,6 +163,13 @@ D3_MODEL(wardrobe, "Two-section alder-laminate wardrobe, four doors with bow han
     // plinth: a recessed kick board
     m.b.roundedBox({-W / 2 + t, 0.0f, zF - 0.075f}, {W / 2 - t, yPlinth + 0.002f, zF - 0.055f}, 0.002f, 1);
     m.emit(carc);
+    // dark interior seen through the door gaps
+    Material sh;
+    sh.name = "wardrobe/gap";
+    sh.albedo = srgb(30, 22, 16);
+    sh.roughness = 0.9f;
+    m.b.box({-W / 2 + t, yPlinth + t, zDoor - 0.004f}, {W / 2 - t, H - t, zDoor - 0.002f});
+    m.emit(m.material(sh));
     m.b.box({-W / 2 + t, yPlinth + t, zB}, {W / 2 - t, H - t, zB + 0.006f});
     m.emit(backId);
 

@@ -123,6 +123,23 @@ vec4 beechAlbedo(float u, float v) {
 }
 float beechHeight(float u, float v) { return beech(u, v).h; }
 
+// Powder-coated steel: orange-peel relief (~1.5 mm cells on a 0.25 m tile), faint mottling,
+// rubbed glossier spots and a few chips. Tile 0.25 m -> 0.24 mm per texel.
+vec4 powderAlbedo(float u, float v) {
+    float op = noise2(u * 160, v * 160, 71, 160) * 0.6f + noise2(u * 320, v * 320, 72, 320) * 0.4f;
+    float mott = fbm2(u * 6, v * 6, 73, 3, 6);
+    float rub = clampf((noise2(u * 10, v * 10, 74, 10) - 0.62f) * 4.0f, 0.0f, 1.0f);
+    float chip = noise2(u * 24, v * 24, 75, 24) > 0.955f ? 1.0f : 0.0f;
+    vec3 c = srgb(70, 150, 38) * (0.92f + 0.14f * mott + 0.04f * (op - 0.5f));
+    c = c * (1.0f - 0.10f * rub);
+    c = c * (1 - chip) + srgb(40, 42, 44) * chip;
+    float r = 0.40f + 0.10f * (op - 0.5f) - 0.10f * rub + 0.2f * chip;
+    return vec4(c.x, c.y, c.z, r);
+}
+float powderHeight(float u, float v) {
+    return noise2(u * 160, v * 160, 71, 160) * 0.6f + noise2(u * 320, v * 320, 72, 320) * 0.4f;
+}
+
 // ---- geometry helpers -------------------------------------------------------------------
 // Re-projects the UVs of everything in b from index `from` with the grain along axis g
 // (0 = x, 1 = y, 2 = z), so wood grain always runs along the board.
@@ -276,14 +293,17 @@ D3_MODEL(kids_desk, "Ergonomic beech children's desk with tilting split top, ped
 
     Material gm;
     gm.name = "kids_desk/lime";
-    gm.albedo = srgb(96, 178, 36);
-    gm.roughness = 0.42f;
+    gm.albedo = srgb(82, 172, 40);   // injection-moulded lime plastic, satin
+    gm.roughness = 0.48f;
     uint32_t lime = m.material(gm);
 
     Material gl;  // painted tube: slightly glossier
     gl.name = "kids_desk/limetube";
-    gl.albedo = srgb(84, 168, 40);
-    gl.roughness = 0.34f;
+    gl.albedo = vec3(1.0f);
+    gl.roughness = 0.40f;
+    gl.albedoTexture = m.texture("kids_desk/powder", powderAlbedo, powderHeight, 0.012f);
+    gl.normalTexture = gl.albedoTexture;
+    gl.uvScaleU = gl.uvScaleV = 4.0f;
     uint32_t limeTube = m.material(gl);
 
     Material bm;
@@ -387,13 +407,21 @@ D3_MODEL(kids_desk, "Ergonomic beech children's desk with tilting split top, ped
         // drawer boxes behind the fronts (visible through the 3 mm gaps)
         wbox(W, {x0 + 0.03f, 0.06f, zB + 0.03f}, {x1 - 0.03f, 0.27f, zF}, 0.003f, 0);
         wbox(W, {x0 + 0.03f, 0.30f, zB + 0.03f}, {x1 - 0.03f, top - 0.04f, zF}, 0.003f, 0);
-        // lime scoop handles along the top edge of each drawer
+        // dark shadow backers behind the 3 mm reveals between fronts and carcass
+        BK.roundedBox({x0 + 0.001f, 0.040f, f0 - 0.006f}, {x1 - 0.001f, top - 0.019f, f0 - 0.002f}, 0.001f, 1);
+        // lime scoop pulls: a gently arched lip standing off the front, fixed by two feet
         for (float yt : {0.285f, top - 0.022f}) {
-            float cx = 0.5f * (x0 + x1);
-            MeshBuilder h;
-            h.roundedBox({cx - 0.075f, yt - 0.034f, 0.0f}, {cx + 0.075f, yt - 0.008f, 0.020f}, 0.004f, 2);
-            h.transform(translate({0, 0, f1 - 0.004f}) * translate({0, yt, 0}) * rotX(-18) * translate({0, -yt, 0}));
-            L.append(h);
+            float cx = 0.5f * (x0 + x1) + 0.001f * (yt > 0.3f ? 1.0f : -1.0f);
+            std::vector<vec3> lip;
+            for (int i = 0; i <= 12; ++i) {
+                float t = i / 12.0f * 2 - 1;
+                lip.push_back({cx + 0.055f * t, yt - 0.030f + 0.004f * (1 - t * t), f1 + 0.016f - 0.006f * t * t});
+            }
+            L.tube(lip, 0.0068f, 12);
+            L.roundedBox({cx - 0.066f, yt - 0.042f, f1 - 0.002f}, {cx + 0.066f, yt - 0.018f, f1 + 0.004f}, 0.003f, 2);
+            for (float sx : {-1.0f, 1.0f})
+                L.roundedBox({cx + sx * 0.058f - 0.008f, yt - 0.040f, f1 - 0.001f}, {cx + sx * 0.058f + 0.008f, yt - 0.022f, f1 + 0.012f}, 0.004f, 2);
+            for (float sx : {-1.0f, 1.0f}) ST.cylinder({cx + sx * 0.058f, yt - 0.031f, f1 + 0.011f}, 0.0022f, 0.0012f, 8);
         }
     }
 
@@ -419,10 +447,22 @@ D3_MODEL(kids_desk, "Ergonomic beech children's desk with tilting split top, ped
         LT.append(t);
         // black end caps / glides and the plate bolted to the top
         MeshBuilder c;
-        c.roundedBox({lx - 0.016f, 0.0f, 0.292f}, {lx + 0.016f, 0.036f, 0.326f}, 0.004f, 2);
-        c.roundedBox({lx - 0.016f, 0.0f, -0.226f}, {lx + 0.016f, 0.012f, -0.196f}, 0.003f, 2);
+        {   // moulded end cap on the front foot (domed plug pointing +Z) and the rear glide
+            MeshBuilder cap;
+            cap.lathe({0, 0, 0}, {{0.0f, 0.0f}, {0.0172f, 0.0f}, {0.0172f, 0.012f}, {0.015f, 0.018f}, {0.009f, 0.022f}, {0.0f, 0.023f}}, 18);
+            cap.transform(translate({lx, 0.03f, 0.298f}) * rotX(90.0f));
+            c.append(cap);
+            c.lathe({lx, 0.0f, -0.20f}, {{0.0f, 0.0f}, {0.017f, 0.0f}, {0.018f, 0.004f}, {0.0165f, 0.013f}, {0.0f, 0.014f}}, 16);
+        }
         c.roundedBox({lx - 0.030f, 0.676f, -0.215f}, {lx + 0.030f, 0.690f, 0.24f}, 0.004f, 2);
         BK.append(c);
+        // weld beads where the tube meets the top plate (short ripple of overlapping rings)
+        for (float bz : {-0.205f, 0.215f})
+            for (int i = 0; i < 7; ++i) {
+                float a = i / 6.0f * kPi;
+                vec3 q{lx + 0.0175f * std::cos(a), 0.677f - 0.002f * std::sin(a), bz};
+                LT.sphere(q, 0.0032f + 0.0006f * h01(i, int(bz * 100), 77), 6, 4);
+            }
         // bolt heads
         for (float bz : {-0.16f, 0.18f}) ST.cylinder({lx, 0.690f, bz}, 0.007f, 0.006f, 10);
     }

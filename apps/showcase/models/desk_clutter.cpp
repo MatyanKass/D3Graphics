@@ -270,6 +270,24 @@ void cyl(MeshBuilder& dst, vec3 base, float r, float h, const mat4& M, int seg =
     dst.append(t);
 }
 
+// Ballpoint pen along +Y (0..len): tapered barrel, grip, conical tip with a steel point,
+// a cap with a pocket clip at the top end. Parts go to body / cap / steel builders.
+void pen(MeshBuilder& body, MeshBuilder& capB, MeshBuilder& steel, float len, float r, const mat4& M, bool capped) {
+    MeshBuilder a, c, s;
+    float tipL = 0.018f, capL = capped ? len * 0.36f : 0.012f;
+    a.lathe({0, 0, 0}, {{0.0f, 0.0f}, {r * 0.28f, 0.0005f}, {r * 0.55f, tipL * 0.45f}, {r * 0.92f, tipL}, {r * 0.98f, tipL + 0.028f},
+                        {r * 0.88f, tipL + 0.031f}, {r, tipL + 0.034f}, {r, len - capL + 0.004f}, {r * 0.9f, len - capL + 0.006f}, {0.0f, len - capL + 0.006f}}, 12, false, true);
+    s.sphere({0, 0.0002f, 0}, r * 0.17f, 6, 4);
+    float c0 = len - capL;
+    c.lathe({0, 0, 0}, {{r * 1.12f, c0}, {r * 1.16f, c0 + 0.002f}, {r * 1.14f, len - 0.006f}, {r * 1.0f, len - 0.002f}, {r * 0.6f, len}, {0.0f, len + 0.0004f}}, 12, true, true);
+    // clip: thin strip along the cap, standing off by 1.5 mm, rounded end
+    float cr = r * 1.15f;
+    s.tube({{0, len - 0.004f, cr}, {0, len - 0.006f, cr + 0.0016f}, {0, c0 + 0.010f, cr + 0.0017f}, {0, c0 + 0.006f, cr + 0.0009f}}, 0.0009f, 5);
+    s.roundedBox({-0.0017f, len - capL * 0.55f, cr + 0.0008f}, {0.0017f, len - 0.005f, cr + 0.0024f}, 0.0007f, 1);
+    a.transform(M); c.transform(M); s.transform(M);
+    body.append(a); capB.append(c); steel.append(s);
+}
+
 void ellipsoid(MeshBuilder& dst, vec3 c, vec3 r, int seg = 14, int rings = 9, const mat4& pre = mat4::identity()) {
     MeshBuilder t;
     t.sphere(vec3(0), 1.0f, seg, rings);

@@ -56,7 +56,7 @@ vec4 endGrainAlbedo(float u, float v) {
     float ph = v * 170.0f + 2.5f * tf(u, v, 4, 4, 711, 2);
     float s = 0.5f + 0.5f * std::sin(ph * 6.2831853f / 3.0f);
     float pores = tf(u, v, 40, 40, 712, 2);
-    vec3 a = srgb(112, 62, 32), b = srgb(78, 40, 20);
+    vec3 a = srgb(92, 48, 26), b = srgb(62, 30, 16);
     vec3 c = a * (1 - s) + b * s;
     c = c * (0.85f + 0.3f * pores);
     return vec4(c.x, c.y, c.z, 0.62f + 0.12f * pores);
@@ -78,7 +78,7 @@ vec4 woodAlbedo(float u, float v) {
     float streak = tf(u, v, 5, 70, 703, 3);
     float pores = tf(u, v, 14, 200, 704, 2);
     float cloud = tf(u, v, 3, 3, 705, 3);
-    vec3 light = srgb(166, 98, 52), dark = srgb(114, 60, 31);
+    vec3 light = srgb(138, 74, 40), dark = srgb(88, 42, 22);
     float k = clampf(0.30f + 0.26f * ring + 0.14f * (streak - 0.5f) + 0.55f * (cloud - 0.5f) + 0.30f * (lam - 0.5f), 0.0f, 1.0f);
     vec3 c = light * (1 - k) + dark * k;
     c = c * (0.95f + 0.10f * pores) * (1.0f - 0.10f * seam);
@@ -96,7 +96,7 @@ vec4 woodAlbedo(float u, float v) {
     float scratch = sstep(0.92f, 0.99f, sc) * sstep(0.35f, 0.7f, tf(u, v, 3, 3, 713, 2));
     c = c * (1.0f + 0.12f * scratch);
     // satin lacquer: roughness drifts slowly (rubbed areas), not along every grain line
-    float rough = 0.34f + 0.06f * (streak - 0.5f) + 0.04f * ring + 0.03f * pores + 0.14f * (cloud - 0.5f) + 0.18f * scratch + 0.03f * seam;
+    float rough = 0.30f + 0.06f * (streak - 0.5f) + 0.04f * ring + 0.03f * pores + 0.14f * (cloud - 0.5f) + 0.18f * scratch + 0.03f * seam;
     return vec4(c.x, c.y, c.z, clampf(rough, 0.2f, 0.7f));
 }
 float woodHeight(float u, float v) {
