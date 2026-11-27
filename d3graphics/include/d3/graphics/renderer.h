@@ -103,6 +103,9 @@ public:
     void resetHistory() { historyValid_ = false; }
     // Water surface heights for Scene::waters[0]: nx * nz depths above the bottom, m.
     void updateWater(const float* depth, size_t count);
+    // Droplets in flight: count * (x, y, z, radius) in the water body's local space.
+    static constexpr size_t kMaxDroplets = 3000;
+    void updateDroplets(const float* xyzr, size_t count);
 
 private:
     Context* ctx_ = nullptr;
@@ -179,6 +182,11 @@ private:
     std::vector<float> waterDepth_;
     Buffer waterVbo_, waterIbo_;
     uint32_t waterIndexCount_ = 0;
+    std::vector<float> droplets_;
+    Buffer dropVbo_, dropIbo_;
+    uint32_t dropIndexCount_ = 0;
+    VkPipeline dropPipe_ = VK_NULL_HANDLE;
+    bool giZeroed_ = false;
     Image sceneColor_;
     VkRenderPass transPass_ = VK_NULL_HANDLE;
     VkPipeline waterPipe_ = VK_NULL_HANDLE, glassOuterPipe_ = VK_NULL_HANDLE;

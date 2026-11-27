@@ -13,7 +13,6 @@ struct ImDrawData;
 
 namespace showcase {
 
-void buildRoom(d3::gfx::Scene& sc, uint64_t seed);
 void buildVoid(d3::gfx::Scene& sc);
 void buildModelStudio(d3::gfx::Scene& sc, const std::string& model);
 
@@ -87,6 +86,7 @@ private:
     int timeSpeedIndex_ = 0;
     float fpsSmoothed_ = 0, frameMs_ = 0;
     int qualityPreset_ = 2;
+    bool presetSized_ = false;
     float settingsRect_[4] = {0, 0, 0, 0};
 
     // Layout (logical px), recomputed each frame
@@ -104,6 +104,10 @@ private:
     d3::vec3 kick_{0, 0, 0};
     float simTime_ = 0, idleTimer_ = 2.0f;
     float sensitivity_ = 1.0f;
+    float viewTilt_ = 28.0f;   // gyro mode: degrees off the vertical, so the depth of the water reads
+    float tint_ = 1.0f;
+    d3::vec3 baseAbsorption_{0, 0, 0};
+    std::vector<float> dropBuf_;
     float pokeCooldown_ = 0;
     d3::gfx::Camera freeCamera_;
     d3::vec3 tankCenter_{0, 0, 0};   // world, centre of the tray bottom

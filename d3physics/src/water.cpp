@@ -23,6 +23,7 @@ void WaterTank::init(const WaterTankDesc& d) {
     shown_.assign(n, d.restDepth);
     first_ = true;
     maxSpeed_ = 0;
+    drops_.clear();
 }
 
 void WaterTank::reset() { init(d_); }
@@ -30,7 +31,9 @@ void WaterTank::reset() { init(d_); }
 float WaterTank::volume() const {
     double s = 0;
     for (float v : h_) s += v;
-    return float(s * dx_ * dz_);
+    s *= double(dx_) * dz_;
+    for (const Droplet& d : drops_) s += 4.18879 * double(d.r) * d.r * d.r;
+    return float(s);
 }
 
 float WaterTank::kineticEnergy() const {
@@ -85,9 +88,9 @@ void WaterTank::substep(float dt, float g, float ax, float az, float yawRate, fl
             float hm = std::max(0.5f * (hl + hr), 1e-3f);
             float fr = 0.25f + 6e-6f / (hm * hm) + 2.5f * std::fabs(u) / hm * 0.01f;  // viscous bottom + turbulent drag
             float v = u + dt * (-g * (hr - hl) / dx_ + body - u * dudx - wc * dudz);
-            // a wet cell cannot push water uphill onto a dry, higher neighbour's side of nothing
-            if (hl <= kDry && v < 0) v = 0;
-            if (hr <= kDry && v > 0) v = 0;
+            // a dry cell has nothing to give (water may still flow into it)
+            if (hl <= kDry && v > 0) v = 0;
+            if (hr <= kDry && v < 0) v = 0;
             un_[size_t(j) * (nx + 1) + i] = v / (1.0f + dt * fr);
         }
     for (int j = 1; j < nz; ++j)
@@ -105,8 +108,8 @@ void WaterTank::substep(float dt, float g, float ax, float az, float yawRate, fl
             float hm = std::max(0.5f * (hl + hr), 1e-3f);
             float fr = 0.25f + 6e-6f / (hm * hm) + 2.5f * std::fabs(w) / hm * 0.01f;
             float v = w + dt * (-g * (hr - hl) / dz_ + body - w * dwdz - uc * dwdx);
-            if (hl <= kDry && v < 0) v = 0;
-            if (hr <= kDry && v > 0) v = 0;
+            if (hl <= kDry && v > 0) v = 0;
+            if (hr <= kDry && v < 0) v = 0;
             wn_[size_t(j) * nx + i] = v / (1.0f + dt * fr);
         }
     // speed limit keeps the explicit scheme inside its CFL bound whatever the input
@@ -185,7 +188,7 @@ void WaterTank::rippleStep(float dt, float jolt) {
         }
     double mean = 0;
     for (size_t k = 0; k < r_.size(); ++k) {
-        r_[k] = clampf(r_[k] + dt * rv_[k], -0.0015f, 0.0015f);
+        r_[k] = clampf(r_[k] + dt * rv_[k], -0.0008f, 0.0008f);
         if (h_[k] <= 4 * kDry) { r_[k] = 0; rv_[k] = 0; }
         mean += r_[k];
     }
@@ -213,8 +216,8 @@ void WaterTank::step(float dt, vec3 gravity, float yawRate) {
     for (float h : h_) hmax = std::max(hmax, h);
     float c = std::sqrt(g * std::max(hmax, 1e-3f)) + maxSpeed_;
     float dtMax = 0.35f * std::min(dx_, dz_) / c;
-    int n = std::clamp(int(std::ceil(dt / dtMax)), 1, 96);
-    float sdt = dt / float(n);
+    int n = std::clamp(int(std::ceil(dt / dtMax)), 1, 40);
+    float sdt = std::min(dt / float(n), dtMax);  // past the cap the water runs in slow motion rather than blow up
     for (int k = 0; k < n; ++k) substep(sdt, g, ax, az, yawRate, yawAccel);
 
     // ripples: fixed small step for the faster of the two wave families
@@ -223,7 +226,133 @@ void WaterTank::step(float dt, vec3 gravity, float yawRate) {
     float jo = jolt > 1.5f ? std::min(jolt, 40.0f) * 1.2e-4f : 0.0f;  // a jolt roughens the whole surface
     for (int k = 0; k < rn; ++k) rippleStep(dt / float(rn), k == 0 ? jo : 0.0f);
     time_ += dt;
+    spray(dt, gravity);
     publish();
+}
+
+// ---- Droplets -------------------------------------------------------------------
+// The height field cannot leave the bottom or overturn. Water that would is handed to
+// ballistic droplets: where the surface shoots up faster than it can stay attached
+// (wall slaps, colliding fronts), and everywhere when the effective gravity points away
+// from the bottom (the tray is yanked down or tossed). Droplets fly in the tray frame
+// under the same effective gravity, bounce off the glass, and give their water back
+// where they land. Volume moves between the two representations, none is lost.
+float WaterTank::takeWater(int ci, int cj, float want) {
+    const int nx = d_.nx, nz = d_.nz;
+    const float cellArea = dx_ * dz_;
+    // taken evenly from a disc around the cell, so no pit is left behind
+    float got = 0;
+    const int rad = 3;
+    float sum = 0;
+    for (int j = cj - rad; j <= cj + rad; ++j)
+        for (int i = ci - rad; i <= ci + rad; ++i)
+            if (i >= 0 && j >= 0 && i < nx && j < nz) sum += H(i, j);
+    if (sum <= 0) return 0;
+    float k = std::min(want / (sum * cellArea), 0.5f);
+    for (int j = cj - rad; j <= cj + rad; ++j)
+        for (int i = ci - rad; i <= ci + rad; ++i)
+            if (i >= 0 && j >= 0 && i < nx && j < nz) {
+                float take = H(i, j) * k;
+                H(i, j) -= take;
+                got += take * cellArea;
+            }
+    return got;
+}
+
+void WaterTank::emit(int i, int j, float volume, vec3 vel) {
+    if (drops_.size() >= kMaxDroplets || volume <= 0) return;
+    float got = takeWater(i, j, volume);
+    if (got < 2e-9f) { // not worth a droplet: give it back
+        H(i, j) += got / (dx_ * dz_);
+        return;
+    }
+    Droplet d;
+    d.r = std::cbrt(got * 0.2387324f);  // V = 4/3 pi r^3
+    d.p = vec3((i + 0.5f) * dx_ - d_.sizeX * 0.5f, H(i, j) + d.r, (j + 0.5f) * dz_ - d_.sizeZ * 0.5f);
+    d.v = vel;
+    drops_.push_back(d);
+}
+
+void WaterTank::spray(float dt, vec3 gravity) {
+    const int nx = d_.nx, nz = d_.nz;
+    const float cellArea = dx_ * dz_;
+    const float hx = d_.sizeX * 0.5f, hz = d_.sizeZ * 0.5f;
+    auto cellVel = [&](int i, int j) {
+        return vec3(0.5f * (U(i, j) + U(i + 1, j)), 0.0f, 0.5f * (W(i, j) + W(i, j + 1)));
+    };
+    // 1. Surface shooting up: wall slaps and colliding fronts throw droplets.
+    // Judged on 4x4 blocks: a whole patch rising together is a real jet; a single cell
+    // refilling a dent is not.
+    for (int j = 0; j + 4 <= nz; j += 4)
+        for (int i = 0; i + 4 <= nx; i += 4) {
+            float rise = 0, depth = 0;
+            for (int jj = 0; jj < 4; ++jj)
+                for (int ii = 0; ii < 4; ++ii) { rise += dh_[size_t(j + jj) * nx + i + ii]; depth += H(i + ii, j + jj); }
+            rise *= 1.0f / 16.0f;
+            depth *= 1.0f / 16.0f;
+            if (rise < 0.32f || depth < 0.006f) continue;
+            float p = (rise - 0.32f) * 40.0f * dt;   // chance per block per step
+            int count = int(p) + (rng_.uniform() < p - float(int(p)) ? 1 : 0);
+            for (int k = 0; k < std::min(count, 3); ++k) {
+                int ci = i + int(rng_.uniform() * 3.99f), cj = j + int(rng_.uniform() * 3.99f);
+                float r = rng_.range(0.0012f, 0.0036f);
+                vec3 v = cellVel(ci, cj) * 0.6f + vec3(rng_.range(-0.3f, 0.3f), rise * rng_.range(1.6f, 3.0f) + 0.35f, rng_.range(-0.3f, 0.3f));
+                emit(ci, cj, 4.18879f * r * r * r, v);
+            }
+        }
+    // 2. Effective gravity pointing up, away from the bottom: the water lifts off.
+    float up = gravity.y;  // > 0: "gravity" pulls towards the open top
+    if (up > 0.8f) {
+        // fraction of the water that detaches during this step
+        float frac = clampf(up * dt * 0.9f, 0.0f, 0.5f);
+        int tries = int(frac * float(nx * nz) / 9.0f) + 1;
+        for (int k = 0; k < tries && drops_.size() < kMaxDroplets; ++k) {
+            int i = int(rng_.uniform() * float(nx)) % nx, j = int(rng_.uniform() * float(nz)) % nz;
+            if (H(i, j) < 0.002f) continue;
+            float r = rng_.range(0.003f, 0.0075f);   // blobs rather than mist: the bulk goes up
+            vec3 v = cellVel(i, j) + vec3(rng_.range(-0.15f, 0.15f), rng_.range(0.0f, 0.25f), rng_.range(-0.15f, 0.15f));
+            emit(i, j, 4.18879f * r * r * r, v);
+        }
+    }
+    // 3. Fly, bounce off the glass, land.
+    const float drag = 0.6f;
+    size_t w = 0;
+    for (size_t k = 0; k < drops_.size(); ++k) {
+        Droplet d = drops_[k];
+        d.v += (gravity - d.v * drag) * dt;
+        d.p += d.v * dt;
+        // walls (the glass is taken to continue upwards: nothing is spilled)
+        if (d.p.x < -hx + d.r) { d.p.x = -hx + d.r; d.v.x = std::fabs(d.v.x) * 0.35f; }
+        if (d.p.x > hx - d.r) { d.p.x = hx - d.r; d.v.x = -std::fabs(d.v.x) * 0.35f; }
+        if (d.p.z < -hz + d.r) { d.p.z = -hz + d.r; d.v.z = std::fabs(d.v.z) * 0.35f; }
+        if (d.p.z > hz - d.r) { d.p.z = hz - d.r; d.v.z = -std::fabs(d.v.z) * 0.35f; }
+        // a lid a little above the rim (the phone's screen in tray mode)
+        float lid = d_.wallHeight * 2.4f;
+        if (d.p.y > lid - d.r) { d.p.y = lid - d.r; d.v.y = -std::fabs(d.v.y) * 0.25f; d.v.x *= 0.7f; d.v.z *= 0.7f; }
+        int i = std::clamp(int((d.p.x + hx) / dx_), 0, nx - 1), j = std::clamp(int((d.p.z + hz) / dz_), 0, nz - 1);
+        float surf = H(i, j);
+        d.life += dt;
+        bool land = d.p.y - d.r * 0.5f <= surf && (d.v.y <= 0 || d.life > 0.05f) && up <= 0.8f;
+        if (d.p.y < d.r) { d.p.y = d.r; if (up <= 0.8f) land = true; else d.v.y = std::fabs(d.v.y) * 0.2f; }
+        if (land || d.life > 12.0f) {
+            float vol = 4.18879f * d.r * d.r * d.r;
+            // spread over a small disc; the impact dents the surface and rings out
+            int rad = std::clamp(int(d.r * 1.5f / dx_), 1, 4);
+            int cnt = 0;
+            for (int jj = j - rad; jj <= j + rad; ++jj)
+                for (int ii = i - rad; ii <= i + rad; ++ii)
+                    if (ii >= 0 && jj >= 0 && ii < nx && jj < nz) ++cnt;
+            for (int jj = j - rad; jj <= j + rad; ++jj)
+                for (int ii = i - rad; ii <= i + rad; ++ii)
+                    if (ii >= 0 && jj >= 0 && ii < nx && jj < nz) {
+                        H(ii, jj) += vol / (cellArea * float(cnt));
+                        rv_[size_t(jj) * nx + ii] += clampf(d.v.y, -3.0f, 0.0f) * 0.05f * (d.r / 0.003f);
+                    }
+            continue;
+        }
+        drops_[w++] = d;
+    }
+    drops_.resize(w);
 }
 
 void WaterTank::publish() {

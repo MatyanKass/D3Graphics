@@ -30,8 +30,8 @@ void main() {
                       (inPos.z / (n.y - 1.0) - 0.5) * Wt.size.y);
     vec3 nl = inUv.x > 0.5 ? inNormal
                            : normalize(vec3(-(hr - hl) / (2.0 * cell.x), 1.0, -(hu - hd) / (2.0 * cell.y)));
-    float lap = (waterH(c + ivec2(-2, 0)) + waterH(c + ivec2(2, 0)) - 2.0 * h) / (4.0 * cell.x * cell.x) +
-                (waterH(c + ivec2(0, -2)) + waterH(c + ivec2(0, 2)) - 2.0 * h) / (4.0 * cell.y * cell.y);
+    float lap = (waterH(c + ivec2(-3, 0)) + waterH(c + ivec2(3, 0)) - 2.0 * h) / (9.0 * cell.x * cell.x) +
+                (waterH(c + ivec2(0, -3)) + waterH(c + ivec2(0, 3)) - 2.0 * h) / (9.0 * cell.y * cell.y);
     vec4 w = pc.model * vec4(local, 1.0);
     vWorld = w.xyz;
     vNormal = normalize(mat3(pc.model) * nl);

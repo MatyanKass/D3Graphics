@@ -5,6 +5,8 @@
 
 #include "spv/water_vert.h"
 #include "spv/water_frag.h"
+#include "spv/drop_vert.h"
+#include "spv/drop_frag.h"
 #include "spv/exposure_comp.h"
 #include "spv/fullscreen_vert.h"
 #include "spv/glass_frag.h"
@@ -425,7 +427,8 @@ void Renderer::createStaticResources() {
         if (sc.waters.empty()) wb.nx = wb.nz = 2;
         waterDepth_.assign(size_t(wb.nx) * wb.nz, wb.restDepth);
         for (auto& b : waterBuf_)
-            b = ctx_->createBuffer(sizeof(WaterGPU) + waterDepth_.size() * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+            b = ctx_->createBuffer(sizeof(WaterGPU) + (waterDepth_.size() + kMaxDroplets * 4) * sizeof(float),
+                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
         if (!sc.waters.empty()) {
             std::vector<Vertex> vv;
             std::vector<uint32_t> ii;
@@ -456,6 +459,13 @@ void Renderer::createStaticResources() {
             side(nz, [&](uint32_t k) { return vec2{0.0f, float(k)}; }, vec3(-1, 0, 0));
             side(nz, [&](uint32_t k) { return vec2{float(nx - 1), float(k)}; }, vec3(1, 0, 0));
             waterIndexCount_ = uint32_t(ii.size());
+            MeshBuilder ball;
+            ball.sphere(vec3(0, 0, 0), 1.0f, 12, 7);
+            dropIndexCount_ = uint32_t(ball.indices.size());
+            dropVbo_ = ctx_->createBuffer(ball.vertices.size() * sizeof(Vertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
+            dropIbo_ = ctx_->createBuffer(ball.indices.size() * sizeof(uint32_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
+            ctx_->uploadBuffer(dropVbo_, ball.vertices.data(), ball.vertices.size() * sizeof(Vertex));
+            ctx_->uploadBuffer(dropIbo_, ball.indices.data(), ball.indices.size() * sizeof(uint32_t));
             waterVbo_ = ctx_->createBuffer(vv.size() * sizeof(Vertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
             waterIbo_ = ctx_->createBuffer(ii.size() * sizeof(uint32_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
             ctx_->uploadBuffer(waterVbo_, vv.data(), vv.size() * sizeof(Vertex));
@@ -811,7 +821,8 @@ void Renderer::createPipelines() {
                    reflVs = mod(refl_vert, sizeof refl_vert), reflFs = mod(refl_frag, sizeof refl_frag),
                    bloomDownFs = mod(bloomdown_frag, sizeof bloomdown_frag), bloomUpFs = mod(bloomup_frag, sizeof bloomup_frag),
                    giBlurFs = mod(giblur_frag, sizeof giblur_frag),
-                   waterVs = mod(water_vert, sizeof water_vert), waterFs = mod(water_frag, sizeof water_frag);
+                   waterVs = mod(water_vert, sizeof water_vert), waterFs = mod(water_frag, sizeof water_frag),
+                   dropVs = mod(drop_vert, sizeof drop_vert), dropFs = mod(drop_frag, sizeof drop_frag);
 
     PipeDesc d;
     d.layout = meshLayout_;
@@ -853,6 +864,8 @@ void Renderer::createPipelines() {
     // Water: refracts the copied scene itself, so no blending; both faces (seen from below too)
     d.vs = waterVs; d.fs = waterFs; d.blend = 0; d.cull = VK_CULL_MODE_NONE;
     waterPipe_ = makePipeline(dev, d);
+    d.vs = dropVs; d.fs = dropFs; d.cull = VK_CULL_MODE_BACK_BIT;
+    dropPipe_ = makePipeline(dev, d);
     // Sky: fullscreen at depth 0 where nothing was drawn
     d = PipeDesc{};
     d.layout = meshLayout_; d.vs = fullVs; d.fs = skyFs; d.pass = mainPass_; d.cull = VK_CULL_MODE_NONE;
@@ -915,7 +928,7 @@ void Renderer::createPipelines() {
     cci.layout = postLayout_;
     D3_VK_CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cci, nullptr, &exposurePipe_));
 
-    for (VkShaderModule m : {meshVs, shadowVs, opaqueFs, glassFs, fullVs, skyFs, skyLutFs, postFs, expCs, aoFs, rsmVs, rsmFs, giFs, taaFs, strandVs, strandFs, lampVs, maskedFs, shadowMaskedVs, reflVs, reflFs, bloomDownFs, bloomUpFs, giBlurFs, waterVs, waterFs})
+    for (VkShaderModule m : {meshVs, shadowVs, opaqueFs, glassFs, fullVs, skyFs, skyLutFs, postFs, expCs, aoFs, rsmVs, rsmFs, giFs, taaFs, strandVs, strandFs, lampVs, maskedFs, shadowMaskedVs, reflVs, reflFs, bloomDownFs, bloomUpFs, giBlurFs, waterVs, waterFs, dropVs, dropFs})
         vkDestroyShaderModule(dev, m, nullptr);
     writeGlobalSets();
 }
@@ -984,6 +997,7 @@ void Renderer::createSizeDependent() {
         ctx_->endOneShot(cmd);
     }
     historyValid_ = false;
+    giZeroed_ = false;
     {
         VkDescriptorImageInfo di[6] = {{nearestClamp_, depth_.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
                                        {linearClamp_, ao_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
@@ -1337,6 +1351,8 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         char* dst = static_cast<char*>(waterBuf_[frameSlot].mapped);
         std::memcpy(dst, &wg, sizeof wg);
         std::memcpy(dst + sizeof wg, waterDepth_.data(), waterDepth_.size() * sizeof(float));
+        if (!droplets_.empty())
+            std::memcpy(dst + sizeof wg + waterDepth_.size() * sizeof(float), droplets_.data(), droplets_.size() * sizeof(float));
         vmaFlushAllocation(ctx_->allocator, waterBuf_[frameSlot].alloc, 0, VK_WHOLE_SIZE);
     }
 
@@ -1460,8 +1476,11 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRenderPass(cmd);
     }
-    // One-bounce sunlight gather (writes zeros when disabled, so the main pass can always read it)
-    {
+    // One-bounce sunlight gather. When disabled it runs once more to leave zeros in the
+    // target (the main pass always reads it), then both passes are skipped.
+    if (giOn) giZeroed_ = false;
+    if (!giZeroed_) {
+        if (!giOn) giZeroed_ = true;
         VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
         bi.renderPass = giPass_;
         bi.framebuffer = giRawFb_;
@@ -1539,6 +1558,14 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         PushConstants pc{scene_->waters[0].placement, 0, 0, {0, 0}};
         vkCmdPushConstants(cmd, meshLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
         vkCmdDrawIndexed(cmd, waterIndexCount_, 1, 0, 0, 0);
+        if (!droplets_.empty()) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dropPipe_);
+            vkCmdBindVertexBuffers(cmd, 0, 1, &dropVbo_.buffer, &zero);
+            vkCmdBindIndexBuffer(cmd, dropIbo_.buffer, 0, VK_INDEX_TYPE_UINT32);
+            PushConstants dp{scene_->waters[0].placement, 0, uint32_t(waterDepth_.size()), {0, 0}};
+            vkCmdPushConstants(cmd, meshLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof dp, &dp);
+            vkCmdDrawIndexed(cmd, dropIndexCount_, uint32_t(droplets_.size() / 4), 0, 0, 0);
+        }
         drawMeshes(glassOuterPipe_, DrawKind::GlassOuter, false);
         vkCmdEndRenderPass(cmd);
     } else {
@@ -1610,6 +1637,11 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     }
 }
 
+void Renderer::updateDroplets(const float* xyzr, size_t count) {
+    count = std::min(count, kMaxDroplets);
+    droplets_.assign(xyzr, xyzr + count * 4);
+}
+
 void Renderer::updateWater(const float* depth, size_t count) {
     std::memcpy(waterDepth_.data(), depth, std::min(count, waterDepth_.size()) * sizeof(float));
 }
@@ -1631,7 +1663,7 @@ void Renderer::shutdown() {
     }
     if (texSampler_) vkDestroySampler(dev, texSampler_, nullptr);
     for (VkPipeline p : {shadowPipe_, prepassPipe_, aoPipe_, opaquePipe_, glassPipe_, skyPipe_, skyLutPipe_, exposurePipe_,
-                         postPipe_, rsmPipe_, giPipe_, taaPipe_, waterPipe_, glassOuterPipe_, opaque2Pipe_, prepass2Pipe_, strandPrepassPipe_, strandPipe_, lampShadowPipe_, prepassMaskedPipe_, shadowMaskedPipe_, reflPipe_, bloomDownPipe_, bloomUpPipe_, giBlurPipe_})
+                         postPipe_, rsmPipe_, giPipe_, taaPipe_, waterPipe_, glassOuterPipe_, dropPipe_, opaque2Pipe_, prepass2Pipe_, strandPrepassPipe_, strandPipe_, lampShadowPipe_, prepassMaskedPipe_, shadowMaskedPipe_, reflPipe_, bloomDownPipe_, bloomUpPipe_, giBlurPipe_})
         if (p) vkDestroyPipeline(dev, p, nullptr);
     if (rsmFb_) vkDestroyFramebuffer(dev, rsmFb_, nullptr);
     ctx_->destroyImage(rsmFlux_);
@@ -1657,6 +1689,8 @@ void Renderer::shutdown() {
     for (auto& b : waterBuf_) ctx_->destroyBuffer(b);
     if (waterVbo_.buffer) ctx_->destroyBuffer(waterVbo_);
     if (waterIbo_.buffer) ctx_->destroyBuffer(waterIbo_);
+    if (dropVbo_.buffer) ctx_->destroyBuffer(dropVbo_);
+    if (dropIbo_.buffer) ctx_->destroyBuffer(dropIbo_);
     ctx_->destroyBuffer(exposure_);
     ctx_->destroyBuffer(vbo_);
     ctx_->destroyBuffer(ibo_);

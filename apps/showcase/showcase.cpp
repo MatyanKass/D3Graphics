@@ -100,6 +100,9 @@ const TrEntry kTr[] = {
     {"hud", "Show info overlay", "Показывать инфо на экране"},
     {"close", "Close", "Закрыть"},
     {"water", "Water", "Вода"},
+    {"viewTilt", "Camera tilt in gyro mode", "Наклон камеры в режиме гироскопа"},
+    {"tint", "Water colour strength", "Насыщенность цвета воды"},
+    {"drops", "Drops in flight", "Капель в полёте"},
     {"gyro", "Gyro", "Гироскоп"},
     {"fly", "Fly", "Полёт"},
     {"splash", "Splash", "Всплеск"},
@@ -133,8 +136,9 @@ bool App::init(Context& ctx, VkFormat outFormat, VkImageLayout outLayout, float 
     if (modelOnly.empty()) buildVoid(scene_);
     else buildModelStudio(scene_, modelOnly);
     if (!renderer_.init(ctx, scene_, outFormat, outLayout)) return false;
-    // Default preset by GPU class: flagship Adreno (7xx/8xx, e.g. Xiaomi 15 = Adreno 830)
-    // starts on Ultra, desktop GPUs on High, other mobile GPUs (Mali etc.) on Medium.
+    // Default preset by GPU class: flagship Adreno (7xx/8xx) and desktop GPUs start on
+    // High, other mobile GPUs on Medium. The scene is small; the cost is per pixel, so the
+    // presets mostly trade resolution and sample counts.
     bool mobileGpu = ctx.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
     bool flagshipAdreno = false;
     if (const char* a = std::strstr(ctx.props.deviceName, "Adreno")) {
@@ -143,8 +147,7 @@ bool App::init(Context& ctx, VkFormat outFormat, VkImageLayout outLayout, float 
             if (*c >= '0' && *c <= '9') { model = std::atoi(c); break; }
         flagshipAdreno = model >= 730;
     }
-    // Owner's rule: the quality bar is set by the flagship (Xiaomi 15). Ultra there.
-    applyPreset(flagshipAdreno ? 3 : (mobileGpu ? 1 : 2));
+    applyPreset((flagshipAdreno || !mobileGpu) ? 2 : 1);
     camera.pos = vec3(6.62f, 1.06f, 7.05f);
     camera.yaw = 0.70f;
     camera.pitch = -0.52f;
@@ -157,6 +160,7 @@ bool App::init(Context& ctx, VkFormat outFormat, VkImageLayout outLayout, float 
         td.wallHeight = 0.088f;
         tank_.init(td);
         tankCenter_ = transformPoint(wb.placement, vec3(0, 0, 0));
+        baseAbsorption_ = wb.absorption;
     }
 
     IMGUI_CHECKVERSION();
@@ -213,31 +217,29 @@ void App::shutdown() {
 void App::applyPreset(int p) {
     qualityPreset_ = p;
     RenderSettings& r = settings;
+    // This scene has no rugs, no ceiling lamp and no window pane, and the one-bounce sun
+    // gather adds almost nothing in an empty grey box: those passes stay off everywhere.
+    r.gi = false; r.lampShadows = false; r.pileDetail = false; r.planarReflection = false; r.lampMode = 2; r.taa = true;
     switch (p) {
         case 0:  // Low: weak phones
-            r.renderScale = 0.5f; r.shadowResolution = 1024; r.shadowSamples = 8; r.skySteps = 12;
-            r.ao = false; r.aoFullRes = false; r.gi = false; r.ssr = false; r.planarReflection = false; r.bloom = false;
-            r.lampShadows = false; r.pileDetail = false; r.taa = true;
+            r.renderScale = 0.5f; r.shadowResolution = 1024; r.shadowSamples = 6; r.skySteps = 10;
+            r.ao = false; r.aoFullRes = false; r.ssr = false; r.bloom = false;
             break;
         case 1:  // Medium: mid-range phones
-            r.renderScale = 0.7f; r.shadowResolution = 2048; r.shadowSamples = 12; r.skySteps = 16;
-            r.ao = true; r.aoFullRes = false; r.aoSamples = 8; r.gi = true; r.giSamples = 32; r.ssr = false;
-            r.planarReflection = false; r.bloom = true; r.lampShadows = true; r.lampShadowResolution = 512; r.pileDetail = true;
-            r.pileRadius = 0.6f; r.pileDensity = 0.6f; r.taa = true;
+            r.renderScale = 0.65f; r.shadowResolution = 1024; r.shadowSamples = 8; r.skySteps = 12;
+            r.ao = true; r.aoFullRes = false; r.aoSamples = 6; r.ssr = false; r.bloom = true;
             break;
-        case 2:  // High
-            r.renderScale = 0.85f; r.shadowResolution = 2048; r.shadowSamples = 16; r.skySteps = 20;
-            r.ao = true; r.aoFullRes = true; r.aoSamples = 12; r.gi = true; r.giSamples = 48; r.ssr = true; r.ssrSteps = 24;
-            r.planarReflection = true; r.bloom = true; r.lampShadows = true; r.lampShadowResolution = 1024; r.pileDetail = true;
-            r.pileRadius = 1.0f; r.pileDensity = 1.0f; r.taa = true;
+        case 2:  // High: flagship phones
+            r.renderScale = 0.8f; r.shadowResolution = 2048; r.shadowSamples = 10; r.skySteps = 16;
+            r.ao = true; r.aoFullRes = false; r.aoSamples = 8; r.ssr = true; r.ssrSteps = 16; r.bloom = true;
             break;
-        default:  // Ultra: flagship phones and desktop GPUs
+        default:  // Ultra: desktop GPUs, screenshots
             r.renderScale = 1.0f; r.shadowResolution = 4096; r.shadowSamples = 16; r.skySteps = 24;
-            r.ao = true; r.aoFullRes = true; r.aoSamples = 16; r.gi = true; r.giSamples = 64; r.ssr = true; r.ssrSteps = 40;
-            r.planarReflection = true; r.bloom = true; r.lampShadows = true; r.lampShadowResolution = 2048; r.pileDetail = true;
-            r.pileRadius = 1.4f; r.pileDensity = 1.5f; r.taa = true;
+            r.ao = true; r.aoFullRes = true; r.aoSamples = 16; r.ssr = true; r.ssrSteps = 40; r.bloom = true;
             break;
     }
+    // Never shade more than ~1080 lines: beyond that a phone screen shows no difference.
+    if (p < 3 && logicalH_ > 0) r.renderScale = std::min(r.renderScale, 1080.0f / float(std::min(logicalW_, logicalH_)) );
     if (logicalW_) renderer_.resize(logicalW_, logicalH_, settings.renderScale, settings.aoFullRes);
     adaptLevel_ = 0;
     adaptTimer_ = 0.0f;
@@ -255,8 +257,14 @@ void App::applyAdaptLevel(int level) {
         r.giSamples = std::max(16, int(float(b.giSamples) * std::max(0.35f, k)));
         r.aoSamples = std::max(6, int(float(b.aoSamples) * std::max(0.5f, k)));
         r.shadowSamples = std::max(8, int(float(b.shadowSamples) * std::max(0.5f, k)));
-        r.planarReflection = b.planarReflection && level < 3;
+        r.ssr = b.ssr && level < 2;
         r.bloom = b.bloom && level < 4;
+        // last resort: resolution (a one-frame hitch when it changes)
+        float rs = b.renderScale * (level >= 4 ? 0.7f : (level >= 3 ? 0.85f : 1.0f));
+        if (rs != r.renderScale) {
+            r.renderScale = rs;
+            if (logicalW_) renderer_.resize(logicalW_, logicalH_, r.renderScale, r.aoFullRes);
+        }
     }
     adaptLevel_ = level;
 }
@@ -290,6 +298,7 @@ void App::setOutputs(const std::vector<VkImageView>& views, uint32_t physW, uint
     bool swap = transform == 1 || transform == 3;
     logicalW_ = swap ? physH : physW;
     logicalH_ = swap ? physW : physH;
+    if (!presetSized_) { presetSized_ = true; applyPreset(qualityPreset_); }
     renderer_.resize(logicalW_, logicalH_, settings.renderScale, settings.aoFullRes);
     renderer_.setOutputs(views, physW, physH, transform);
     if (imguiReady_) ImGui_ImplVulkan_SetMinImageCount(2);
@@ -404,11 +413,15 @@ void App::splash() {
 
 void App::pokeAtScreen(float x, float y, float depth) {
     if (!hasWater_ || logicalW_ == 0) return;
-    // top-down view: screen right = tray +X, screen down = tray +Z
-    float aspect = float(logicalW_) / float(logicalH_);
-    float tx = (x / float(logicalW_) * 2.0f - 1.0f) * tankViewHalfH_ * aspect;
-    float tz = (y / float(logicalH_) * 2.0f - 1.0f) * tankViewHalfH_;
+    // ray through the touched pixel, intersected with the resting water surface
+    float aspect = float(logicalW_) / float(logicalH_), th = std::tan(camera.fovY * 0.5f);
+    vec3 f = camera.forward(), r = normalize(cross(f, camera.up)), u = cross(r, f);
+    vec3 dir = f + r * ((x / float(logicalW_) * 2.0f - 1.0f) * th * aspect) - u * ((y / float(logicalH_) * 2.0f - 1.0f) * th);
     const auto& d = tank_.desc();
+    float planeY = tankCenter_.y + d.restDepth;
+    if (dir.y > -1e-4f) return;
+    vec3 hit = camera.pos + dir * ((planeY - camera.pos.y) / dir.y);
+    float tx = hit.x - tankCenter_.x, tz = hit.z - tankCenter_.z;
     if (std::fabs(tx) > d.sizeX * 0.5f || std::fabs(tz) > d.sizeZ * 0.5f) return;
     tank_.poke(tx, tz, 0.016f, depth);
     pokeCooldown_ = 0.04f;
@@ -445,16 +458,26 @@ void App::stepWater(float dt) {
     kick_ = kick_ * std::exp(-dt * 9.0f);
     tank_.step(dt, g, yaw);
     renderer_.updateWater(tank_.depth().data(), tank_.depth().size());
+    dropBuf_.clear();
+    for (const phys::Droplet& dr : tank_.droplets()) {
+        if (dropBuf_.size() >= Renderer::kMaxDroplets * 4) break;
+        dropBuf_.insert(dropBuf_.end(), {dr.p.x, dr.p.y, dr.p.z, dr.r});
+    }
+    renderer_.updateDroplets(dropBuf_.data(), dropBuf_.size() / 4);
+    scene_.waters[0].absorption = baseAbsorption_ * tint_;
     if (gyroMode_) {
-        // Camera straight above the tray, the whole tray in view.
+        // Camera above the tray, leaning towards the near (bottom-of-screen) side so the
+        // height of the waves and the flying drops read; the whole tray stays in view.
         const auto& d = tank_.desc();
         float aspect = logicalH_ ? float(logicalW_) / float(logicalH_) : 2.0f;
-        float fov = 38.0f * kDegToRad;
+        float fov = 38.0f * kDegToRad, tilt = viewTilt_ * kDegToRad;
         tankViewHalfH_ = std::max(d.sizeZ * 0.5f + 0.02f, (d.sizeX * 0.5f + 0.02f) / aspect);
-        float dist = tankViewHalfH_ / std::tan(fov * 0.5f);
-        camera.pos = tankCenter_ + vec3(0, dist, 0);   // distance measured from the tray bottom
-        camera.yaw = 0;
-        camera.pitch = -kPi * 0.5f;
+        float dist = tankViewHalfH_ / std::tan(fov * 0.5f) * (1.0f + 0.55f * std::sin(tilt)) + d.wallHeight * 0.5f;
+        vec3 target = tankCenter_ + vec3(0, d.restDepth, 0);
+        camera.pos = target + vec3(0, std::cos(tilt), std::sin(tilt)) * dist;
+        vec3 f = normalize(target - camera.pos);
+        camera.yaw = std::atan2(f.x, f.z);
+        camera.pitch = std::asin(clampf(f.y, -1.0f, 1.0f));
         camera.up = vec3(0, 0, -1);
         camera.fovY = fov;
     }
@@ -684,6 +707,9 @@ void App::drawSettings() {
             bool gm = gyroMode_;
             if (ImGui::Checkbox(tr("gyro"), &gm)) setGyroMode(gm);
             ImGui::SliderFloat(tr("sensitivity"), &sensitivity_, 0.2f, 3.0f, "%.1f");
+            ImGui::SliderFloat(tr("viewTilt"), &viewTilt_, 0.0f, 60.0f, "%.0f deg");
+            ImGui::SliderFloat(tr("tint"), &tint_, 0.0f, 12.0f, "%.1f");
+            ImGui::Text("%s: %d", tr("drops"), int(tank_.droplets().size()));
             if (ImGui::Button(tr("splash"))) splash();
             ImGui::SameLine();
             if (ImGui::Button(tr("reset"))) tank_.reset();

@@ -61,8 +61,9 @@ void main() {
         if (!under && !side) {
             // Caustics: a surface patch of curvature c focuses the light onto the bottom
             // like a thin lens; irradiance scales as 1 / (1 + depth * (1 - 1/n) * c).
-            float focus = 1.0 / clamp(1.0 + vInfo.x * 0.25 * vInfo.y, 0.55, 1.6);
-            scene *= mix(1.0, focus, 0.7);
+            // (softened: the exact thin-lens factor saturates into hard blotches on tiny ripples)
+            float focus = exp(-clamp(vInfo.x * 0.08 * vInfo.y, -0.55, 0.55));
+            scene *= focus;
         }
         trans = scene * exp(-Wt.absorb.rgb * dist) * (1.0 - R);
     }

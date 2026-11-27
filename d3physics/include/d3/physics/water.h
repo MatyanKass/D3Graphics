@@ -29,8 +29,17 @@ struct WaterTankDesc {
     float wallHeight = 0.09f;            // m; the displayed surface never climbs above it
 };
 
+// A drop of water in flight (container frame).
+struct Droplet {
+    vec3 p, v;
+    float r = 0.002f;   // m
+    float life = 0;     // s since it left the surface
+};
+
 class WaterTank {
 public:
+    static constexpr size_t kMaxDroplets = 3000;
+    const std::vector<Droplet>& droplets() const { return drops_; }
     void init(const WaterTankDesc& d);
     void reset();
 
@@ -49,7 +58,7 @@ public:
     // Column-wise maximum / mean of the displayed depth along X (side-view profile).
     void profileX(std::vector<float>& maxOut, std::vector<float>& meanOut) const;
 
-    float volume() const;         // m^3 (long-wave layer; ripples carry none)
+    float volume() const;         // m^3: height field + droplets in flight (ripples carry none)
     float kineticEnergy() const;  // J per kg/m^3 of density, for tests and tuning
     float maxSpeed() const { return maxSpeed_; }
 
@@ -67,6 +76,10 @@ private:
     Rng rng_{20261127};
     float time_ = 0;
 
+    std::vector<Droplet> drops_;
+    void spray(float dt, vec3 gravity);
+    void emit(int i, int j, float volume, vec3 vel);
+    float takeWater(int i, int j, float want);
     void substep(float dt, float g, float ax, float az, float yawRate, float yawAccel);
     void rippleStep(float dt, float jolt);
     void publish();

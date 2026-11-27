@@ -80,6 +80,7 @@ D3_MODEL(water_tank, "Glass tray of water (D3Physics height-field water)", IX + 
     wb.sizeZ = IZ;
     wb.nx = 128;
     wb.nz = 60;
-    wb.restDepth = 0.045f;
+    wb.restDepth = 0.055f;
+    wb.absorption = vec3(3.2f, 0.7f, 0.35f);  // a touch stronger than pure water so the body reads
     m.scene.waters.push_back(wb);
 }

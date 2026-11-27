@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 
 #include "d3/physics/water.h"
 
@@ -67,6 +68,27 @@ int main() {
         float T = crossings > 1 ? (tLast - tFirst) / float(crossings - 1) : 0;
         float expect = 2 * d.sizeX / std::sqrt(9.81f * d.restDepth);
         CHECK(std::fabs(T - expect) / expect < 0.12f, "slosh period %g s, expected about %g s", T, expect);
+    }
+    // 5. A hard tilt dries half the bottom; back on the level the water must spread evenly again.
+    {
+        WaterTank t; t.init(d);
+        for (int i = 0; i < 60 * 4; ++i) t.step(1 / 60.0f, vec3(7.0f, -7.0f, 0));
+        for (int i = 0; i < 60 * 40; ++i) t.step(1 / 60.0f, vec3(0, -9.81f, 0));
+        float lo = 1, hi = 0;
+        for (float h : t.depth()) { lo = std::fmin(lo, h); hi = std::fmax(hi, h); }
+        CHECK(hi - lo < 0.002f, "water stays uneven on the level: %g..%g m", lo, hi);
+    }
+    // 6. Toss: gravity reversed for a moment throws the water up as droplets, all of it comes back.
+    {
+        WaterTank t; t.init(d);
+        float v0 = t.volume();
+        size_t most = 0;
+        for (int i = 0; i < 20; ++i) { t.step(1 / 60.0f, vec3(0, 12.0f, 0)); most = std::max(most, t.droplets().size()); }
+        CHECK(most > 200, "only %zu droplets on a toss", most);
+        CHECK(std::fabs(t.volume() - v0) / v0 < 1e-3f, "volume changed by %g with droplets in flight", (t.volume() - v0) / v0);
+        for (int i = 0; i < 60 * 20; ++i) t.step(1 / 60.0f, vec3(0, -9.81f, 0));
+        CHECK(t.droplets().empty(), "%zu droplets never landed", t.droplets().size());
+        CHECK(std::fabs(t.volume() - v0) / v0 < 1e-3f, "volume changed by %g after landing", (t.volume() - v0) / v0);
     }
     std::printf(fails ? "water: %d FAILED\n" : "water: all passed\n", fails);
     return fails ? 1 : 0;

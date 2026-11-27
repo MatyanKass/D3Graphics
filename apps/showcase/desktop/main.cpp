@@ -46,6 +46,7 @@ struct Options {
     float ev = -100;
     bool noShadows = false, noGi = false, noTaa = false, noAo = false, noPile = false, noSsr = false, noBloom = false;
     bool gyro = false;      // --gyro: top-down "the phone is the tray" mode (demo motion)
+    int tossAt = -1;        // --toss N: fake a toss of the phone starting at frame N (gyro mode)
     int splashAt = -1;      // --splash N: splash the water at frame N
     std::string model;      // --model ID: studio with one model, 4-view contact sheet
     float facing = -1;      // --facing DEG: compass direction of the window
@@ -80,6 +81,7 @@ Options parse(int argc, char** argv) {
         else if (a == "--no-ssr") o.noSsr = true;
         else if (a == "--no-bloom") o.noBloom = true;
         else if (a == "--gyro") o.gyro = true;
+        else if (a == "--toss") o.tossAt = std::atoi(next());
         else if (a == "--splash") o.splashAt = std::atoi(next());
     }
     return o;
@@ -178,6 +180,10 @@ int runHeadless(const Options& o) {
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         vkBeginCommandBuffer(cmd, &bi);
         if (f == o.splashAt) app.splash();
+        if (o.tossAt >= 0 && f >= o.tossAt) {  // screen frame: 6 frames flung down, then at rest again
+            bool fl = f < o.tossAt + 6;
+            app.setDeviceMotion(vec3(fl ? 3.0f : 0.0f, fl ? 2.0f : 0.0f, fl ? 14.0f : -9.81f), 0.0f);
+        }
         app.frame(cmd, uint32_t(f % Renderer::kFramesInFlight), 0, 1.0f / 30.0f);
         if (f == o.frames - 1) {  // last frame of this view
             fullBarrier(cmd);
