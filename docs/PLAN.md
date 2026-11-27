@@ -430,7 +430,8 @@ earlier notes was a voice-typing error for YudUi.)
 | M0 | done: CMake, d3core, tests, CI workflow written (cannot run: account Actions problem) |
 | M1 | not started (CPU path tracer) |
 | M2 | done: Vulkan RHI, passes, desktop + headless, Android shell with controls; APK 0.1.0 built in the container (Android SDK in /opt/android-sdk, NDK 27.3.13750724) and sent to the owner; on-device run [NEEDS TEST] |
-| M3 | mostly done: physical camera/exposure, physical sky + time of day, sun shadows with physical penumbra, SSAO, AgX. Missing: area-light shadows, spot lights, sun patch as a secondary light source for indirect |
+| M3 | mostly done: physical camera/exposure, physical sky (multi-scattering) + time of day, sun PCSS with physical penumbra, window as polygon area light, ceiling lamp as Lambertian disk with PCSS, SSAO (full-res), one-bounce sun GI (RSM, quarter-res + edge-aware denoise), TAA, SSR with glossy blur, planar reflection in the window glass, bloom, AgX. Missing: spot lights, probe GI |
+| M6 (partial) | close-up detail: GPU rug strands within a detail radius; alpha-masked sheer cloth (stochastic transparency); diffuse transmission for thin sheets; adaptive quality (target FPS) in the Optimizer tab |
 
 Next steps for D3Graphics (in order):
 1. Owner runs APK 0.1.0 on Xiaomi 15: start-up, rotation, touch, FPS per preset. (dl.google.com now allowed in the environment; build: `apps/showcase/android`, `local.properties` sdk.dir=/opt/android-sdk, `./gradlew assembleRelease -Pd3.ndkVersion=27.3.13750724`.)
@@ -489,4 +490,5 @@ Next steps for D3Graphics (in order):
 |---|---|
 | 2026-11-24 | Discussion: tiers, glass physics, FythOS context, Minecraft / Iris status, MatyanRT review. |
 | 2026-11-26 | Requirements captured, plan written. |
+| 2026-11-26 | Room replica from the owner's photos: model pipeline (one file per model, studio sheets, prebuilt engine), 7 model groups x create/refine/polish by agents. Engine for realism (dev-engine): rug strands, lamp disk + PCSS, profiled skirting, full-res AO with accurate depth normals, alpha-masked sheers, SSR, planar window reflection, street + hallway, presets Low..Ultra, transmission, bloom, GI denoise, adaptive quality. |
 | 2026-11-26 | Reference video analysed. Owner answers: phone first, replicate the video, C++/Vulkan, Apache-2.0, EN default UI, graphics then physics. v0.1 renderer + showcase written and verified headless; sky model calibrated (multiple scattering added after tests showed single scattering 2-3x too dark). |

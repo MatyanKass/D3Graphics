@@ -32,7 +32,7 @@ Reference: `apps/showcase/models/wooden_stool.cpp` (textured, bevelled, determin
      fabric 0.85–1.0, plastic 0.3–0.5.
    - Glass and water: separate draw with `m.emit(mat, false, false, DrawKind::Glass)`
      (the renderer treats glass draws as thin dielectric panes for now).
-6. **Textures from code.** `m.texture(name, albedoRough(u,v), height(u,v), bump)`
+6. **Textures from code.** `m.texture(name, albedoRough(u,v), height(u,v), bump, opacity(u,v))`
    generates a 1024 x 1024 tile once at load: return `vec4(linear rgb, roughness)`; the
    optional height (0..1) becomes a normal map. Set `material.albedoTexture`,
    `normalTexture`, and `uvScaleU/V` (= repeats per metre of mesh UV; mesh UVs are in
@@ -47,6 +47,22 @@ Reference: `apps/showcase/models/wooden_stool.cpp` (textured, bevelled, determin
    ≤ 30k. Keep draws per model reasonable (≤ 40 `emit` calls): merge parts with the same
    material before emitting.
 9. **Two-sided only when needed** (cloth, paper, blinds) — it costs shading.
+
+### Sheer, see-through and fuzzy materials
+
+- **Alpha-masked cloth** (gauze stripes, net curtains, lace, mesh): give the texture an
+  opacity function (5th argument, 0..1) and set `material.alphaMask = true`. The
+  renderer uses stochastic transparency resolved by TAA, so 0.3 really lets 70 % of the
+  view and of the sunlight (shadow map) through. Emit two-sided.
+- **Thin translucent sheets** (blinds, lampshades, paper, thin curtains): set
+  `material.transmission` (0..1, typical 0.3–0.6): light hitting the back side (sun and
+  sky through the window) comes out diffusely on the front, tinted by the albedo.
+- **Pile** (rugs, carpets, towels, plush): emit the base mesh, then add a
+  `d3::gfx::PileSurface` with `m.pile(p)`: real strands are generated on the GPU around
+  the camera within the detail radius. `p.placement` is in model space (patch centre,
+  +Y = strand direction), `sizeX/sizeZ` in metres, `material` = the base material,
+  `uvU/uvV` map patch xz to the base mesh UVs so strand colours match the texture
+  (see `pile_test_rug.cpp`). Typical: height 6–15 mm, density 40k–80k per m².
 
 ## API cheat sheet (`model.h`, `d3/graphics/scene.h`)
 

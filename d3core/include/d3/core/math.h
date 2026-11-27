@@ -146,6 +146,19 @@ inline mat4 orthoVk(float l, float r, float b, float t, float n, float f) {
     return m;
 }
 
+// Forward-Z perspective for Vulkan (depth 0 at near, 1 at far), Y flipped. For light
+// views (spot / ceiling lamp shadow maps).
+inline mat4 perspectiveVk(float fovY, float aspect, float zNear, float zFar) {
+    float f = 1.0f / std::tan(fovY * 0.5f);
+    mat4 m;
+    m.at(0, 0) = f / aspect;
+    m.at(1, 1) = -f;
+    m.at(2, 2) = zFar / (zNear - zFar);
+    m.at(2, 3) = zNear * zFar / (zNear - zFar);
+    m.at(3, 2) = -1.0f;
+    return m;
+}
+
 inline mat4 inverse(const mat4& mm) {
     const float* m = &mm.c[0].x;
     float inv[16];

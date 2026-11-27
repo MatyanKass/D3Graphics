@@ -47,14 +47,28 @@ const TrEntry kTr[] = {
     {"aoPower", "AO strength", "Сила AO"},
     {"aoSamples", "AO samples", "Выборок AO"},
     {"taa", "Temporal anti-aliasing (TAA)", "Временное сглаживание (TAA)"},
+    {"aoFull", "AO at full resolution", "AO в полном разрешении"},
+    {"lampShadows", "Ceiling lamp shadows", "Тени от люстры"},
+    {"ssr", "Screen-space reflections", "Отражения (SSR)"},
+    {"planar", "Room reflected in the window", "Отражение комнаты в окне"},
+    {"ssrSteps", "Reflection ray steps", "Шагов луча отражений"},
+    {"bloom", "Glow around bright lights (bloom)", "Свечение ярких источников (bloom)"},
+    {"bloomStrength", "Glow strength", "Сила свечения"},
+    {"pile", "Close-up detail: rug fibres", "Детализация вблизи: ворс ковра"},
+    {"pileRadius", "Detail radius", "Радиус детализации"},
+    {"pileDensity", "Fibre density", "Густота ворса"},
     {"gi", "Bounce light from sun patches", "Отражённый свет от солнечных пятен"},
     {"giStrength", "Bounce light strength", "Сила отражённого света"},
     {"giSamples", "Bounce light samples", "Выборок отражённого света"},
     {"output", "Output (image, rotation)", "Вывод (кадр, поворот)"},
-    {"optNote", "Level-of-detail streaming, culling and the close-up detail radius arrive in the next versions. "
-                "This tab will control them.",
-     "Подгрузка детализации, отсечение невидимого и радиус детализации вблизи появятся в следующих версиях. "
-     "Эта вкладка будет ими управлять."},
+    {"optNote", "Adaptive quality keeps the frame rate at the target: when the device cannot keep up it shortens "
+                "the close-up detail radius, reflection rays and light samples (the resolution stays), and brings them "
+                "back when there is headroom.",
+     "Адаптивное качество держит частоту кадров на цели: если устройство не успевает, сокращает радиус детализации "
+     "вблизи, лучи отражений и выборки света (разрешение не меняется), а при запасе возвращает их."},
+    {"adaptive", "Adaptive quality", "Адаптивное качество"},
+    {"targetFps", "Target FPS", "Целевой FPS"},
+    {"adaptLevel", "Current reduction level", "Текущий уровень снижения"},
     {"timeOfDay", "Time of day", "Время суток"},
     {"timeFlow", "Time flow", "Ход времени"},
     {"stopped", "Stopped", "Стоит"},
@@ -172,13 +186,75 @@ void App::shutdown() {
 
 void App::applyPreset(int p) {
     qualityPreset_ = p;
+    RenderSettings& r = settings;
     switch (p) {
-        case 0: settings.renderScale = 0.5f; settings.shadowResolution = 1024; settings.shadowSamples = 8; settings.skySteps = 12; settings.ao = false; break;
-        case 1: settings.renderScale = 0.7f; settings.shadowResolution = 2048; settings.shadowSamples = 12; settings.skySteps = 16; settings.ao = true; settings.aoSamples = 8; break;
-        case 2: settings.renderScale = 0.85f; settings.shadowResolution = 2048; settings.shadowSamples = 16; settings.skySteps = 20; settings.ao = true; settings.aoSamples = 12; break;
-        default: settings.renderScale = 1.0f; settings.shadowResolution = 4096; settings.shadowSamples = 16; settings.skySteps = 24; settings.ao = true; settings.aoSamples = 16; break;
+        case 0:  // Low: weak phones
+            r.renderScale = 0.5f; r.shadowResolution = 1024; r.shadowSamples = 8; r.skySteps = 12;
+            r.ao = false; r.aoFullRes = false; r.gi = false; r.ssr = false; r.planarReflection = false; r.bloom = false;
+            r.lampShadows = false; r.pileDetail = false; r.taa = true;
+            break;
+        case 1:  // Medium: mid-range phones
+            r.renderScale = 0.7f; r.shadowResolution = 2048; r.shadowSamples = 12; r.skySteps = 16;
+            r.ao = true; r.aoFullRes = false; r.aoSamples = 8; r.gi = true; r.giSamples = 32; r.ssr = false;
+            r.planarReflection = false; r.bloom = true; r.lampShadows = true; r.lampShadowResolution = 512; r.pileDetail = true;
+            r.pileRadius = 0.6f; r.pileDensity = 0.6f; r.taa = true;
+            break;
+        case 2:  // High
+            r.renderScale = 0.85f; r.shadowResolution = 2048; r.shadowSamples = 16; r.skySteps = 20;
+            r.ao = true; r.aoFullRes = true; r.aoSamples = 12; r.gi = true; r.giSamples = 48; r.ssr = true; r.ssrSteps = 24;
+            r.planarReflection = true; r.bloom = true; r.lampShadows = true; r.lampShadowResolution = 1024; r.pileDetail = true;
+            r.pileRadius = 1.0f; r.pileDensity = 1.0f; r.taa = true;
+            break;
+        default:  // Ultra: flagship phones and desktop GPUs
+            r.renderScale = 1.0f; r.shadowResolution = 4096; r.shadowSamples = 16; r.skySteps = 24;
+            r.ao = true; r.aoFullRes = true; r.aoSamples = 16; r.gi = true; r.giSamples = 64; r.ssr = true; r.ssrSteps = 40;
+            r.planarReflection = true; r.bloom = true; r.lampShadows = true; r.lampShadowResolution = 2048; r.pileDetail = true;
+            r.pileRadius = 1.4f; r.pileDensity = 1.5f; r.taa = true;
+            break;
     }
-    if (logicalW_) renderer_.resize(logicalW_, logicalH_, settings.renderScale);
+    if (logicalW_) renderer_.resize(logicalW_, logicalH_, settings.renderScale, settings.aoFullRes);
+    adaptLevel_ = 0;
+    adaptTimer_ = 0.0f;
+}
+
+void App::applyAdaptLevel(int level) {
+    if (adaptLevel_ == 0 && level > 0) adaptBase_ = settings;  // remember what the user chose
+    RenderSettings& r = settings;
+    if (adaptLevel_ > 0 || level > 0) {
+        const RenderSettings& b = adaptBase_;
+        float k = 1.0f - 0.2f * float(level);  // 1, 0.8, 0.6, 0.4, 0.2
+        r.pileRadius = b.pileRadius * std::max(0.35f, k);
+        r.pileDensity = b.pileDensity * std::max(0.5f, 1.0f - 0.12f * float(level));
+        r.ssrSteps = std::max(12, int(float(b.ssrSteps) * std::max(0.4f, k)));
+        r.giSamples = std::max(16, int(float(b.giSamples) * std::max(0.35f, k)));
+        r.aoSamples = std::max(6, int(float(b.aoSamples) * std::max(0.5f, k)));
+        r.shadowSamples = std::max(8, int(float(b.shadowSamples) * std::max(0.5f, k)));
+        r.planarReflection = b.planarReflection && level < 3;
+        r.bloom = b.bloom && level < 4;
+    }
+    adaptLevel_ = level;
+}
+
+void App::adaptQuality(float dt) {
+    if (!adaptive_ || dt <= 0) return;
+    adaptTimer_ += dt;
+    if (adaptTimer_ < 1.5f) return;  // let the smoothed rate settle after each change
+    // With vsync the rate never shows headroom above the display refresh, so going back
+    // up is a probe: after a while at the target, try one level better; if that drops
+    // the rate again soon, wait twice as long before the next probe.
+    float target = float(targetFps_);
+    if (fpsSmoothed_ < target * 0.9f && adaptLevel_ < 4) {
+        if (adaptJustRaised_ && adaptTimer_ < 4.0f) adaptProbe_ = std::min(adaptProbe_ * 2.0f, 120.0f);
+        applyAdaptLevel(adaptLevel_ + 1);
+        adaptTimer_ = 0.0f;
+        adaptJustRaised_ = false;
+    } else if (adaptLevel_ > 0 && fpsSmoothed_ >= target * 0.97f && adaptTimer_ > adaptProbe_) {
+        applyAdaptLevel(adaptLevel_ - 1);
+        adaptTimer_ = 0.0f;
+        adaptJustRaised_ = true;
+    } else if (adaptTimer_ > 4.0f) {
+        adaptJustRaised_ = false;
+    }
 }
 
 void App::setOutputs(const std::vector<VkImageView>& views, uint32_t physW, uint32_t physH, int transform) {
@@ -188,7 +264,7 @@ void App::setOutputs(const std::vector<VkImageView>& views, uint32_t physW, uint
     bool swap = transform == 1 || transform == 3;
     logicalW_ = swap ? physH : physW;
     logicalH_ = swap ? physW : physH;
-    renderer_.resize(logicalW_, logicalH_, settings.renderScale);
+    renderer_.resize(logicalW_, logicalH_, settings.renderScale, settings.aoFullRes);
     renderer_.setOutputs(views, physW, physH, transform);
     if (imguiReady_) ImGui_ImplVulkan_SetMinImageCount(2);
 }
@@ -357,7 +433,7 @@ void App::drawSettings() {
             int p2 = qualityPreset_;
             if (ImGui::Combo(tr("preset"), &p2, presets, 4)) applyPreset(p2);
             if (ImGui::SliderFloat(tr("renderScale"), &settings.renderScale, 0.4f, 1.0f, "%.2f")) {
-                renderer_.resize(logicalW_, logicalH_, settings.renderScale);
+                renderer_.resize(logicalW_, logicalH_, settings.renderScale, settings.aoFullRes);
             }
             ImGui::Checkbox(tr("shadows"), &settings.shadows);
             int resIdx = settings.shadowResolution >= 4096 ? 2 : settings.shadowResolution >= 2048 ? 1 : 0;
@@ -368,6 +444,17 @@ void App::drawSettings() {
             ImGui::SliderFloat(tr("aoRadius"), &settings.aoRadius, 0.05f, 1.0f, "%.2f m");
             ImGui::SliderFloat(tr("aoPower"), &settings.aoPower, 0.5f, 3.0f, "%.2f");
             ImGui::SliderInt(tr("aoSamples"), &settings.aoSamples, 4, 16);
+            if (ImGui::Checkbox(tr("aoFull"), &settings.aoFullRes))
+                renderer_.resize(logicalW_, logicalH_, settings.renderScale, settings.aoFullRes);
+            ImGui::Checkbox(tr("lampShadows"), &settings.lampShadows);
+            ImGui::Checkbox(tr("ssr"), &settings.ssr);
+            ImGui::Checkbox(tr("planar"), &settings.planarReflection);
+            ImGui::SliderInt(tr("ssrSteps"), &settings.ssrSteps, 8, 64);
+            ImGui::Checkbox(tr("bloom"), &settings.bloom);
+            ImGui::SliderFloat(tr("bloomStrength"), &settings.bloomStrength, 0.0f, 0.2f, "%.3f");
+            ImGui::Checkbox(tr("pile"), &settings.pileDetail);
+            ImGui::SliderFloat(tr("pileRadius"), &settings.pileRadius, 0.3f, 2.5f, "%.1f m");
+            ImGui::SliderFloat(tr("pileDensity"), &settings.pileDensity, 0.25f, 3.0f, "x%.2f");
             ImGui::Checkbox(tr("taa"), &settings.taa);
             ImGui::Checkbox(tr("gi"), &settings.gi);
             ImGui::SliderFloat(tr("giStrength"), &settings.giStrength, 0.0f, 2.0f, "%.2f");
@@ -418,6 +505,10 @@ void App::drawSettings() {
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem(tr("optimizer"))) {
+            if (ImGui::Checkbox(tr("adaptive"), &adaptive_) && !adaptive_) applyAdaptLevel(0);
+            ImGui::SliderInt(tr("targetFps"), &targetFps_, 30, 120);
+            ImGui::Text("%s: %d / 4", tr("adaptLevel"), adaptLevel_);
+            ImGui::SliderFloat(tr("pileRadius"), &settings.pileRadius, 0.3f, 2.5f, "%.1f m");
             ImGui::TextWrapped("%s", tr("optNote"));
             ImGui::EndTabItem();
         }
@@ -476,6 +567,7 @@ void App::frame(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIndex, f
     settings.timeOfDayHours = std::fmod(settings.timeOfDayHours + dt * kTimeSpeeds[timeSpeedIndex_] / 3600.0, 24.0);
     layout();
     updateCamera(dt);
+    if (!settingsOpen) adaptQuality(dt);  // not while the user is tuning by hand
 
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2(float(logicalW_), float(logicalH_));

@@ -33,11 +33,22 @@ struct RenderSettings {
     float aoRadius = 0.3f;       // metres
     float aoPower = 1.0f;
     int aoSamples = 10;
+    bool aoFullRes = true;        // full-resolution AO (fine creases); half on weak GPUs
     bool taa = true;              // temporal anti-aliasing
     bool gi = true;               // one-bounce sunlight from a reflective shadow map
     float giRadius = 2.0f;        // gather radius, m
     int giSamples = 48;
     float giStrength = 1.0f;
+    bool ssr = true;              // screen-space reflections (glossy floor, glass at night)
+    bool planarReflection = true; // the room mirrored in the window glass
+    int ssrSteps = 32;
+    bool lampShadows = true;      // soft shadows from the ceiling lamp
+    int lampShadowResolution = 1024;
+    bool pileDetail = true;       // real strands on rugs near the camera
+    float pileRadius = 1.0f;      // detail radius, m
+    float pileDensity = 1.0f;     // strand density multiplier
+    bool bloom = true;            // glow around bright lights (camera lens / eye scattering)
+    float bloomStrength = 0.04f;  // fraction of the image energy scattered into the glow
     // Camera / grading
     int exposureMode = 0;         // 0 auto, 1 manual
     float manualEV100 = 10.0f;
@@ -72,7 +83,7 @@ public:
     void shutdown();
 
     // Logical (unrotated) output size; internal targets follow renderScale.
-    void resize(uint32_t width, uint32_t height, float renderScale);
+    void resize(uint32_t width, uint32_t height, float renderScale, bool aoFullRes = true);
     // Output images (swapchain or offscreen). physW/physH are the image sizes;
     // transform 0..3 = rotation applied for Android pre-rotation.
     void setOutputs(const std::vector<VkImageView>& views, uint32_t physW, uint32_t physH, int transform);
@@ -107,14 +118,18 @@ private:
     // Images
     Image shadow_, skyLut_, multiScatter_, hdr_, depth_, ao_;
     uint32_t aoW_ = 0, aoH_ = 0;
+    bool aoFull_ = true;
     VkRenderPass prepass_ = VK_NULL_HANDLE, aoPass_ = VK_NULL_HANDLE;
     VkFramebuffer prepassFb_ = VK_NULL_HANDLE, aoFb_ = VK_NULL_HANDLE;
     VkPipeline prepassPipe_ = VK_NULL_HANDLE, aoPipe_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout screenLayout_ = VK_NULL_HANDLE;
-    VkDescriptorSet screenSet_ = VK_NULL_HANDLE;
+    VkDescriptorSet screenSet_ = VK_NULL_HANDLE, screenSetB_ = VK_NULL_HANDLE;  // prev colour = taa_[0] / taa_[1]
     // Reflective shadow map + one-bounce gather
     static constexpr uint32_t kRsmRes = 512;
-    Image rsmFlux_, rsmNormal_, rsmDepth_, gi_;
+    Image rsmFlux_, rsmNormal_, rsmDepth_, gi_, giRaw_;
+    VkFramebuffer giRawFb_ = VK_NULL_HANDLE;
+    VkDescriptorSet giBlurSet_ = VK_NULL_HANDLE;
+    VkPipeline giBlurPipe_ = VK_NULL_HANDLE;
     uint32_t giW_ = 0, giH_ = 0;
     VkRenderPass rsmPass_ = VK_NULL_HANDLE, giPass_ = VK_NULL_HANDLE;
     VkFramebuffer rsmFb_ = VK_NULL_HANDLE, giFb_ = VK_NULL_HANDLE;
@@ -135,6 +150,27 @@ private:
     VmaAllocation texAlloc_[2] = {nullptr, nullptr};
     VkSampler texSampler_ = VK_NULL_HANDLE;
     VkPipeline opaque2Pipe_ = VK_NULL_HANDLE, prepass2Pipe_ = VK_NULL_HANDLE;
+    VkPipeline strandPrepassPipe_ = VK_NULL_HANDLE, strandPipe_ = VK_NULL_HANDLE;
+    Image lampShadow_;
+    VkFramebuffer lampShadowFb_ = VK_NULL_HANDLE;
+    VkPipeline lampShadowPipe_ = VK_NULL_HANDLE;
+    VkPipeline prepassMaskedPipe_ = VK_NULL_HANDLE, shadowMaskedPipe_ = VK_NULL_HANDLE;
+    Image refl_, reflDepth_;
+    VkRenderPass reflPass_ = VK_NULL_HANDLE;
+    VkFramebuffer reflFb_ = VK_NULL_HANDLE;
+    VkPipeline reflPipe_ = VK_NULL_HANDLE;
+    uint32_t reflW_ = 0, reflH_ = 0;
+    // Bloom mip chain (level 0 = half resolution)
+    static constexpr int kBloomLevels = 5;
+    Image bloom_[kBloomLevels];
+    VkFramebuffer bloomFb_[kBloomLevels] = {};
+    VkDescriptorSet bloomSets_[kBloomLevels] = {};
+    uint32_t bloomW_[kBloomLevels] = {}, bloomH_[kBloomLevels] = {};
+    VkRenderPass bloomDownPass_ = VK_NULL_HANDLE, bloomUpPass_ = VK_NULL_HANDLE;
+    VkPipeline bloomDownPipe_ = VK_NULL_HANDLE, bloomUpPipe_ = VK_NULL_HANDLE;
+    int lampShadowRes_ = 0;
+    void createLampShadow(int res);
+    std::array<Buffer, kFramesInFlight> pileBuf_{};
     void createTextureArrays();
     bool historyValid_ = false;
     uint32_t frameIndex_ = 0;

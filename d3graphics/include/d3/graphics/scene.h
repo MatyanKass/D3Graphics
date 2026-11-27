@@ -26,12 +26,13 @@ struct MaterialGPU {
     vec4 emission;     // rgb cd/m2
     vec4 tint;         // rgb secondary, w variation
     vec4 tex;          // x albedo layer (-1 none), y normal layer (-1 none), z,w UV scale
+    vec4 extra;        // x diffuse transmission (thin translucent sheets), yzw reserved
 };
 
 // A procedural texture, generated on the CPU once at load (seeded, deterministic).
 // All layers share kTextureSize so they can live in one 2D array.
 // albedoRough: RGBA8, rgb = sRGB albedo, a = linear roughness.
-// normal (optional): RGBA8, rg = tangent-space normal xy * 0.5 + 0.5, b = unused.
+// normal (optional): RGBA8, rg = tangent-space normal xy * 0.5 + 0.5, b = opacity.
 constexpr uint32_t kTextureSize = 1024;
 struct Texture {
     std::string name;
@@ -53,13 +54,21 @@ struct Material {
     int albedoTexture = -1;   // index into Scene::textures
     int normalTexture = -1;   // index into Scene::textures (its normal layer)
     float uvScaleU = 1.0f, uvScaleV = 1.0f;  // texture repeats per metre of mesh UV
+    // Alpha-masked (sheer fabric, lace, leaves): opacity from the normal texture's
+    // blue channel (addTexture opacityFn), rendered with stochastic transparency that
+    // TAA resolves; shadows through it are partial too.
+    bool alphaMask = false;
+    // Thin translucent sheets (fabric, paper, lampshades): fraction of light hitting the
+    // back side that comes out diffusely on the front, tinted by the albedo.
+    float transmission = 0.0f;
     MaterialGPU gpu() const {
         MaterialGPU m;
         m.albedoRough = vec4(albedo, roughness);
         m.params = vec4(metallic, float(uint32_t(pattern)), patternScale, seed);
-        m.emission = vec4(emission, 0.0f);
+        m.emission = vec4(emission, alphaMask ? 1.0f : 0.0f);
         m.tint = vec4(tint, variation);
         m.tex = vec4(float(albedoTexture), float(normalTexture), uvScaleU, uvScaleV);
+        m.extra = vec4(transmission, 0.0f, 0.0f, 0.0f);
         return m;
     }
 };
@@ -77,6 +86,26 @@ struct DrawItem {
     bool twoSided = false;  // thin sheets: cloth, paper, blinds
 };
 
+// A pile surface (rug, carpet, fleece): within the detail radius around the camera the
+// renderer grows real strands on it; further away the base mesh and its textures carry
+// the look. The patch lies in its local XZ plane (y = 0 at the strand roots), centred.
+struct PileSurface {
+    mat4 placement = mat4::identity();  // patch space -> world
+    float sizeX = 1.0f, sizeZ = 1.0f;   // m
+    uint32_t material = 0;              // strands are shaded with this material
+    // Strand UV from the root position in patch space, affine, in the same units as the
+    // base mesh UVs (the material's uvScale is applied on top), so the strand colour
+    // matches the texture under it:  u = uvU.x * x + uvU.y * z + uvU.z,
+    //                               v = uvV.x * x + uvV.y * z + uvV.z.
+    vec3 uvU{1.0f, 0.0f, 0.0f};
+    vec3 uvV{0.0f, 1.0f, 0.0f};
+    float height = 0.008f;       // m
+    float strandWidth = 0.0007f; // m at the root
+    float density = 60000.0f;    // strands per m^2 near the camera
+    float lean = 0.18f;          // tip offset relative to height
+    float rootDarkening = 0.65f;
+};
+
 struct RoomInfo {
     vec3 interiorMin{0, 0, 0};
     vec3 interiorMax{4, 2.7f, 3.5f};
@@ -84,11 +113,13 @@ struct RoomInfo {
     vec3 windowMin{1.2f, 0.9f, 3.5f};
     vec3 windowMax{2.8f, 2.3f, 3.5f};
     vec3 windowOutward{0, 0, 1};
+    float windowGlassZ = 0.0f;  // plane of the glass (planar reflection), 0 = none
     float averageReflectance = 0.45f;
     vec3 lampPos{2.0f, 2.5f, 1.75f};
     float lampRadius = 0.12f;
     float lampLumens = 800.0f;
     vec3 lampColor{1.0f, 0.72f, 0.45f};  // ~2900 K, luminance-normalised in code
+    bool lampDisk = true;                // flat ceiling fixture: Lambertian disk facing down
     uint32_t lampMaterial = 0;           // emissive material updated with the lamp state
 };
 
@@ -129,6 +160,7 @@ struct Scene {
     std::vector<Material> materials;
     std::vector<DrawItem> draws;
     std::vector<Texture> textures;
+    std::vector<PileSurface> piles;
     RoomInfo room;
     vec3 shadowCenter{2, 1.35f, 1.75f};
     float shadowRadius = 7.0f;
@@ -143,7 +175,8 @@ struct Scene {
     // every texel, and optionally `nfn(u, v)` -> height (0..1) turned into a normal map
     // with the given bump strength. Returns the texture index.
     int addTexture(const std::string& name, const std::function<vec4(float u, float v)>& fn,
-                   const std::function<float(float u, float v)>& heightFn = nullptr, float bump = 1.0f);
+                   const std::function<float(float u, float v)>& heightFn = nullptr, float bump = 1.0f,
+                   const std::function<float(float u, float v)>& opacityFn = nullptr);
 };
 
 }  // namespace d3::gfx

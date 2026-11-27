@@ -21,13 +21,26 @@ vec3 worldPos(vec2 uv) {
     return w.xyz / w.w;
 }
 
+
+// Accurate normal from depth: per axis, use the neighbour whose depth is closer to the
+// centre (avoids the blocky errors of dFdx/dFdy on small steps and silhouettes).
+vec3 reconstructNormal(vec2 uv, vec3 P) {
+    vec2 px = 1.0 / vec2(textureSize(uDepth, 0));
+    float dc = textureLod(uDepth, uv, 0.0).r;
+    float dl = textureLod(uDepth, uv - vec2(px.x, 0), 0.0).r, dr = textureLod(uDepth, uv + vec2(px.x, 0), 0.0).r;
+    float dd = textureLod(uDepth, uv - vec2(0, px.y), 0.0).r, du = textureLod(uDepth, uv + vec2(0, px.y), 0.0).r;
+    vec3 ddx = abs(dr - dc) < abs(dc - dl) ? worldPos(uv + vec2(px.x, 0)) - P : P - worldPos(uv - vec2(px.x, 0));
+    vec3 ddy = abs(du - dc) < abs(dc - dd) ? worldPos(uv + vec2(0, px.y)) - P : P - worldPos(uv - vec2(0, px.y));
+    return normalize(cross(ddx, ddy));
+}
+
 void main() {
     float d0 = textureLod(uDepth, vUv, 0.0).r;
     if (d0 <= 0.0) { outE = vec4(0.0, 0.0, 0.0, 1e4); return; }
     vec3 P = worldPos(vUv);
     float viewDist = length(P - F.camPos.xyz);
     if (F.giParams.z < 0.5 || F.sunDir.y < -0.01) { outE = vec4(0.0, 0.0, 0.0, viewDist); return; }
-    vec3 N = normalize(cross(dFdx(P), dFdy(P)));
+    vec3 N = reconstructNormal(vUv, P);
     if (dot(N, F.camPos.xyz - P) < 0.0) N = -N;
     P += N * 0.02;
 

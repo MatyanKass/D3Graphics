@@ -44,7 +44,7 @@ struct Options {
     int transform = 0;
     int lamp = -1;
     float ev = -100;
-    bool noShadows = false, noGi = false, noTaa = false, noAo = false;
+    bool noShadows = false, noGi = false, noTaa = false, noAo = false, noPile = false, noSsr = false, noBloom = false;
     std::string model;      // --model ID: studio with one model, 4-view contact sheet
     float facing = -1;      // --facing DEG: compass direction of the window
 };
@@ -74,6 +74,9 @@ Options parse(int argc, char** argv) {
         else if (a == "--facing") o.facing = float(std::atof(next()));
         else if (a == "--no-taa") o.noTaa = true;
         else if (a == "--no-ao") o.noAo = true;
+        else if (a == "--no-pile") o.noPile = true;
+        else if (a == "--no-ssr") o.noSsr = true;
+        else if (a == "--no-bloom") o.noBloom = true;
     }
     return o;
 }
@@ -91,6 +94,7 @@ void applyOptions(showcase::App& app, const Options& o) {
     if (o.facing >= 0) app.settings.windowFacingDeg = o.facing;
     if (o.ev > -99) { app.settings.exposureMode = 1; app.settings.manualEV100 = o.ev; }
     app.settingsOpen = o.settings;
+    app.setAdaptive(false);  // offline renders: fixed quality whatever the speed
     app.lang = o.ru ? showcase::Lang::Ru : showcase::Lang::En;
 }
 
@@ -126,6 +130,9 @@ int runHeadless(const Options& o) {
     if (o.noGi) app.settings.gi = false;
     if (o.noTaa) app.settings.taa = false;
     if (o.noAo) app.settings.ao = false;
+    if (o.noPile) app.settings.pileDetail = false;
+    if (o.noSsr) app.settings.ssr = false;
+    if (o.noBloom) app.settings.bloom = false;
     app.setOutputs({target.view}, pw, ph, o.transform);
 
     VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
