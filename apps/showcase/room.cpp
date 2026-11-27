@@ -315,6 +315,7 @@ void buildRoom(Scene& sc, uint64_t seed) {
         {"cardboard_boxes", trs({W - 0.30f, 0.80f, 0.70f}, -90.0f)},
         // bed wall
         {"bunk_bed", trs({0.47f, 0, 1.20f}, 90.0f)},
+        {"bunk_bedding", trs({0.47f, 0, 1.20f}, 90.0f)},
         {"wardrobe", trs({0.31f, 0, D - 0.48f}, 90.0f)},
         {"wooden_stool", trs({0.85f, 0, D - 0.18f}, 180.0f)},
         // door wall
