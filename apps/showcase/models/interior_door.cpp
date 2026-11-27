@@ -51,11 +51,11 @@ float tnoise(float u, float v, int cx, int cy, int octaves, uint32_t seed) {
 // duller, the flat between them a little glossier) and there are a few faint light scuffs.
 vec4 wengeAlbedo(float u, float v) {
     float broad = tnoise(u, v, 9, 2, 4, 7101);       // slow tone changes across the board
-    float streak = tnoise(u, v, 340, 4, 3, 7102);   // fine lengthwise lines (~9 mm)
+    float streak = tnoise(u, v, 200, 4, 2, 7102);   // fine lengthwise lines (~1 cm)
     float pore = tnoise(u, v, 420, 36, 2, 7103);    // pores and flecks
     float fig = tnoise(u, v, 14, 3, 3, 7104);       // large figure
-    float vein = std::sin((u * 60.0f + broad * 7.0f + fig * 5.0f + streak * 2.5f) * 6.2831853f * 0.5f);
-    vein = std::pow(0.5f + 0.5f * vein, 3.0f);
+    float vein = tnoise(u + 0.05f * fig, v, 40, 3, 3, 7106);   // soft lengthwise figure, no sin stripes
+    vein = std::pow(vein, 2.0f);
     vec3 dark = srgb(32, 19, 14), mid = srgb(66, 38, 27), light = srgb(104, 70, 50);
     float k = clampf(0.38f * streak + 0.40f * vein + 0.30f * (broad - 0.5f) + 0.20f * (fig - 0.5f), 0.0f, 1.0f);
     vec3 c = dark * (1.0f - k) + mid * k;
@@ -189,6 +189,8 @@ D3_MODEL(interior_door, "Closed dark wenge interior door with casing and lever h
     {
         for (float y : {0.25f, 1.02f, 1.78f}) {
             m.b.cylinder({-lw - 0.0010f, y - 0.050f, -0.011f}, 0.0078f, 0.100f, 14);
+            m.b.sphere({-lw - 0.0010f, y + 0.052f, -0.011f}, 0.0060f, 10, 5);   // finial caps
+            m.b.sphere({-lw - 0.0010f, y - 0.052f, -0.011f}, 0.0060f, 10, 5);
             // leaf and jamb plates
             m.b.roundedBox({-lw - 0.0005f, y - 0.045f, -0.0125f}, {-lw + 0.014f, y + 0.045f, -0.0095f}, 0.0006f, 1);
         }
@@ -258,6 +260,8 @@ D3_MODEL(interior_door, "Closed dark wenge interior door with casing and lever h
         m.emit(dark);
         // strike plate on the right jamb, seen edge-on in the gap: a short brushed plate with two screws
         m.b.roundedBox({lw + 0.0006f, hy - 0.085f, -0.030f}, {lw + 0.0016f, hy + 0.030f, -0.008f}, 0.0003f, 1);
+        // latch tongue just visible in the side gap
+        m.b.roundedBox({lw - 0.001f, hy - 0.012f, -0.026f}, {lw + 0.0018f, hy + 0.012f, -0.014f}, 0.0006f, 1);
         m.emit(steel);
     }
 }

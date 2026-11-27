@@ -91,7 +91,7 @@ float landField(float mx, float my) {
     float det = fbm2(nx * 14.0f, ny * 14.0f, 21, 5) - 0.5f;
     float isl = fbm2(nx * 9.0f, ny * 9.0f, 25, 3);
     float det2 = fbm2(nx * 38.0f, ny * 38.0f, 23, 4) - 0.5f;
-    float f = best * 1.0f + det * 0.5f + det2 * 0.22f;
+    float f = best * 1.0f + det * 0.38f + det2 * 0.12f;
     f = std::max(f, (isl - 0.70f) * 2.2f + 0.2f);  // scattered islands
     return f;
 }
@@ -134,10 +134,10 @@ Img* buildImg() {
                     // ocean
                     float depth = clampf((kThr - L) * 2.4f, 0.0f, 1.0f);
                     float sw = fbm2(lx * 9.0f, ly * 9.0f, 41, 4);
-                    vec3 shelf = srgb(156, 218, 240), mid = srgb(84, 172, 228), deep = srgb(30, 104, 192);
+                    vec3 shelf = srgb(196, 230, 246), mid = srgb(150, 204, 238), deep = srgb(104, 166, 222);
                     vec3 oc = mix3(shelf, mid, sstep(0.02f, 0.28f, depth));
                     oc = mix3(oc, deep, sstep(0.25f, 0.8f, depth));
-                    oc = oc * (0.93f + 0.14f * sw);
+                    oc = oc * (0.96f + 0.08f * sw);
                     // pale swells / haze streaks and darker trenches, like printed bathymetry
                     float haze = sstep(0.60f, 0.82f, fbm2(lx * 5.0f + 2.0f * sw, ly * 11.0f, 44, 4));
                     oc = mix3(oc, srgb(206, 232, 246), haze * 0.38f * (1.0f - 0.5f * depth));
@@ -151,14 +151,14 @@ Img* buildImg() {
                     vec3 lc = pal[r1 % 8];
                     float lv = f01(int(r1 & 0xFFFF), 3, 4);
                     lc = lc * (0.95f + 0.2f * lv);
-                    lc = lc * (0.92f + 0.12f * fbm2(lx * 30, ly * 30, 51, 3));
+                    lc = lc * (0.97f + 0.05f * fbm2(lx * 30, ly * 30, 51, 3));
                     // altitude tint: darker green-brown in the interior of masses
                     float alt = clampf((L - kThr) * 3.0f, 0.0f, 1.0f);
                     float rel = fbm2(lx * 22.0f, ly * 22.0f, 61, 4);
-                    lc = mix3(lc, lc * vec3(0.78f, 0.72f, 0.6f), sstep(0.55f, 0.95f, rel * alt * 1.6f) * 0.35f);
+                    lc = mix3(lc, lc * vec3(0.78f, 0.72f, 0.6f), sstep(0.55f, 0.95f, rel * alt * 1.6f) * 0.12f);
                     // hill shading (light from the upper left) on the relief field
                     float relx = fbm2((lx + 0.003f) * 22.0f, (ly + 0.003f) * 22.0f, 61, 4);
-                    float shade = clampf((rel - relx) * 9.0f, -0.17f, 0.17f) * (0.4f + alt);
+                    float shade = clampf((rel - relx) * 5.0f, -0.06f, 0.06f) * (0.4f + alt);
                     lc = lc * (1.0f + shade);
                     {   // printed inks are more saturated than the muddy shaded result
                         float g = (lc.x + lc.y + lc.z) * (1.0f / 3.0f);
@@ -313,4 +313,21 @@ D3_MODEL(world_map_poster, "Laminated world map poster on the door wall", 1.90f,
     m.emit(print);
     m.b.box({-PW / 2, -PH / 2 + kLift, -0.001f}, {PW / 2, PH / 2 + kLift, 0.0f});
     m.emit(edge);
+    // clear tape strips over the four corners (slightly rotated, a bit of lift), and a pin dent
+    Material tp; tp.name = "world_map_poster/tape"; tp.albedo = srgb(236, 232, 214); tp.roughness = 0.35f;
+    uint32_t tape = m.material(tp);
+    for (int k = 0; k < 4; ++k) {
+        float sx = (k & 1) ? 1.0f : -1.0f, sy = (k & 2) ? 1.0f : -1.0f;
+        float ang = 0.6f + 0.25f * float(k) - 0.4f * sx * sy;
+        float ca = std::cos(ang) * sx, sa = std::sin(ang) * sy;
+        vec3 c(sx * (PW / 2 - 0.004f), sy * (PH / 2 - 0.004f), 0.0f);
+        vec3 a1(ca, sa, 0), a2(-sa, ca, 0);
+        m.b.sheet(6, 2, [&](float s, float t) {
+            float l = (s - 0.5f) * 0.075f, w = (t - 0.5f) * 0.019f;
+            vec3 p = c + a1 * l + a2 * w;
+            float zz = 0.0026f + 0.0003f * std::abs(l) / 0.04f;
+            return vec3(p.x, p.y, zz);
+        });
+    }
+    m.emit(tape, false, false);
 }

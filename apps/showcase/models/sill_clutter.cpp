@@ -503,11 +503,48 @@ D3_MODEL(sill_clutter, "Window sill clutter: organizer, router, tape, glue guns,
     {
         crumple(bRagO, {0.096f, 0.011f, -0.150f}, {0.032f, 0.016f, 0.026f}, 8601, 0.5f, 16, 10);
         // pliers lying open: steel head, two red handles
-        t.roundedBox({-0.012f, 0.0f, -0.008f}, {0.020f, 0.012f, 0.008f}, 0.003f, 1);
-        addTo(bSteel, t, T(0.300f, 0.0f, -0.160f) * Y(35.0f));
-        for (int k = 0; k < 2; ++k) {
-            t.roundedBox({-0.090f, 0.0f, -0.0075f}, {-0.010f, 0.014f, 0.0075f}, 0.005f, 1);
-            addTo(bRed, t, T(0.300f, 0.0f, -0.160f) * Y(35.0f + (k ? 11.0f : -11.0f)));
+        {
+            // combination pliers, slightly open: forged steel jaws tapering to the nose, a riveted
+            // pivot, bent steel handles in dipped red grips with flared ends
+            const mat4 pp = T(0.300f, 0.0f, -0.160f) * Y(35.0f);
+            for (int k = 0; k < 2; ++k) {
+                float sg = k ? 1.0f : -1.0f;
+                // jaw half: tapered profile in XZ, 9 mm thick
+                std::vector<vec2> jaw = {{-0.004f, 0.0f}, {0.010f, sg * 0.0085f}, {0.030f, sg * 0.0060f}, {0.046f, sg * 0.0022f}, {0.046f, sg * 0.0002f}, {-0.004f, sg * 0.0002f}};
+                if (sg < 0) std::reverse(jaw.begin(), jaw.end());
+                t.extrude(jaw, k ? 0.0045f : 0.0f, k ? 0.0090f : 0.0045f);
+                addTo(bSteel, t, pp * Y(sg * 4.0f));
+                // handle: steel core bending away from the pivot, covered by a red grip
+                std::vector<vec3> h;
+                for (int i = 0; i <= 6; ++i) {
+                    float u = i / 6.0f;
+                    float x = -0.004f - 0.120f * u;
+                    float z = sg * (0.0050f + 0.016f * u - 0.006f * u * u);
+                    h.push_back({x, 0.0045f, z});
+                }
+                t.tube(std::vector<vec3>(h.begin(), h.begin() + 3), 0.0036f, 8, true);
+                addTo(bSteel, t, pp * Y(-sg * 4.0f));
+                std::vector<vec3> g(h.begin() + 1, h.end());
+                t.tube(smooth(g, 3), 0.0050f, 10, true);
+                t.sphere(h.back(), 0.0058f, 10, 6);
+                addTo(bRed, t, pp * Y(-sg * 4.0f));
+            }
+            t.cylinder({0, 0, 0}, 0.0042f, 0.0098f, 14);   // pivot rivet
+            addTo(bSteel, t, pp * T(0.002f, -0.0004f, 0.0f));
+        }
+        {
+            // second screwdriver: yellow/black fluted handle, flat tip
+            const mat4 sp = T(0.385f, 0.0125f, -0.115f) * Y(-20.0f) * rotZ(-90.0f);
+            t.lathe({0, 0, 0}, {{0.0f, 0.0f}, {0.009f, 0.0f}, {0.0122f, 0.006f}, {0.0125f, 0.050f}, {0.0100f, 0.070f}, {0.0060f, 0.080f}}, 12, true, true);
+            addTo(bYellow, t, sp);
+            for (int i = 0; i < 6; ++i) {   // dark rubber flutes
+                t.roundedBox({-0.0022f, 0.012f, 0.0105f}, {0.0022f, 0.058f, 0.0132f}, 0.0012f, 1);
+                addTo(bRub, t, sp * Y(i * 60.0f));
+            }
+            t.cylinder({0, 0.078f, 0}, 0.0025f, 0.090f, 8);
+            addTo(bSteel, t, sp);
+            t.roundedBox({-0.0034f, 0.166f, -0.0007f}, {0.0034f, 0.176f, 0.0007f}, 0.0004f, 1);
+            addTo(bSteel, t, sp);
         }
         for (int i = 0; i < 3; ++i) {
             t.cylinder({0, 0, 0}, 0.0115f, 0.0019f, 16);

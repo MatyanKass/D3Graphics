@@ -28,12 +28,12 @@ Print printAt(float u, float v) {
     float wy = fbm2(u * 3.0f + 7.0f, v * 3.0f + 3.0f, 1002, 3, 3);
     float qx = u * P + (wx - 0.5f) * 1.2f, qy = v * P + (wy - 0.5f) * 1.2f;
     float a = fbm2(qx, qy, 1003, 3, P);
-    float stroke = 1.0f - sstep(0.0f, 0.085f, std::abs(a - 0.5f));        // brush ridge lines
+    float stroke = (1.0f - sstep(0.0f, 0.03f, std::abs(a - 0.5f))) * sstep(0.55f, 0.65f, fbm2(u * 2.0f, v * 2.0f, 1005, 2, 2));        // brush ridge lines
     float b = fbm2(qx * 2.0f + 11.0f, qy * 2.0f, 1004, 2, 2 * P);
-    float blob = sstep(0.60f, 0.68f, b) * 0.9f;
+    float blob = sstep(0.78f, 0.82f, b) * 0.9f;
     float m = std::max(stroke, blob);
     // knit grain
-    float kn = 0.5f + 0.5f * std::sin(u * 6.28318f * 56.0f) * std::sin(v * 6.28318f * 56.0f);   // whole periods: tileable, ~9 texels each
+    float kn = noise2(u * 96.0f, v * 96.0f, 1006, 96);   // heather melange, tileable
     vec3 base = srgb(26, 30, 40) * (0.95f + 0.10f * kn);
     vec3 ink = srgb(188, 200, 214) * (0.95f + 0.08f * kn);
     vec3 c = base * (1 - m) + ink * m;
@@ -311,8 +311,8 @@ D3_MODEL(floor_clutter, "Sneakers, crumpled T-shirt, plastic bag and paper on th
 
     // ---- plastic bag (crumpled heap with two handle loops and a knot) ----
     {
-        heap(m.b, {-0.36f, 0.0f, -0.10f}, 0.34f, 0.16f, 0.26f, 0.32f, 1021);
-        heap(m.b, {-0.30f, 0.0f, -0.06f}, 0.15f, 0.08f, 0.12f, 0.35f, 1022);
+        heap(m.b, {-0.36f, 0.0f, -0.10f}, 0.34f, 0.13f, 0.26f, 0.18f, 1021);
+        heap(m.b, {-0.30f, 0.0f, -0.06f}, 0.15f, 0.07f, 0.12f, 0.2f, 1022);
         for (int k = 0; k < 2; ++k) {
             float o = k ? 1.0f : -1.0f;
             m.b.tube({{-0.36f + o * 0.06f, 0.12f, -0.10f}, {-0.36f + o * 0.12f, 0.145f, -0.07f}, {-0.36f + o * 0.19f, 0.10f, -0.01f},

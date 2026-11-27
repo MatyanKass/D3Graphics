@@ -128,7 +128,21 @@ D3_MODEL(ring_light, "LED ring light on a black telescopic tripod with phone cla
             MeshBuilder lug;
             lug.roundedBox({0.018f, kHubY - 0.040f, -0.012f}, {0.046f, kHubY - 0.004f, 0.012f}, 0.003f, 1);
             addTo(m.b, lug, rotateY(yaws[i] * kDegToRad));
+            // spreader brace: flat strut from a sliding collar on the column to a clamp on the leg
+            {
+                const float lt = 0.40f;   // along the leg from the foot
+                vec3 a = vec3(0.012f, kHubY - 0.150f, 0.0f);
+                vec3 b = vec3(kLegFoot - dx * lt / L, dy * lt / L, 0.0f);
+                MeshBuilder br;
+                br.tube({a, b}, 0.0032f, 8, true);
+                br.roundedBox({b.x - 0.010f, b.y - 0.008f, -0.007f}, {b.x + 0.006f, b.y + 0.008f, 0.007f}, 0.0025f, 1);
+                br.cylinder({b.x - 0.002f, b.y, -0.0085f}, 0.0022f, 0.017f, 8);
+                addTo(m.b, br, rotateY(yaws[i] * kDegToRad));
+            }
         }
+        // sliding collar for the braces
+        m.b.lathe({0, kHubY - 0.165f, 0}, {{0.0125f, 0.0f}, {0.0185f, 0.0f}, {0.0195f, 0.004f}, {0.0195f, 0.026f}, {0.0185f, 0.030f}, {0.0125f, 0.030f}}, 24, false, false);
+        m.b.cylinder({0, kHubY - 0.170f, 0}, 0.0080f, 0.150f, 14);   // centre rod down from the hub
         m.emit(abs_);
     }
 

@@ -21,7 +21,7 @@ vec4 fabricAlbedo(float u, float v) {
     float fu = x - i, fv = y - j;
     bool warpOver = ((i + j) & 1) == 0;
     float h = warpOver ? std::sin(3.14159f * fu) : std::sin(3.14159f * fv);
-    float gap = 0.45f + 0.55f * h;                     // darker where threads dive under
+    float gap = 0.75f + 0.25f * h;                     // darker where threads dive under (soft: no grid at distance)
     float yarn = fbm2(u * 90.0f, v * 90.0f, 5101, 2, 90);
     float dust = fbm2(u * 7.0f, v * 7.0f, 5102, 3, 7);
     float k = (0.020f + 0.014f * yarn) * gap + 0.012f * std::max(0.0f, dust - 0.55f);
