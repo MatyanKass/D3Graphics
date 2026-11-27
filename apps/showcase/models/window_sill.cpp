@@ -1,8 +1,8 @@
 // Deep white PVC window sill: 2.60 m long, 0.38 m deep, 3 cm thick, front
 // edge rounded, end caps, rear lip, silicone bead where the window frame stands, drip lip
-// underneath. The sill is the owner's workbench: the surface texture carries hairline
-// scratches along the length, soldering-iron burns, dried glue, tape residue, cup rings and
-// grime along the wall.
+// underneath. A clean, well kept sill: satin foil surface with a slight sheen variation
+// from wiping, a few very light hairline scratches along the length, and a faint line of
+// dust in the corner against the window frame.
 // y = 0 is the underside, the front faces +Z (into the room), the wall plane is z = 0:
 // the sill runs 0.28 m into the wall and sticks 0.10 m out of it.
 #include "model.h"
@@ -10,8 +10,8 @@
 namespace {
 using namespace showcase;
 
-constexpr float kLen = 2.6f;   // metres along x per texture tile (texture v)
-constexpr float kDep = 0.4f;   // metres along z per texture tile (texture u)
+constexpr float kDep = 0.40f;  // metres across the sill per texture tile (texture u, from the back edge)
+constexpr float kLen = 0.80f;  // metres along the sill per texture tile (texture v)
 
 float smooth(float a, float b, float x) {
     float t = clampf((x - a) / (b - a), 0.0f, 1.0f);
@@ -36,97 +36,68 @@ float pnoise(float x, float y, int px, int py, uint32_t seed) {
     return (a + (b - a) * u) + ((c + (d - c) * u) - (a + (b - a) * u)) * v;
 }
 
-// Hairline scratches in [0, 1]. u runs across the sill (0.4 m tile), v along it (2.6 m
-// tile): long scratches follow the sill, short cross scuffs are rarer.
+float pfbm(float x, float y, int px, int py, uint32_t seed, int oct) {
+    float s = 0, amp = 0.5f, norm = 0;
+    for (int i = 0; i < oct; ++i) {
+        s += amp * pnoise(x, y, px, py, seed + uint32_t(i) * 131u);
+        norm += amp;
+        x *= 2; y *= 2; px *= 2; py *= 2;
+        amp *= 0.5f;
+    }
+    return s / norm;
+}
+
+// Very light hairline scratches in [0, 1], running along the sill (the wiping direction).
+// u across (0.4 m tile, 0.39 mm per texel), v along (0.8 m tile, 0.78 mm per texel): the
+// scratches are >= 3 texels wide and fade in and out along their length.
 float scratches(float u, float v) {
-    float a = pnoise(u * 260.0f, v * 10.0f, 260, 10, 911);
-    float a2 = pnoise(u * 140.0f + 3.1f, v * 16.0f, 140, 16, 914);
-    float b = pnoise(u * 16.0f, v * 420.0f, 16, 420, 912);
-    float c = pnoise(u * 70.0f, v * 90.0f, 70, 90, 913);
-    float s = smooth(0.86f, 0.97f, a) * 0.6f + smooth(0.88f, 0.97f, a2) * 0.45f +
-              smooth(0.90f, 0.98f, b) * 0.4f + smooth(0.93f, 0.985f, c) * 0.3f;
+    // warp the scratch lines a little so they are not perfectly straight
+    float w = 0.6f * (pnoise(u * 8.0f, v * 6.0f, 8, 6, 951) - 0.5f);
+    float a = pnoise(u * 240.0f + w * 6.0f, v * 7.0f, 240, 7, 952);
+    float b = pnoise(u * 170.0f + w * 4.0f + 0.37f, v * 11.0f, 170, 11, 953);
+    float fadeA = smooth(0.55f, 0.80f, pnoise(u * 20.0f, v * 9.0f, 20, 9, 954));
+    float fadeB = smooth(0.60f, 0.85f, pnoise(u * 14.0f, v * 13.0f, 14, 13, 955));
+    float s = smooth(0.80f, 0.93f, a) * fadeA + smooth(0.82f, 0.94f, b) * fadeB * 0.7f;
     return clampf(s, 0.0f, 1.0f);
 }
-
-struct Spot { float x, z, r; };  // metres: x along the sill (from its left end), z from the back edge
-
-float blob(float u, float v, const Spot& s, float rx, float rz) {
-    float dz = u * kDep - s.z, dx = v * kLen - s.x;
-    if (dx > kLen * 0.5f) dx -= kLen;
-    if (dx < -kLen * 0.5f) dx += kLen;
-    float wob = 1.0f + 0.35f * (pnoise(u * 12.0f + s.x * 5.0f, v * 12.0f, 12, 12, 931) - 0.5f);
-    float d = std::sqrt((dx / rx) * (dx / rx) + (dz / rz) * (dz / rz)) * wob;
-    return 1.0f - smooth(0.55f, 1.0f, d / s.r);
-}
-
-// Soldering-iron burns: small brown-black scorch marks.
-const Spot kBurns[] = {{0.62f, 0.16f, 0.0045f}, {0.69f, 0.205f, 0.0030f}, {1.38f, 0.12f, 0.0058f},
-                       {1.43f, 0.15f, 0.0028f}, {1.94f, 0.23f, 0.0038f}, {0.21f, 0.28f, 0.0030f}};
-// Dried hot-glue / epoxy blobs: faintly yellow, glossy.
-const Spot kGlue[] = {{0.83f, 0.20f, 0.0075f}, {1.12f, 0.08f, 0.0050f}, {1.70f, 0.26f, 0.0090f}};
 
 struct SillSample { vec3 c; float rough; float h; };
 
 SillSample sillSample(float u, float v) {
-    float smudge = fbm2(u * 4.0f, v * 18.0f, 921, 4, 4);          // long soft smudges along x
-    float fine = fbm2(u * 64.0f, v * 400.0f, 922, 2, 64);
+    const float zt = u * kDep;  // metres from the back edge of the slab (frame at ~0.065)
+    // Satin variation: long soft wipe marks along the sill, and a broad cloudiness.
+    float wipe = pfbm(u * 10.0f, v * 3.0f, 10, 3, 921, 3);
+    float cloud = pfbm(u * 3.0f, v * 2.0f, 3, 2, 922, 3);
+    float fine = pfbm(u * 96.0f, v * 48.0f, 96, 48, 923, 2);  // foil orange-peel, ~4 texels
     float s = scratches(u, v);
-    float zt = u * kDep, xt = v * kLen;
 
-    vec3 base = srgb(238, 238, 233);
-    vec3 grime = srgb(200, 197, 184);
-    float k = clampf((smudge - 0.46f) * 1.8f, 0.0f, 0.5f);
-    // grime in the back 8 cm (against the window frame) and along the front nose
-    float back = 1.0f - smooth(0.0f, 0.09f, zt);
-    float nose = smooth(0.37f, 0.40f, zt);
-    k = clampf(k + 0.35f * back * (0.5f + 0.5f * smudge) + 0.2f * nose, 0.0f, 0.65f);
-    vec3 c = base * (1.0f - k) + grime * k;
-    c = c * (0.985f + 0.03f * fine) * (1.0f - 0.05f * s);
-    float rough = 0.26f + 0.10f * smudge + 0.16f * s + 0.03f * fine + 0.12f * k;
-    float h = 0.55f + 0.05f * (fine - 0.5f) - 0.30f * s;
+    vec3 base = srgb(237, 235, 228);   // PVC foil white is slightly warm
+    vec3 warm = srgb(234, 231, 220);
+    float kw = clampf((cloud - 0.45f) * 0.8f, 0.0f, 0.18f);
+    vec3 c = base * (1.0f - kw) + warm * kw;
+    c = c * (0.992f + 0.016f * fine) * (1.0f - 0.012f * s);
+    float rough = 0.40f + 0.06f * (wipe - 0.5f) + 0.03f * (cloud - 0.5f) + 0.02f * fine + 0.05f * s;
+    float h = 0.5f + 0.06f * (fine - 0.5f) - 0.10f * s;
 
-    // cup / tin rings: pale stained circles where cans stood
-    {
-        const Spot rings[] = {{0.45f, 0.20f, 0.034f}, {1.55f, 0.15f, 0.030f}};
-        for (const Spot& r : rings) {
-            float dz = zt - r.z, dx = xt - r.x;
-            float d = std::sqrt(dx * dx + dz * dz);
-            float ring = smooth(0.0035f, 0.0f, std::fabs(d - r.z * 0.0f - r.r)) * (0.6f + 0.4f * smudge);
-            c = c * (1.0f - 0.07f * ring) + srgb(214, 206, 180) * (0.07f * ring);
-            rough += 0.12f * ring;
-        }
-    }
-    // tape residue: a dull, slightly grey rectangle with a ragged edge
-    {
-        float dx = xt - 1.02f, dz = zt - 0.14f;
-        float edge = 0.012f * (pnoise(u * 30.0f, v * 90.0f, 30, 90, 941) - 0.5f);
-        float inx = smooth(0.0f, 0.01f, 0.05f - std::fabs(dx) + edge);
-        float inz = smooth(0.0f, 0.01f, 0.035f - std::fabs(dz) + edge);
-        float tape = inx * inz;
-        float streak = 0.5f + 0.5f * pnoise(u * 100.0f, v * 40.0f, 100, 40, 942);
-        c = c * (1.0f - 0.07f * tape * streak) + srgb(196, 192, 176) * (0.07f * tape * streak);
-        rough = rough * (1.0f - tape) + (0.62f + 0.2f * streak) * tape;
-        h += 0.04f * tape;
-    }
-    for (const Spot& g : kGlue) {
-        float b = blob(u, v, g, 1.0f, 1.0f);
-        c = c * (1.0f - 0.6f * b) + srgb(224, 214, 170) * (0.6f * b);
-        rough = rough * (1.0f - b) + 0.18f * b;
-        h += 0.35f * b;
-    }
-    for (const Spot& g : kBurns) {
-        float b = blob(u, v, g, 1.0f, 1.0f);
-        float core = blob(u, v, {g.x, g.z, g.r * 0.5f}, 1.0f, 1.0f);
-        vec3 scorch = srgb(120, 84, 48) * (1.0f - core) + srgb(52, 38, 28) * core;
-        c = c * (1.0f - 0.9f * b) + scorch * (0.9f * b);
-        rough = rough * (1.0f - b) + 0.72f * b;
-        h -= 0.25f * b;
-        // melted halo (slightly matte, a touch darker)
-        float halo = blob(u, v, {g.x, g.z, g.r * 2.4f}, 1.0f, 1.0f) * (1.0f - b);
-        c = c * (1.0f - 0.18f * halo) + srgb(210, 196, 168) * (0.18f * halo);
-        rough += 0.22f * halo;
-    }
-    return {c, clampf(rough, 0.16f, 0.9f), clampf(h, 0.0f, 1.0f)};
+    // Faint dust in the corner in front of the silicone bead (bead front at ~0.068 m),
+    // patchy, fading out over ~2 cm; a lighter haze a few cm further.
+    float patch = pfbm(u * 30.0f, v * 22.0f, 30, 22, 931, 3);
+    float line = smooth(0.064f, 0.070f, zt) * (1.0f - smooth(0.072f, 0.090f, zt));
+    float haze = (1.0f - smooth(0.070f, 0.13f, zt)) * smooth(0.064f, 0.072f, zt);
+    float dust = clampf(line * (0.32f + 0.40f * patch) + haze * 0.12f * patch, 0.0f, 0.5f);
+    // speckles of fluff in the line
+    float speck = smooth(0.78f, 0.88f, pnoise(u * 300.0f, v * 150.0f, 300, 150, 932)) * line;
+    dust = clampf(dust + 0.35f * speck, 0.0f, 0.6f);
+    vec3 dustC = srgb(196, 192, 182);
+    c = c * (1.0f - dust) + dustC * dust;
+    rough = rough * (1.0f - dust) + 0.78f * dust;
+    h += 0.04f * dust;
+
+    // The part under the window frame (behind the bead) is never wiped: slightly duller.
+    float under = 1.0f - smooth(0.060f, 0.064f, zt);
+    rough += 0.10f * under;
+    c = c * (1.0f - 0.03f * under);
+    return {c, clampf(rough, 0.2f, 0.85f), clampf(h, 0.0f, 1.0f)};
 }
 
 vec4 sillAlbedo(float u, float v) {
@@ -141,16 +112,16 @@ D3_MODEL(window_sill, "Deep white PVC window sill, 2.60 m", 2.60f, 0.040f, 0.38f
     Material pvc;
     pvc.name = "window_sill/pvc";
     pvc.albedo = vec3(1.0f);
-    pvc.albedoTexture = m.texture("window_sill/pvc", sillAlbedo, sillHeight, 0.10f);
+    pvc.albedoTexture = m.texture("window_sill/pvc", sillAlbedo, sillHeight, 0.06f);
     pvc.normalTexture = pvc.albedoTexture;
     pvc.uvScaleU = 1.0f / kDep;
     pvc.uvScaleV = 1.0f / kLen;
     uint32_t pvcM = m.material(pvc);
 
-    Material cap;   // end caps / silicone: smoother, a touch creamier than the textured slab
+    Material cap;   // end caps / silicone: smoother, a touch creamier than the slab foil
     cap.name = "window_sill/cap";
     cap.albedo = srgb(232, 231, 224);
-    cap.roughness = 0.38f;
+    cap.roughness = 0.36f;
     uint32_t capM = m.material(cap);
 
     const float L = 1.30f, zBack = -0.28f, zFront = 0.10f, T = 0.030f;
@@ -164,24 +135,28 @@ D3_MODEL(window_sill, "Deep white PVC window sill, 2.60 m", 2.60f, 0.040f, 0.38f
     m.b.roundedBox({-L + 0.02f, -0.008f, -0.045f}, {L - 0.02f, 0.002f, -0.033f}, 0.002f, 2);
     m.emit(pvcM);
 
-    // End caps (separate parts, slightly proud of the slab, with a screw-hole plug).
+    // End caps (separate parts, slightly proud of the slab).
     for (int e = 0; e < 2; ++e) {
         float x = e ? L : -L;
         float x0 = e ? x - 0.002f : x - 0.003f, x1 = e ? x + 0.003f : x + 0.002f;
         m.b.roundedBox({x0, -0.002f, zBack - 0.002f}, {x1, T + 0.002f, zFront + 0.002f}, 0.0025f, 3);
     }
-    // Silicone bead along the frame seat: a slightly wavy white worm along the window
-    // frame (frame front face is at z = -0.215), with a gap at one end where it was cut.
+    // Silicone bead along the frame seat: a neat, slightly irregular white bead along the
+    // window frame (frame front face is at z = -0.215).
     {
         std::vector<vec3> path;
         const int n = 60;
         for (int i = 0; i <= n; ++i) {
             float t = float(i) / n;
-            float x = -1.12f + 2.24f * t;
-            float wob = 0.0006f * std::sin(t * 90.0f) + 0.0008f * (noise2(t * 12.0f, 0.5f, 77, 12) - 0.5f);
-            path.push_back({x, T + 0.0016f, -0.2175f + wob});
+            float x = -1.10f + 2.20f * t;
+            float wob = 0.0005f * (noise2(t * 40.0f, 0.5f, 76) - 0.5f) + 0.0004f * (noise2(t * 9.0f, 2.5f, 77) - 0.5f);
+            path.push_back({x, T + 0.0012f, -0.2172f + wob});
         }
-        m.b.tube(path, 0.0026f, 8, true);
+        MeshBuilder bead;
+        bead.tube(path, 0.0024f, 8, true);
+        // a tooled bead is flatter than round: squash it onto the sill surface
+        bead.transform(translate({0, T, 0}) * scale(vec3(1.0f, 0.75f, 1.0f)) * translate({0, -T, 0}));
+        m.b.append(bead);
     }
     m.emit(capM);
 }
