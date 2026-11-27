@@ -231,12 +231,16 @@ void addSheet(Field& F, float cx, float cz, float yawDeg, float w, float d, int 
     float base = F.place(cx, cz, yaw, w, d, 0.0012f);
     float cu = rng.range(0.0f, 0.012f), cv = rng.range(0.0f, 0.012f);
     float cornerU = rng.uniform() < 0.5f ? 0.0f : 1.0f, cornerV = rng.uniform() < 0.5f ? 0.0f : 1.0f;
+    float curlA = rng.range(0.0f, 0.006f), curlB = rng.range(0.0f, 0.003f), ox = rng.range(0.0f, 50.0f);
     MeshBuilder s;
-    s.sheet(4, 5, [&](float u, float v) {
+    s.sheet(8, 10, [&](float u, float v) {
         float x = (v - 0.5f) * w, z = (u - 0.5f) * d;
         float du = std::fabs(u - cornerU), dv = std::fabs(v - cornerV);
         float lift = std::pow(std::max(0.0f, 1.0f - (du + dv) * 1.6f), 2.0f) * (cu + cv);
-        return vec3(x, 0.0004f + lift, z);
+        // whole-sheet curl (paper stored rolled/bent) and a soft wave from layered noise
+        float curl = curlA * (2 * v - 1) * (2 * v - 1) + curlB * (2 * u - 1) * (2 * u - 1);
+        float wave = 0.0025f * (fbm2(u * 3 + ox, v * 3, 91, 3) - 0.5f);
+        return vec3(x, 0.0006f + lift + curl + std::max(-0.0004f, wave), z);
     });
     atlasUV(s, 0, reg, w, d, rng.uniform() < 0.5f, rng.uniform() < 0.5f);
     put("paper", s, frameAt(cx, cz, yaw, base));
@@ -398,12 +402,9 @@ D3_MODEL(desk_clutter, "Notebooks, textbooks, papers, lamp, tablet, figurines an
                       {-0.012f, -0.028f, 0.05f, 0.16f, 0.140f, "black"}, {-0.046f, 0.024f, 0.14f, -0.06f, 0.152f, "penorange"},
                       {-0.030f, 0.002f, -0.12f, 0.02f, 0.165f, "penblue"},  {0.020f, 0.010f, 0.12f, -0.05f, 0.095f, "black"}};
         for (auto& p : pens) {
-            MeshBuilder pb, tip;
-            pb.cylinder({0, 0, 0}, 0.0047f, p.h, 10);
-            tip.cylinder({0, p.h, 0}, 0.0028f, 0.012f, 8);
             mat4 T = M * translate({p.x, 0.006f, p.z}) * rotZ(p.tx * 60.0f) * rotX(p.tz * 60.0f);
-            put(p.mat, pb, T);
-            put("black", tip, T);
+            // standing upside down (point down, cap on top) like in the photo
+            pen(g(p.mat), g(p.mat), g("steel"), p.h, 0.0045f, T * translate({0, p.h, 0}) * rotX(180.0f), true);
         }
         // blue scissor handle sticking out
         MeshBuilder sc;
@@ -420,35 +421,52 @@ D3_MODEL(desk_clutter, "Notebooks, textbooks, papers, lamp, tablet, figurines an
         brass.lathe({0, 0, 0}, {{0.0f, 0.0f}, {0.066f, 0.0f}, {0.067f, 0.004f}, {0.060f, 0.010f}, {0.046f, 0.022f}, {0.030f, 0.034f},
                                  {0.016f, 0.044f}, {0.010f, 0.050f}, {0.0075f, 0.06f}, {0.0075f, 0.14f}, {0.0115f, 0.145f},
                                  {0.0115f, 0.152f}, {0.0075f, 0.157f}, {0.0075f, 0.285f}, {0.012f, 0.292f}, {0.013f, 0.31f}, {0.0f, 0.312f}}, 20);
-        // shade supports: two brackets
-        brass.tube({{-0.035f, 0.312f, 0.0f}, {0.035f, 0.312f, 0.0f}}, 0.0035f, 6);
         put("brass", brass, M);
-        // green glass shade: half cylinder along x, tilted slightly toward the user
-        MeshBuilder sh;
-        const float R = 0.078f, Ls = 0.30f;
-        sh.sheet(24, 12, [&](float s, float t) {
-            float th = (-8.0f + 196.0f * s) * kDegToRad;
-            return vec3((t - 0.5f) * Ls, R * std::sin(th), R * std::cos(th));
+        // green cased-glass shade: elliptical arc (deeper than tall), 4 mm glass with a
+        // white opal inner layer, rolled lip along both long edges, flat end caps
+        MeshBuilder sh, shIn;
+        const float Ls = 0.245f, Ra = 0.080f, Rb = 0.052f, T = 0.004f;
+        auto prof = [&](float s, float off) {
+            float th = (-14.0f + 208.0f * s) * kDegToRad;
+            float c = std::cos(th), sn = std::sin(th);
+            float nx = Rb * c, ny = Ra * sn, nl = std::sqrt(nx * nx + ny * ny);
+            vec2 n(nx / nl, ny / nl);          // outward normal of the ellipse
+            return vec2(Ra * c + n.x * off, Rb * sn + n.y * off);
+        };
+        sh.sheet(32, 14, [&](float s, float t) {
+            vec2 p = prof(s, 0.0f);
+            return vec3((t - 0.5f) * Ls, p.y, p.x);
+        });
+        shIn.sheet(32, 14, [&](float s, float t) {
+            vec2 p = prof(1.0f - s, -T);
+            return vec3((t - 0.5f) * (Ls - 2 * T), p.y, p.x);
         });
         for (float sx : {-1.0f, 1.0f}) {
-            sh.sheet(16, 4, [&](float s, float t) {
-                float th = (-8.0f + 196.0f * s) * kDegToRad;
-                return vec3(sx * Ls * 0.5f, R * t * std::sin(th), R * t * std::cos(th));
+            sh.sheet(20, 2, [&](float s, float t) {
+                vec2 po = prof(sx > 0 ? s : 1.0f - s, 0.0f);
+                return vec3(sx * Ls * 0.5f, t * po.y, t * po.x);
             });
         }
-        MeshBuilder rims;     // brass trim along the two long edges of the shade
-        for (float th : {-8.0f, 188.0f})
-            rims.tube({{-Ls * 0.5f, R * std::sin(th * kDegToRad), R * std::cos(th * kDegToRad)},
-                       {Ls * 0.5f, R * std::sin(th * kDegToRad), R * std::cos(th * kDegToRad)}}, 0.0016f, 5);
-        rims.tube({{0.0f, R * 0.30f, 0.0f}, {0.0f, -0.006f, 0.0f}}, 0.003f, 6);      // lamp holder under the shade
-        rims.transform(translate({0, 0.312f + 0.012f, 0.012f}) * rotX(8.0f));
-        put("brass", rims, M);
-        MeshBuilder knobs;
-        for (float sx : {-1.0f, 1.0f}) knobs.sphere({sx * (Ls * 0.5f + 0.012f), R * 0.55f, 0.0f}, 0.007f, 8, 6);
-        mat4 Ms = M * translate({0, 0.312f + 0.012f, 0.012f}) * rotX(8.0f);
-        knobs.transform(Ms);
-        put("brass", knobs, mat4::identity());
+        MeshBuilder rims;
+        for (float s0 : {0.0f, 1.0f}) {
+            vec2 p = prof(s0, -T * 0.5f);
+            rims.tube({{-Ls * 0.5f - 0.001f, p.y, p.x}, {Ls * 0.5f + 0.001f, p.y, p.x}}, 0.0028f, 8);
+        }
+        // holder: brass socket and arm under the shade apex
+        rims.tube({{0.0f, Rb - T - 0.002f, 0.0f}, {0.0f, -0.004f, -0.004f}}, 0.0042f, 10);
+        rims.lathe({0, -0.020f, 0}, {{0.0f, 0.0f}, {0.012f, 0.0f}, {0.013f, 0.004f}, {0.011f, 0.022f}, {0.006f, 0.026f}, {0.0f, 0.026f}}, 14);
+        mat4 Ms = M * translate({0, 0.300f, 0.010f}) * rotX(12.0f);
+        rims.transform(Ms);
+        put("brass", rims, mat4::identity());
+        // pull chain: small balls hanging from the front-right under the shade
+        MeshBuilder chain;
+        for (int i = 0; i < 16; ++i) chain.sphere({0.030f, -0.004f - 0.0032f * i, 0.030f}, 0.0012f, 5, 3);
+        chain.lathe({0.030f, -0.066f, 0.030f}, {{0.0f, 0.0f}, {0.0035f, 0.004f}, {0.0042f, 0.012f}, {0.0018f, 0.016f}, {0.0f, 0.0165f}}, 8);
+        put("brass", chain, Ms);
+        // pull-chain finial: shade + knob caps at the ends are part of the rims
         put("shade", sh, Ms);
+        put("shade_in", shIn, Ms);
+        // remove the old long bar under the shade: support is now the single holder arm
         // mains cord: leaves the base towards the back, squeezes between the tin and the tube,
         // drops behind the shelf (4 mm from the wall) and ends in a small plug on the floor
         MeshBuilder cord, plug;
@@ -747,16 +765,10 @@ D3_MODEL(desk_clutter, "Notebooks, textbooks, papers, lamp, tablet, figurines an
         LP lp[] = {{-0.30f, 0.20f, 50.0f, 0.145f, "penblue"}, {0.20f, 0.23f, -20.0f, 0.15f, "black"},
                    {-0.02f, 0.14f, 75.0f, 0.17f, "penorange"}, {-0.47f, 0.02f, 12.0f, 0.14f, "black"}};
         for (auto& q : lp) {
-            float base = F.place(q.x, q.z, q.yaw * kDegToRad, q.len, 0.011f, 0.011f);
+            float base = F.place(q.x, q.z, q.yaw * kDegToRad, q.len, 0.011f, 0.0095f);
             mat4 M = frameAt(q.x, q.z, q.yaw * kDegToRad, base);
-            MeshBuilder pb, tip, cap;
-            pb.cylinder({0, 0, 0}, 0.0055f, q.len * 0.82f, 10);
-            cap.cylinder({0, q.len * 0.82f, 0}, 0.0062f, q.len * 0.18f, 10);
-            tip.cylinder({0, -0.012f, 0}, 0.0028f, 0.012f, 8);
-            mat4 T = M * translate({-q.len * 0.45f, 0.0055f, 0}) * rotZ(-90.0f);
-            put(q.mat, pb, T);
-            put("black", cap, T);
-            put("black", tip, T);
+            mat4 T = M * translate({-q.len * 0.5f, 0.0046f, 0}) * rotZ(-90.0f);
+            pen(g(q.mat), g(q.mat == std::string("black") ? "penblue" : "black"), g("steel"), q.len, 0.0045f, T, true);
         }
     }
 
@@ -777,8 +789,13 @@ D3_MODEL(desk_clutter, "Notebooks, textbooks, papers, lamp, tablet, figurines an
     reg("wire", mk("wire", srgb(26, 26, 28), 0.42f));
     reg("penblue", mk("penblue", srgb(40, 90, 200), 0.3f));
     reg("penorange", mk("penorange", srgb(238, 120, 30), 0.3f));
+    reg("steel", mk("steel", vec3(0.62f, 0.62f, 0.64f), 0.28f, 1.0f));
     reg("brass", mk("brass", vec3(0.93f, 0.64f, 0.26f), 0.24f, 1.0f));
     reg("shade", mk("shade", vec3(0.006f, 0.15f, 0.045f), 0.07f), true);
+    {
+        Material op; op.name = "desk_clutter/shade_in"; op.albedo = srgb(236, 238, 226); op.roughness = 0.25f; op.transmission = 0.35f;
+        reg("shade_in", m.material(op), true);
+    }
     reg("tabcase", mk("tabcase", srgb(206, 226, 228), 0.35f));
     reg("tabscreen", mk("tabscreen", vec3(0.012f, 0.013f, 0.015f), 0.06f));
     reg("cardboard", mk("cardboard", srgb(232, 231, 224), 0.7f));
