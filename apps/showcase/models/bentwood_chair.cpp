@@ -29,32 +29,36 @@ float tn(float u, float v, int px, int py, uint32_t s) {
 }
 
 // Beech face veneer, aged amber lacquer. u along the grain, v across. Tile = 0.5 m.
+// Flat-sawn "cathedral" figure: growth rings arch around a few centres, soft contrast.
 struct Ven { vec3 c; float rough; float h; };
 Ven veneer(float u, float v) {
-    float warp = (tn(u, v, 2, 5, 41) - 0.5f) * 5.5f + (tn(u, v, 5, 11, 42) - 0.5f) * 1.4f;
-    float w = v * 9.0f + warp + 0.6f * std::sin(v * 31.0f + warp);
+    float lowWarp = (tn(u, v, 2, 3, 41) - 0.5f) * 2.4f + (tn(u, v, 4, 6, 42) - 0.5f) * 0.9f;
+    float arch = 1.6f * std::exp(-std::pow((u - 0.35f) / 0.22f, 2.0f)) - 1.1f * std::exp(-std::pow((u - 0.82f) / 0.16f, 2.0f));
+    float w = (v - 0.5f) * 8.0f + lowWarp + arch + 0.25f * (tn(u, v, 8, 40, 49) - 0.5f);
     float ring = 0.5f + 0.5f * std::sin(w * 6.2832f);
-    ring = ring * ring * ring;
-    ring *= 0.35f + 0.9f * tn(u, v, 3, 4, 49);   // some areas are calm, some busy
-    float streak = tn(u, v, 3, 240, 43);
-    float fine = tn(u, v, 20, 520, 44);
-    float pore = tn(u, v, 120, 700, 45);
-    pore = pore > 0.74f ? (pore - 0.74f) / 0.26f : 0.0f;
-    float ray = tn(u, v, 80, 140, 46) > 0.8f ? 1.0f : 0.0f;
+    ring = ring * ring;
+    ring *= 0.45f + 0.7f * tn(u, v, 3, 4, 43);   // calm and busy areas
+    float streak = tn(u, v, 4, 180, 43);
+    float fine = tn(u, v, 12, 420, 44);
+    float pore = tn(u, v, 100, 520, 45);
+    pore = pore > 0.76f ? (pore - 0.76f) / 0.24f : 0.0f;
+    float ray = tn(u, v, 64, 120, 46) > 0.82f ? 1.0f : 0.0f;
     float blotch = tn(u, v, 4, 4, 47);
-    float wear = tn(u, v, 7, 7, 48);
+    float wear = tn(u, v, 7, 7, 48) * 0.65f + tn(u, v, 20, 20, 40) * 0.35f;
 
-    vec3 light = srgb(222, 152, 70), dark = srgb(158, 92, 36);
-    float k = clampf(0.12f + 0.5f * ring + 0.28f * (streak - 0.5f) + 0.18f * (fine - 0.5f), 0.0f, 1.0f);
+    vec3 light = srgb(228, 144, 58), dark = srgb(180, 98, 36);
+    float k = clampf(0.10f + 0.32f * ring + 0.24f * (streak - 0.5f) + 0.14f * (fine - 0.5f), 0.0f, 1.0f);
     vec3 c = light * (1 - k) + dark * k;
-    c = c * (0.86f + 0.2f * blotch);
-    c = c * (1.0f - 0.2f * pore) * (1.0f + 0.07f * ray);
-    // scuffed, slightly paler where hands and clothes wear the lacquer
-    float scuff = clampf((wear - 0.55f) * 3.0f, 0.0f, 1.0f);
-    c = c * (1.0f - 0.10f * scuff) + vec3(0.03f, 0.022f, 0.012f) * scuff;
-    float rough = 0.40f + 0.10f * pore + 0.16f * scuff + 0.06f * (fine - 0.5f);
-    float h = 0.5f + 0.25f * (ring - 0.5f) - 0.3f * pore + 0.12f * (fine - 0.5f);
-    return {c, clampf(rough, 0.25f, 0.75f), clampf(h, 0.0f, 1.0f)};
+    c = c * (0.90f + 0.16f * blotch);
+    c = c * (1.0f - 0.16f * pore) * (1.0f + 0.06f * ray);
+    // hand-polished: paler, rougher where hands and clothes wear the lacquer; a few dark grime marks
+    float scuff = clampf((wear - 0.52f) * 3.0f, 0.0f, 1.0f);
+    c = c * (1.0f - 0.09f * scuff) + vec3(0.028f, 0.020f, 0.010f) * scuff;
+    float dirt = clampf((tn(u, v, 10, 10, 39) - 0.68f) * 4.0f, 0.0f, 1.0f);
+    c = c * (1.0f - 0.16f * dirt);
+    float rough = 0.30f + 0.10f * pore + 0.20f * scuff + 0.08f * dirt + 0.05f * (fine - 0.5f);
+    float h = 0.5f + 0.12f * (ring - 0.5f) - 0.28f * pore + 0.10f * (fine - 0.5f);
+    return {c, clampf(rough, 0.22f, 0.7f), clampf(h, 0.0f, 1.0f)};
 }
 vec4 veneerAlbedo(float u, float v) { Ven a = veneer(u, v); return vec4(a.c.x, a.c.y, a.c.z, a.rough); }
 float veneerHeight(float u, float v) { return veneer(u, v).h; }
@@ -238,7 +242,7 @@ D3_MODEL(bentwood_chair, "School chair: black square-tube frame, moulded beech p
     Material vm;
     vm.name = "bentwood_chair/veneer";
     vm.albedo = vec3(1.0f);
-    vm.roughness = 0.42f;
+    vm.roughness = 0.32f;
     vm.albedoTexture = m.texture("bentwood_chair/veneer", veneerAlbedo, veneerHeight, 0.14f);
     vm.normalTexture = vm.albedoTexture;
     vm.uvScaleU = vm.uvScaleV = 1.0f / 0.5f;
@@ -256,7 +260,7 @@ D3_MODEL(bentwood_chair, "School chair: black square-tube frame, moulded beech p
     Material fm;
     fm.name = "bentwood_chair/frame";
     fm.albedo = srgb(30, 30, 32);
-    fm.roughness = 0.5f;
+    fm.roughness = 0.42f;
     uint32_t frameMat = m.material(fm);
 
     Material sm;
@@ -294,6 +298,16 @@ D3_MODEL(bentwood_chair, "School chair: black square-tube frame, moulded beech p
         };
         MeshBuilder bf, be;
         curvedPanel(bf, be, 0.205f, -0.10f, 0.10f, 0.010f, 0.0022f, 0.04f, backProfile, false, 0.23f, 0.09f, 26, 20);
+        // cross-curvature: the middle bows back, the edges at the posts stay put (concave towards the sitter)
+        for (MeshBuilder* mb : {&bf, &be})
+            for (auto& vx : mb->vertices) {
+                float xr = vx.px / 0.185f;
+                vx.py += 0.010f * (1.0f - xr * xr);
+                float slope = -0.010f * 2.0f * vx.px / (0.185f * 0.185f);   // dy/dx
+                vx.nx -= slope * vx.ny;
+                float l = std::sqrt(vx.nx * vx.nx + vx.ny * vx.ny + vx.nz * vx.nz);
+                vx.nx /= l; vx.ny /= l; vx.nz /= l;
+            }
         // local (x, displacement y, along z) -> world: along z -> up (y), +displacement -> -z
         mat4 M = translate({0, 0.715f, -0.236f}) * rotX(-90.0f);
         bf.transform(M);
@@ -347,6 +361,13 @@ D3_MODEL(bentwood_chair, "School chair: black square-tube frame, moulded beech p
         for (float sz : {-0.16f, 0.15f}) {
             float y = seatProfile(sz) + 0.5f * sT;
             S.cylinder({sx, y - 0.0005f, sz}, 0.0045f, 0.0018f, 10);
+        }
+
+    // flat mounting plates welded on the side rails, carrying the seat shell at the screw points
+    for (float sx : {-0.185f, 0.185f})
+        for (float sz : {-0.16f, 0.15f}) {
+            float top = seatProfile(sz) - 0.5f * sT - 0.0008f;
+            F.roundedBox({sx - 0.016f, 0.4155f, sz - 0.032f}, {sx + 0.016f, top, sz + 0.032f}, 0.0015f, 1);
         }
 
     m.b = face;  m.emit(veneerMat);

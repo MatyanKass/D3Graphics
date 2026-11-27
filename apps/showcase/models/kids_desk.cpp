@@ -37,52 +37,85 @@ float tn(float u, float v, int px, int py, uint32_t s) {
     return (a + (b - a) * fx) * (1 - fy) + (c + (d - c) * fx) * fy;
 }
 
-// Beech lamella board. u runs ALONG the grain, v across. One tile = 0.6 m, 12 lamellas.
-constexpr int kLam = 12;
+// Beech lamella board. u runs ALONG the grain, v across. One tile = 1.2 m, 24 lamellas of 5 cm,
+// so a whole writing top shows no repeat. Honey-amber aged lacquer with wear, scratches and ink.
+constexpr int kLam = 24;
 struct BeechSample { vec3 c; float rough; float h; };
+// distance from p to segment ab
+float segDist(float px, float py, float ax, float ay, float bx, float by) {
+    float dx = bx - ax, dy = by - ay;
+    float t = clampf(((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy), 0.0f, 1.0f);
+    float ex = px - (ax + dx * t), ey = py - (ay + dy * t);
+    return std::sqrt(ex * ex + ey * ey);
+}
 BeechSample beech(float u, float v) {
     float sf = v * kLam;
     int s = int(std::floor(sf));
     float t = sf - s;
     int sw = ((s % kLam) + kLam) % kLam;
-    float tone = 0.84f + 0.32f * h01(sw, 1, 11);                    // lamella to lamella
+    float tone = 0.86f + 0.30f * h01(sw, 1, 11);                    // lamella to lamella
     float hue = h01(sw, 2, 12);
     // growth lines: long streaks along the grain, warped slowly
-    float warp = (tn(u, v, 2, 24, 21) - 0.5f) * 3.4f + (tn(u, v, 6, 48, 28) - 0.5f) * 1.1f;
+    float warp = (tn(u, v, 4, 48, 21) - 0.5f) * 3.4f + (tn(u, v, 12, 96, 28) - 0.5f) * 1.1f;
     float w = t * 2.6f + h01(sw, 3, 13) * 5.0f + warp;
     float lines = 0.5f + 0.5f * std::sin(w * 6.2832f);
-    lines = lines * lines * lines * (0.4f + 0.9f * tn(u, v, 3, 6, 29));
-    float streak = tn(u, v, 4, 220, 22);
-    float fine = tn(u, v, 12, 480, 23);
-    float pore = tn(u, v, 110, 600, 24);
+    lines = lines * lines * lines * (0.4f + 0.9f * tn(u, v, 6, 12, 29));
+    float streak = tn(u, v, 8, 280, 22);
+    float fine = tn(u, v, 24, 560, 23);
+    float pore = tn(u, v, 200, 640, 24);
     pore = pore > 0.72f ? (pore - 0.72f) / 0.28f : 0.0f;           // short dark dashes (pores)
-    float ray = tn(u, v, 70, 120, 25);
+    float ray = tn(u, v, 120, 180, 25);
     ray = ray > 0.78f ? 1.0f : 0.0f;                               // medullary-ray flecks
-    float blotch = tn(u, v, 3, 3, 26);                              // lacquer yellowing / wear
-    float wear = tn(u, v, 6, 6, 27);
+    float blotch = tn(u, v, 6, 6, 26);                              // lacquer yellowing
+    float wear = tn(u, v, 12, 12, 27) * 0.6f + tn(u, v, 28, 28, 30) * 0.4f;
 
-    vec3 light = srgb(230, 154, 74), dark = srgb(186, 106, 40);
+    vec3 light = srgb(234, 152, 62), dark = srgb(180, 98, 34);
     float k = clampf(0.15f + 0.45f * lines + 0.3f * (streak - 0.5f) + 0.2f * (fine - 0.5f), 0.0f, 1.0f);
     vec3 c = light * (1 - k) + dark * k;
     c = c * tone;
-    c = c * (1.0f + 0.07f * (hue - 0.5f)) + vec3(0.012f, 0.0f, -0.01f) * (hue - 0.5f);
-    c = c * (0.90f + 0.16f * blotch);
-    c = c * (1.0f - 0.22f * pore) * (1.0f + 0.10f * ray);
+    c = c * (1.0f + 0.08f * (hue - 0.5f)) + vec3(0.012f, 0.0f, -0.01f) * (hue - 0.5f);
+    c = c * (0.88f + 0.20f * blotch);
+    c = c * (1.0f - 0.16f * pore) * (1.0f + 0.08f * ray);
 
     // lamella seams: dark hairline + finger-joint zigzag lines across the strip
-    float seam = (t < 0.012f || t > 0.988f) ? 1.0f : 0.0f;
-    float tri = std::fabs(std::fmod(t * 6.0f, 1.0f) - 0.5f) * 0.02f;
+    float seam = (t < 0.010f || t > 0.990f) ? 1.0f : 0.0f;
+    float tri = std::fabs(std::fmod(t * 3.0f, 1.0f) - 0.5f) * 0.006f;   // gentle finger-joint zigzag
     float ju = h01(sw, 4, 14);
-    float jd = std::fabs(u - ju - tri);
-    float joint = jd < 0.0016f ? 1.0f : 0.0f;
+    float joint = std::fabs(u - ju - tri) < 0.0010f ? 1.0f : 0.0f;
     float ju2 = h01(sw, 5, 15);
-    float joint2 = std::fabs(u - ju2 - tri) < 0.0016f ? 1.0f : 0.0f;
+    float joint2 = std::fabs(u - ju2 - tri) < 0.0010f ? 1.0f : 0.0f;
     float line = std::max(seam * 0.8f, std::max(joint * 0.8f, joint2 * 0.4f));
     c = c * (1.0f - 0.40f * line);
 
-    float rough = 0.34f + 0.10f * pore + 0.10f * wear + 0.08f * line + 0.05f * (fine - 0.5f);
-    float h = 0.55f - 0.45f * line - 0.25f * pore + 0.10f * (fine - 0.5f) + 0.1f * lines;
-    return {c, clampf(rough, 0.2f, 0.7f), clampf(h, 0.0f, 1.0f)};
+    // worn lacquer: paler, rougher patches (forearm zone) and a few dark grime spots
+    float patch = clampf((wear - 0.52f) * 3.5f, 0.0f, 1.0f);
+    c = c * (1.0f - 0.08f * patch) + vec3(0.02f, 0.014f, 0.006f) * patch;
+    float grime = clampf((tn(u, v, 9, 9, 33) - 0.66f) * 4.0f, 0.0f, 1.0f);
+    c = c * (1.0f - 0.18f * grime);
+    // fine scratches (pencil / compass), 16 short random segments per tile
+    float scratch = 0.0f;
+    for (int i = 0; i < 16; ++i) {
+        float ax = h01(i, 41, 34), ay = h01(i, 42, 34);
+        float ang = h01(i, 43, 34) * 6.2832f, len = 0.02f + 0.06f * h01(i, 44, 34);
+        float d = segDist(u, v, ax, ay, ax + std::cos(ang) * len, ay + std::sin(ang) * len);
+        if (d < 0.0006f) scratch = std::max(scratch, 1.0f - d / 0.0006f);
+    }
+    c = c + vec3(0.05f, 0.032f, 0.015f) * scratch;
+    // ink dots and a ballpoint scribble
+    float ink = 0.0f;
+    for (int i = 0; i < 6; ++i) {
+        float dx = u - h01(i, 51, 35), dy = v - h01(i, 52, 35);
+        float r = 0.0012f + 0.0016f * h01(i, 53, 35);
+        if (dx * dx + dy * dy < r * r) ink = 1.0f;
+    }
+    float sc = segDist(u, v, 0.31f, 0.52f, 0.335f, 0.535f);
+    sc = std::min(sc, segDist(u, v, 0.335f, 0.535f, 0.32f, 0.55f));
+    if (sc < 0.0005f) ink = std::max(ink, 0.8f);
+    c = c * (1.0f - ink) + vec3(0.012f, 0.014f, 0.04f) * ink;
+
+    float rough = 0.34f + 0.05f * pore + 0.14f * patch + 0.08f * line + 0.10f * scratch + 0.05f * (fine - 0.5f);
+    float h = 0.55f - 0.45f * line - 0.14f * pore + 0.10f * (fine - 0.5f) + 0.1f * lines - 0.2f * scratch;
+    return {c, clampf(rough, 0.2f, 0.75f), clampf(h, 0.0f, 1.0f)};
 }
 vec4 beechAlbedo(float u, float v) {
     BeechSample b = beech(u, v);
@@ -118,6 +151,18 @@ void wbox(MeshBuilder& dst, vec3 mn, vec3 mx, float r, int grain = 0, const mat4
     ++gPart;
     regrain(t, 0, grain, h01(gPart, 7, 31), h01(gPart, 8, 32));
     if (xf) t.transform(*xf);
+    dst.append(t);
+}
+
+// Round wooden screw-cover plug (dowel end) on a face; axis 0 = x, 1 = y, 2 = z, sign = outward direction.
+void plug(MeshBuilder& dst, vec3 p, int axis, float sign, float r = 0.0065f) {
+    MeshBuilder t;
+    t.cylinder({0, 0, 0}, r, 0.0012f, 14);
+    mat4 M = axis == 1 ? translate(p) * (sign > 0 ? mat4::identity() : rotX(180)) :
+             axis == 0 ? translate(p) * rotZ(sign > 0 ? -90.0f : 90.0f) : translate(p) * rotX(sign > 0 ? 90.0f : -90.0f);
+    t.transform(M);
+    ++gPart;
+    regrain(t, 0, 1, h01(gPart, 17, 33), h01(gPart, 18, 34));
     dst.append(t);
 }
 
@@ -223,10 +268,10 @@ D3_MODEL(kids_desk, "Ergonomic beech children's desk with tilting split top, ped
     Material wm;
     wm.name = "kids_desk/beech";
     wm.albedo = vec3(1.0f);
-    wm.roughness = 0.4f;
-    wm.albedoTexture = m.texture("kids_desk/beech", beechAlbedo, beechHeight, 0.18f);
+    wm.roughness = 0.36f;
+    wm.albedoTexture = m.texture("kids_desk/beech", beechAlbedo, beechHeight, 0.095f);
     wm.normalTexture = wm.albedoTexture;
-    wm.uvScaleU = wm.uvScaleV = 1.0f / 0.6f;
+    wm.uvScaleU = wm.uvScaleV = 1.0f / 1.2f;
     uint32_t wood = m.material(wm);
 
     Material gm;
@@ -267,7 +312,12 @@ D3_MODEL(kids_desk, "Ergonomic beech children's desk with tilting split top, ped
         t.transform(tilt);
         W.append(t);
         MeshBuilder t2;
-        slab(t2, roundRect(0.15f, 0.60f, zb, zf, 0.025f, 0.03f, 0.085f, 0.06f), kT - th, kT, 0.009f, 3, 0.77f, 0.41f);
+        auto outline = roundRect(0.15f, 0.60f, zb, zf, 0.025f, 0.03f, 0.085f, 0.06f);
+        for (auto& q : outline) {     // the right top flares forwards into a rounded lobe
+            float k = clampf((q.x - 0.30f) / 0.25f, 0.0f, 1.0f);
+            q.y += 0.040f * k * k * (3 - 2 * k) * clampf((q.y - 0.05f) / (zf - 0.05f), 0.0f, 1.0f);
+        }
+        slab(t2, outline, kT - th, kT, 0.009f, 3, 0.77f, 0.41f);
         t2.transform(tilt);
         W.append(t2);
     }
@@ -275,15 +325,23 @@ D3_MODEL(kids_desk, "Ergonomic beech children's desk with tilting split top, ped
     {
         MeshBuilder t;
         t.roundedBox({-0.50f, kT, zf - 0.040f}, {0.02f, kT + 0.007f, zf - 0.010f}, 0.0025f, 2);
-        t.roundedBox({0.25f, kT, zf - 0.040f}, {0.52f, kT + 0.007f, zf - 0.010f}, 0.0025f, 2);
         t.transform(tilt);
         L.append(t);
+        MeshBuilder rr;   // right rail follows the flared front edge
+        rr.roundedBox({-0.135f, kT, -0.015f}, {0.135f, kT + 0.007f, 0.015f}, 0.0025f, 2);
+        rr.transform(tilt * translate({0.385f, 0.0f, zf - 0.002f}) * rotateY(-0.2f));
+        L.append(rr);
         MeshBuilder h;
-        for (float hx : {-0.38f, -0.10f, 0.33f, 0.45f}) {
+        for (float hx : {-0.38f, -0.10f}) {
             h.tube({{hx - 0.012f, kT + 0.0075f, zf - 0.025f}, {hx, kT + 0.0085f, zf - 0.025f}, {hx + 0.012f, kT + 0.0075f, zf - 0.025f}}, 0.0018f, 6);
         }
         h.transform(tilt);
         BK.append(h);
+        MeshBuilder h2;
+        for (float k : {-0.05f, 0.07f})
+            h2.tube({{k - 0.012f, kT + 0.0075f, 0.0f}, {k, kT + 0.0085f, 0.0f}, {k + 0.012f, kT + 0.0075f, 0.0f}}, 0.0018f, 6);
+        h2.transform(tilt * translate({0.385f, 0.0f, zf - 0.002f}) * rotateY(-0.2f));
+        BK.append(h2);
     }
     // tilt mechanism: hinge pins at the back, support rails, black angle brackets
     {
@@ -345,6 +403,7 @@ D3_MODEL(kids_desk, "Ergonomic beech children's desk with tilting split top, ped
         wbox(W, {x0, 0.600f, zFront - 0.022f}, {x1, 0.685f, zFront}, 0.005f, 0);
         wbox(W, {x0 + 0.012f, 0.610f, -0.02f}, {x1 - 0.012f, 0.672f, zFront - 0.02f}, 0.002f, 0);
         wbox(W, {x0 + 0.02f, 0.625f, zFront - 0.021f}, {x1 - 0.02f, 0.64f, zFront - 0.019f}, 0.001f, 0);
+        L.roundedBox({x0 + 0.010f, 0.652f, zFront}, {x1 - 0.010f, 0.680f, zFront + 0.009f}, 0.003f, 2);   // lime pull strip
     }
 
     // ---- right side panel and plinth ------------------------------------------------------
@@ -366,6 +425,41 @@ D3_MODEL(kids_desk, "Ergonomic beech children's desk with tilting split top, ped
         BK.append(c);
         // bolt heads
         for (float bz : {-0.16f, 0.18f}) ST.cylinder({lx, 0.690f, bz}, 0.007f, 0.006f, 10);
+    }
+
+    // ---- small details -------------------------------------------------------------------------
+    // screw-cover plugs on the visible sides
+    for (float py : {0.12f, 0.33f, 0.52f}) plug(W, {0.580f, py, 0.26f}, 0, 1.0f);
+    for (float py : {0.12f, 0.33f, 0.52f}) plug(W, {0.580f, py, -0.08f}, 0, 1.0f);
+    for (float pz : {-0.06f, 0.24f}) {
+        plug(W, {-0.04f, 0.50f, pz}, 0, -1.0f);
+        plug(W, {-0.04f, 0.10f, pz}, 0, -1.0f);
+    }
+    plug(W, {-0.600f, 0.80f, -0.25f}, 0, -1.0f);
+    plug(W, {0.600f, 0.80f, -0.25f}, 0, 1.0f);
+    // tilt-lock knob and ratchet plate under the left top
+    {
+        MeshBuilder k;
+        k.cylinder({0, 0, 0}, 0.013f, 0.012f, 16);
+        k.transform(translate({-0.46f, kT - 0.070f, 0.20f}) * rotX(90.0f));
+        BK.append(k);
+        MeshBuilder pl;
+        pl.roundedBox({-0.475f, kT - 0.092f, 0.05f}, {-0.468f, kT - 0.030f, 0.24f}, 0.002f, 2);
+        pl.transform(tilt);
+        BK.append(pl);
+        for (float bz : {0.07f, 0.22f}) {
+            MeshBuilder bt;
+            bt.cylinder({0, 0, 0}, 0.004f, 0.002f, 8);
+            bt.transform(tilt * translate({-0.4682f, kT - 0.05f, bz}) * rotZ(90.0f));
+            ST.append(bt);
+        }
+    }
+    // hinge knuckles at the back of both tops
+    for (float hx : {-0.50f, -0.20f, 0.22f, 0.50f}) {
+        MeshBuilder k;
+        k.roundedBox({hx - 0.025f, kT - 0.026f, zb - 0.002f}, {hx + 0.025f, kT - 0.006f, zb + 0.020f}, 0.003f, 2);
+        k.transform(tilt);
+        BK.append(k);
     }
 
     // ---- emit ------------------------------------------------------------------------------

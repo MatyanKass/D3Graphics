@@ -40,6 +40,18 @@ float tn(float u, float v, int px, int py, uint32_t s) {
     float a = at(xi, yi), b = at(xi + 1, yi), c = at(xi, yi + 1), d = at(xi + 1, yi + 1);
     return (a + (b - a) * fx) * (1 - fy) + (c + (d - c) * fx) * fy;
 }
+// Pseudo-text: characters as 3 x 5 bit patterns, words separated by gaps. a runs along the line,
+// fr = 0..1 inside the line band. Returns ink coverage 0 or 1 (mip-mapped to grey at a distance).
+float glyphInk(float a, float fr, int row, float cw, uint32_t seed, float density) {
+    float ca = a / cw;
+    int ci = int(std::floor(ca));
+    float cf = ca - ci;
+    float wordPhase = h01(ci / 5, row, seed + 3);                 // word of ~5 chars
+    if (h01(ci, row, seed) < 0.16f || (ci % 5 == 4 && wordPhase < 0.6f)) return 0.0f;   // space
+    int gx = std::min(2, int(cf * 3.0f)), gy = std::min(4, int(fr * 5.0f));
+    float bias = (gy == 2 || gy == 4) ? 0.12f : 0.0f;
+    return h01(ci * 3 + gx, row * 5 + gy, seed + 7) > (1.0f - density - bias) ? 1.0f : 0.0f;
+}
 vec3 mix3(vec3 a, vec3 b, float t) { return a * (1 - t) + b * t; }
 float frac(float x) { return x - std::floor(x); }
 
@@ -61,10 +73,13 @@ vec4 atlas(float u, float v) {
         if (a > 0.118f && a < 0.124f) c = mix3(c, srgb(222, 120, 120), 0.7f);
         bool written = row >= 2 && row <= 32 && h01(row, 1, 63) < 0.8f;
         float a0 = 0.15f + 0.03f * h01(row, 2, 63), a1 = a0 + 0.25f + 0.6f * h01(row, 3, 63);
-        float word = tn(a, float(row) / 40.0f, 18, 40, 64);
-        float ink = tn(u, v, 540, 900, 66);
-        if (written && a > a0 && a < a1 && word > 0.36f && fr > 0.14f && fr < 0.66f && ink > 0.52f)
-            c = mix3(c, srgb(60, 70, 140), 0.7f);
+        float fb = (fr - 0.10f) / 0.62f;
+        if (written && a > a0 && a < a1 && fb > 0.0f && fb < 1.0f && glyphInk(a - a0, fb, row, 0.0125f, 64, 0.5f) > 0.5f) {
+            float pressure = 0.55f + 0.3f * tn(u, v, 40, 60, 65);
+            c = mix3(c, srgb(52, 62, 150), pressure);
+        }
+        // faint fold lines and a coffee-free grubby corner
+        c = c * (1.0f - 0.06f * std::max(0.0f, tn(u, v, 5, 5, 66) - 0.62f));
     } else if (reg == 1) {
         c = srgb(246, 246, 242) * (0.95f + 0.08f * grain);
         rough = 0.42f;
@@ -87,10 +102,10 @@ vec4 atlas(float u, float v) {
         float rb = b * 78.0f, fr = frac(rb);
         int row = int(std::floor(rb));
         float lineEnd = (row % 9 == 8) ? 0.45f + 0.3f * h01(row, 8, 71) : 0.9f;
-        float word = tn(a, float(row) / 80.0f, 46, 80, 72);
-        if (a > 0.1f && a < lineEnd && b > 0.09f && b < 0.95f && fr > 0.18f && fr < 0.7f && word > 0.33f &&
-            !(a > 0.55f && a < 0.9f && b > 0.3f && b < 0.5f))
-            c = vec3(0.13f);
+        float fb = (fr - 0.16f) / 0.58f;
+        if (a > 0.1f && a < lineEnd && b > 0.09f && b < 0.95f && fb > 0.0f && fb < 1.0f &&
+            !(a > 0.55f && a < 0.9f && b > 0.3f && b < 0.5f) && glyphInk(a - 0.1f, fb, row, 0.0105f, 72, 0.52f) > 0.5f)
+            c = srgb(40, 40, 42) * (0.9f + 0.2f * tn(u, v, 200, 200, 73));
         if (b > 0.035f && b < 0.06f && a > 0.1f && a < 0.62f) c = vec3(0.09f);
         if (a > 0.55f && a < 0.9f && b > 0.3f && b < 0.5f)
             c = mix3(srgb(120, 150, 175), srgb(215, 190, 150), (b - 0.3f) / 0.2f) * (0.7f + 0.5f * tn(u, v, 40, 40, 73));
@@ -403,12 +418,30 @@ D3_MODEL(desk_clutter, "Notebooks, textbooks, papers, lamp, tablet, figurines an
                 return vec3(sx * Ls * 0.5f, R * t * std::sin(th), R * t * std::cos(th));
             });
         }
+        MeshBuilder rims;     // brass trim along the two long edges of the shade
+        for (float th : {-8.0f, 188.0f})
+            rims.tube({{-Ls * 0.5f, R * std::sin(th * kDegToRad), R * std::cos(th * kDegToRad)},
+                       {Ls * 0.5f, R * std::sin(th * kDegToRad), R * std::cos(th * kDegToRad)}}, 0.0016f, 5);
+        rims.tube({{0.0f, R * 0.30f, 0.0f}, {0.0f, -0.006f, 0.0f}}, 0.003f, 6);      // lamp holder under the shade
+        rims.transform(translate({0, 0.312f + 0.012f, 0.012f}) * rotX(8.0f));
+        put("brass", rims, M);
         MeshBuilder knobs;
         for (float sx : {-1.0f, 1.0f}) knobs.sphere({sx * (Ls * 0.5f + 0.012f), R * 0.55f, 0.0f}, 0.007f, 8, 6);
         mat4 Ms = M * translate({0, 0.312f + 0.012f, 0.012f}) * rotX(8.0f);
         knobs.transform(Ms);
         put("brass", knobs, mat4::identity());
         put("shade", sh, Ms);
+        // mains cord: leaves the base towards the back, squeezes between the tin and the tube,
+        // drops behind the shelf (4 mm from the wall) and ends in a small plug on the floor
+        MeshBuilder cord, plug;
+        const float Y = kShelfY, X = cx + 0.006f;
+        cord.tube({{X, Y + 0.022f, cz - 0.046f}, {X + 0.001f, Y + 0.0045f, cz - 0.074f}, {X + 0.002f, Y + 0.0022f, cz - 0.10f},
+                   {X + 0.002f, Y + 0.0022f, -0.338f}, {X + 0.002f, Y + 0.0010f, -0.350f}, {X + 0.002f, Y - 0.018f, -0.3545f},
+                   {X + 0.002f, Y - 0.30f, -0.3548f}, {X + 0.002f, -0.50f, -0.3552f}, {X + 0.003f, -0.745f, -0.3555f},
+                   {X + 0.004f, -0.7565f, -0.3490f}}, 0.0018f, 6);
+        plug.roundedBox({X - 0.009f, -0.7595f, -0.3490f}, {X + 0.017f, -0.7405f, -0.3200f}, 0.003f, 2);
+        put("black", cord, mat4::identity());
+        put("black", plug, mat4::identity());
     }
 
     // tablet on a small white box
@@ -598,15 +631,6 @@ D3_MODEL(desk_clutter, "Notebooks, textbooks, papers, lamp, tablet, figurines an
         lid.lathe({0, 0, 0}, {{0.0f, 0.1255f}, {0.0385f, 0.1255f}, {0.0392f, 0.130f}, {0.0386f, 0.134f}, {0.0392f, 0.138f}, {0.0386f, 0.142f},
                                 {0.037f, 0.1455f}, {0.0f, 0.1455f}}, 24, false, true);
         put("lid", lid, M);
-        // coins at the bottom of the jar
-        for (int i = 0; i < 16; ++i) {
-            float a = rng.range(0.0f, 6.28f), rr = rng.range(0.0f, 0.021f);
-            float yy = 0.004f + 0.0022f * (i % 6) + 0.003f * (i / 6);
-            MeshBuilder c;
-            c.cylinder({0, 0, 0}, rng.range(0.0085f, 0.0125f), 0.0018f, 12);
-            put(i % 3 == 0 ? "coin_bronze" : "coin_silver", c,
-                M * translate({rr * std::cos(a), yy, rr * std::sin(a)}) * rotX(rng.range(-25.0f, 25.0f)) * rotZ(rng.range(-25.0f, 25.0f)));
-        }
     }
     {
         float cx = 0.395f, cz = -0.065f;
@@ -631,6 +655,17 @@ D3_MODEL(desk_clutter, "Notebooks, textbooks, papers, lamp, tablet, figurines an
         put("black", lat, M);
     }
 
+    // small nasal-spray style bottle next to the figurine
+    {
+        float cx = -0.238f, cz = -0.300f;
+        float base = F.place(cx, cz, 0.0f, 0.028f, 0.028f, 0.075f);
+        mat4 M = frameAt(cx, cz, 0.6f, base);
+        MeshBuilder b, nz;
+        b.lathe({0, 0, 0}, {{0.0f, 0.0f}, {0.0125f, 0.0f}, {0.0135f, 0.004f}, {0.0135f, 0.050f}, {0.0105f, 0.058f}, {0.0065f, 0.062f}, {0.0065f, 0.066f}}, 16);
+        nz.lathe({0, 0, 0}, {{0.0f, 0.062f}, {0.0075f, 0.062f}, {0.0075f, 0.072f}, {0.0045f, 0.076f}, {0.0045f, 0.084f}, {0.0f, 0.085f}}, 12);
+        put("ceramic", b, M);
+        put("black", nz, M);
+    }
     // ================= LEFT TILTED TOP: the big pile of papers =========================================
     for (int i = 0; i < 18; ++i)
         addSheet(F, rng.range(-0.52f, -0.20f), rng.range(0.00f, 0.24f), rng.range(-38, 38), i % 4 == 0 ? 0.148f : 0.21f,
@@ -688,6 +723,25 @@ D3_MODEL(desk_clutter, "Notebooks, textbooks, papers, lamp, tablet, figurines an
         put("frog", w, frameAt(cx, cz, 0.2f, base));
     }
 
+    // loose pens and a pencil lying on the piles
+    {
+        struct LP { float x, z, yaw, len; const char* mat; };
+        LP lp[] = {{-0.30f, 0.20f, 50.0f, 0.145f, "penblue"}, {0.20f, 0.23f, -20.0f, 0.15f, "black"},
+                   {-0.02f, 0.14f, 75.0f, 0.17f, "penorange"}, {-0.47f, 0.02f, 12.0f, 0.14f, "black"}};
+        for (auto& q : lp) {
+            float base = F.place(q.x, q.z, q.yaw * kDegToRad, q.len, 0.011f, 0.011f);
+            mat4 M = frameAt(q.x, q.z, q.yaw * kDegToRad, base);
+            MeshBuilder pb, tip, cap;
+            pb.cylinder({0, 0, 0}, 0.0055f, q.len * 0.82f, 10);
+            cap.cylinder({0, q.len * 0.82f, 0}, 0.0062f, q.len * 0.18f, 10);
+            tip.cylinder({0, -0.012f, 0}, 0.0028f, 0.012f, 8);
+            mat4 T = M * translate({-q.len * 0.45f, 0.0055f, 0}) * rotZ(-90.0f);
+            put(q.mat, pb, T);
+            put("black", cap, T);
+            put("black", tip, T);
+        }
+    }
+
     // ---- materials & emit --------------------------------------------------------------------------------
     struct Def { const char* key; uint32_t mat; bool two; bool shadow; DrawKind kind; };
     std::vector<Def> defs;
@@ -705,7 +759,7 @@ D3_MODEL(desk_clutter, "Notebooks, textbooks, papers, lamp, tablet, figurines an
     reg("wire", mk("wire", srgb(26, 26, 28), 0.42f));
     reg("penblue", mk("penblue", srgb(40, 90, 200), 0.3f));
     reg("penorange", mk("penorange", srgb(238, 120, 30), 0.3f));
-    reg("brass", mk("brass", vec3(0.90f, 0.70f, 0.30f), 0.28f, 1.0f));
+    reg("brass", mk("brass", vec3(0.93f, 0.64f, 0.26f), 0.24f, 1.0f));
     reg("shade", mk("shade", vec3(0.006f, 0.15f, 0.045f), 0.07f), true);
     reg("tabcase", mk("tabcase", srgb(206, 226, 228), 0.35f));
     reg("tabscreen", mk("tabscreen", vec3(0.012f, 0.013f, 0.015f), 0.06f));
@@ -724,10 +778,9 @@ D3_MODEL(desk_clutter, "Notebooks, textbooks, papers, lamp, tablet, figurines an
     reg("tin", mk("tin", srgb(130, 34, 30), 0.3f));
     reg("black", mk("black", srgb(24, 24, 26), 0.45f));
     reg("lid", mk("lid", srgb(240, 168, 18), 0.38f));
-    reg("coin_silver", mk("coin_silver", vec3(0.58f), 0.3f, 1.0f));
-    reg("coin_bronze", mk("coin_bronze", vec3(0.85f, 0.52f, 0.32f), 0.35f, 1.0f));
     reg("bag", mk("bag", vec3(1.0f), 0.4f, 0.0f, bagT, 1.0f / 0.2f), true);
-    reg("jarglass", mk("jarglass", vec3(0.9f), 0.04f), false, false, DrawKind::Glass);
+    // The renderer shows thin glass panes as milky, so the jar is amber-tinted glossy glass with an opaque body.
+    reg("jarglass", mk("jarglass", srgb(196, 140, 52), 0.10f));
 
     for (auto& d : defs) {
         auto it = G.find(d.key);

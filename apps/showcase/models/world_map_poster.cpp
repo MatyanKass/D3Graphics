@@ -55,12 +55,12 @@ uint32_t regionOf(int gx, int gy) {
     const float cs = 0.075f;
     if (f01(gx, gy, 91) < 0.42f) return ihash(gx, gy, 5);   // small country of its own
     float fx = (gx + 0.5f) * cs, fy = (gy + 0.5f) * cs;
-    Vor c = voronoi(fx, fy, 0.20f, 33);
+    Vor c = voronoi(fx, fy, 0.165f, 33);
     return ihash(c.ix, c.iy, 17) | 1u;
 }
 
 // Land field in [0,1]: > kThr is land. (nx, ny) normalised map coordinates 0..1, ny down.
-constexpr float kThr = 0.46f;
+constexpr float kThr = 0.405f;
 float landField(float mx, float my) {
     float nx = mx / (PW - 0.06f), ny = my / (PH - 0.06f);
     // domain warp for ragged coastlines
@@ -74,7 +74,7 @@ float landField(float mx, float my) {
         {0.31f, 0.69f, 0.065f, 0.19f, 1.00f},  // southern west continent
         {0.50f, 0.28f, 0.07f, 0.09f, 0.95f},   // small western peninsula group
         {0.53f, 0.58f, 0.085f, 0.20f, 1.00f},  // southern middle continent
-        {0.70f, 0.27f, 0.27f, 0.19f, 1.00f},   // big eastern mass
+        {0.70f, 0.27f, 0.30f, 0.21f, 1.00f},   // big eastern mass
         {0.62f, 0.33f, 0.12f, 0.12f, 1.00f},
         {0.88f, 0.20f, 0.07f, 0.10f, 0.95f},
         {0.76f, 0.43f, 0.08f, 0.10f, 0.9f},
@@ -104,10 +104,10 @@ Img* buildImg() {
         img.col.assign(size_t(S) * S, vec4(0, 0, 0, 0.5f));
         img.h.assign(size_t(S) * S, 0.5f);
         const vec3 marginC = srgb(236, 238, 238), frameC = srgb(40, 85, 150);
-        const vec3 pal[] = {srgb(238, 168, 118), srgb(240, 214, 110), srgb(158, 202, 120), srgb(226, 150, 172),
-                            srgb(192, 162, 210), srgb(216, 190, 140), srgb(112, 186, 160), srgb(244, 190, 100)};
-        const float M = 0.016f;     // white margin
-        const float FR = 0.0035f;   // blue frame line
+        const vec3 pal[] = {srgb(240, 160, 110), srgb(242, 214, 104), srgb(150, 198, 112), srgb(228, 140, 168),
+                            srgb(190, 156, 212), srgb(216, 186, 134), srgb(108, 184, 152), srgb(246, 178, 92)};
+        const float M = 0.0105f;    // outer blue band + white keyline end here
+        const float FR = 0.0020f;   // thin blue keyline around the map area
         auto flagColor = [&](uint32_t h, int k) {
             const vec3 fc[] = {srgb(200, 40, 40), srgb(240, 240, 240), srgb(30, 70, 160), srgb(240, 200, 40),
                                srgb(40, 140, 70), srgb(20, 20, 30), srgb(240, 130, 30)};
@@ -122,8 +122,9 @@ Img* buildImg() {
                 float ex = std::min(mx, PW - mx), ey = std::min(my, PH - my);
                 float e = std::min(ex, ey);
                 if (e < M + FR) {
-                    float fr = sstep(M - px, M, e) * (1 - sstep(M + FR - px, M + FR, e));
-                    c = mix3(marginC, frameC, fr);
+                    float band = 1 - sstep(0.0065f - px, 0.0065f, e);           // outer blue band
+                    float line = sstep(M - px, M, e) * (1 - sstep(M + FR - px, M + FR, e));   // inner keyline
+                    c = mix3(marginC, frameC, std::max(band, line));
                     c = c * (0.97f + 0.05f * fbm2(mx * 40, my * 40, 3, 2));
                 } else {
                     float lx = mx - (M + FR), ly = my - (M + FR);  // map-local metres
@@ -133,10 +134,15 @@ Img* buildImg() {
                     // ocean
                     float depth = clampf((kThr - L) * 2.4f, 0.0f, 1.0f);
                     float sw = fbm2(lx * 9.0f, ly * 9.0f, 41, 4);
-                    vec3 shelf = srgb(150, 214, 238), mid = srgb(78, 168, 224), deep = srgb(38, 116, 196);
+                    vec3 shelf = srgb(156, 218, 240), mid = srgb(84, 172, 228), deep = srgb(30, 104, 192);
                     vec3 oc = mix3(shelf, mid, sstep(0.02f, 0.28f, depth));
                     oc = mix3(oc, deep, sstep(0.25f, 0.8f, depth));
                     oc = oc * (0.93f + 0.14f * sw);
+                    // pale swells / haze streaks and darker trenches, like printed bathymetry
+                    float haze = sstep(0.60f, 0.82f, fbm2(lx * 5.0f + 2.0f * sw, ly * 11.0f, 44, 4));
+                    oc = mix3(oc, srgb(206, 232, 246), haze * 0.38f * (1.0f - 0.5f * depth));
+                    float trench = 1 - sstep(0.0f, 0.02f, std::abs(fbm2(lx * 4.0f, ly * 4.0f, 45, 3) - 0.52f));
+                    oc = oc * (1.0f - 0.16f * trench * depth);
                     float ridge = std::abs(fbm2(lx * 3.0f, ly * 3.0f, 43, 3) - 0.5f);
                     oc = oc * (1.0f + 0.10f * (1 - sstep(0.0f, 0.05f, ridge)) * depth);
                     // land with countries
@@ -144,17 +150,38 @@ Img* buildImg() {
                     uint32_t r1 = regionOf(vo.ix, vo.iy), r2 = regionOf(vo.jx, vo.jy);
                     vec3 lc = pal[r1 % 8];
                     float lv = f01(int(r1 & 0xFFFF), 3, 4);
-                    lc = lc * (0.88f + 0.2f * lv);
+                    lc = lc * (0.95f + 0.2f * lv);
                     lc = lc * (0.92f + 0.12f * fbm2(lx * 30, ly * 30, 51, 3));
                     // altitude tint: darker green-brown in the interior of masses
                     float alt = clampf((L - kThr) * 3.0f, 0.0f, 1.0f);
                     float rel = fbm2(lx * 22.0f, ly * 22.0f, 61, 4);
-                    lc = mix3(lc, lc * vec3(0.78f, 0.72f, 0.6f), sstep(0.5f, 0.9f, rel * alt * 1.6f) * 0.7f);
+                    lc = mix3(lc, lc * vec3(0.78f, 0.72f, 0.6f), sstep(0.55f, 0.95f, rel * alt * 1.6f) * 0.35f);
+                    // hill shading (light from the upper left) on the relief field
+                    float relx = fbm2((lx + 0.003f) * 22.0f, (ly + 0.003f) * 22.0f, 61, 4);
+                    float shade = clampf((rel - relx) * 9.0f, -0.17f, 0.17f) * (0.4f + alt);
+                    lc = lc * (1.0f + shade);
+                    {   // printed inks are more saturated than the muddy shaded result
+                        float g = (lc.x + lc.y + lc.z) * (1.0f / 3.0f);
+                        lc = mix3(vec3(g, g, g), lc, 1.22f);
+                    }
+                    // minor (provincial) boundaries inside a country, fainter than the borders
+                    if (r1 == r2) {
+                        Vor v2 = voronoi(lx + 0.31f, ly + 0.17f, 0.032f, 83);
+                        float sub = 1 - sstep(0.0004f, 0.0012f, v2.d2 - v2.d1);
+                        lc = mix3(lc, lc * 0.62f, sub * 0.5f);
+                    }
+                    // text-like label dashes (no real lettering)
+                    {
+                        float dx = lx - (vo.p1.x - 0.010f), dy = ly - (vo.p1.y + 0.0065f);
+                        float len = 0.010f + 0.020f * f01(vo.ix, vo.iy, 78);
+                        if (f01(vo.ix, vo.iy, 79) < 0.62f && std::abs(dx) < len && std::abs(dy) < 0.0011f)
+                            lc = mix3(lc, srgb(62, 46, 52), 0.55f);
+                    }
                     // polar ice
                     float polar = sstep(0.855f, 0.875f, ly / ah);
                     lc = mix3(lc, srgb(240, 244, 246), polar);
-                    float border = (r1 != r2) ? (1 - sstep(0.0008f, 0.0022f, vo.d2 - vo.d1)) : 0.0f;
-                    lc = mix3(lc, srgb(110, 66, 84), border * 0.9f * (1 - polar));
+                    float border = (r1 != r2) ? (1 - sstep(0.0011f, 0.0030f, vo.d2 - vo.d1)) : 0.0f;
+                    lc = mix3(lc, srgb(96, 52, 72), border * 0.95f * (1 - polar));
                     // city dots
                     float dot = (f01(vo.ix, vo.iy, 77) < 0.55f) ? (1 - sstep(0.0011f, 0.0019f, vo.d1)) : 0.0f;
                     lc = mix3(lc, srgb(60, 30, 40), dot * land);
@@ -265,16 +292,24 @@ D3_MODEL(world_map_poster, "Laminated world map poster on the door wall", 1.90f,
         },
         0.5f);
     art.normalTexture = art.albedoTexture;
-    art.uvScaleU = 1.0f / PW;
-    art.uvScaleV = 1.0f / PH;
+    art.uvScaleU = 1.0f / (PW * 1.0012f);
+    art.uvScaleV = 1.0f / (PH * 1.0012f);
     uint32_t print = m.material(art);
 
     Material back; back.name = "world_map_poster/edge"; back.albedo = srgb(225, 228, 230); back.roughness = 0.3f;
     uint32_t edge = m.material(back);
 
-    // Printed face (laminate over paper), 1 mm thick sheet behind it.
+    // Printed face (laminate over paper): a very slightly wavy sheet (glued paper never lies perfectly
+    // flat), with the lower corners and the edges lifting a fraction of a millimetre.
     const float kLift = 0.0f;
-    m.b.quad({-PW / 2, -PH / 2 + kLift, 0.0001f}, {PW, 0, 0}, {0, PH, 0});
+    m.b.sheet(120, 80, [&](float s, float t) {
+        float x = -PW / 2 + PW * s, y = -PH / 2 + kLift + PH * t;
+        float w = 0.0007f * (fbm2(s * 7.0f, t * 5.0f, 201, 3) - 0.5f) * 2.0f
+                  + 0.0004f * std::sin(s * 31.0f + 2.0f * fbm2(s * 4.0f, t * 4.0f, 202, 2));
+        float e = std::min(std::min(s * PW, (1 - s) * PW), std::min(t * PH, (1 - t) * PH));
+        float lift = 0.0009f * (1.0f - sstep(0.0f, 0.05f, e)) * (fbm2(s * 20.0f, t * 20.0f, 203, 2));
+        return vec3(x, y, 0.0012f + w + lift);
+    });
     m.emit(print);
     m.b.box({-PW / 2, -PH / 2 + kLift, -0.001f}, {PW / 2, PH / 2 + kLift, 0.0f});
     m.emit(edge);
