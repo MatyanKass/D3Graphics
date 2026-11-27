@@ -1,4 +1,4 @@
-// White PVC double-glazed window filling the opening in the owner's room (2.20 x 1.50 m),
+// White PVC double-glazed window filling the opening (2.20 x 1.50 m),
 // laid out like photo 04: a tilt-and-turn sash on the left (hinges left, handle on its right
 // stile) and a wide fixed light on the right. Stepped frame profile, glazing beads, rubber
 // gaskets, welded mitre lines, screw caps, silicone seams, dust on the glazing ledges and a

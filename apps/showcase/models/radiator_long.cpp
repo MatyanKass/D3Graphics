@@ -1,11 +1,11 @@
-// Long white aluminium sectional radiator (owner's room, under the window): 13 sections of
+// Long white aluminium sectional radiator (under the window): 13 sections of
 // 80 mm, 580 mm tall, 80 mm deep. Flat front plates separated by dark slits, an open
 // lattice band with louvre slats under hooded half-cylinder caps (the top collector is cut
 // per section), angular tabs at the back, a thermostatic angle valve with a white ribbed
 // head and grey ring, a lock-shield return fitting, blind plugs and an air vent on the
 // other end.
 // The valve end is at -X: with the room's 180-degree turn it ends up at the outer (window
-// wall right-hand) end, as in the owner's photos.
+// wall right-hand) end, as is common.
 // Origin: bottom centre of the body (placed 12 cm above the floor; pipes reach y = -0.12).
 #include <algorithm>
 

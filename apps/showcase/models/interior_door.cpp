@@ -1,4 +1,4 @@
-// Closed interior door in the door wall (owner's room): dark wenge-laminate leaf
+// Closed interior door in the door wall: dark wenge-laminate leaf
 // 0.80 x 2.00 m in a 0.85 x 2.05 m opening, wooden box jambs lining the 0.20 m wall
 // thickness, flat casing (architrave) boards on the room side with a butted head piece,
 // three hinge knuckles on the left, a brushed stainless lever handle with a round rose on

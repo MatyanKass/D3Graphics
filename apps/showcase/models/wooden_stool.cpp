@@ -1,4 +1,4 @@
-// Small pine step stool (owner's room, by the wardrobe): 0.38 x 0.40 x 0.28 m,
+// Small pine step stool: 0.38 x 0.40 x 0.28 m,
 // slightly splayed legs, two stretchers, worn oiled finish. Reference model: shows the
 // conventions every model follows (see docs/MODELING.md).
 #include "model.h"

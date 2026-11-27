@@ -1,4 +1,4 @@
-// Deep white PVC window sill (owner's room): 2.60 m long, 0.38 m deep, 3 cm thick, front
+// Deep white PVC window sill: 2.60 m long, 0.38 m deep, 3 cm thick, front
 // edge rounded, end caps, rear lip, silicone bead where the window frame stands, drip lip
 // underneath. The sill is the owner's workbench: the surface texture carries hairline
 // scratches along the length, soldering-iron burns, dried glue, tape residue, cup rings and

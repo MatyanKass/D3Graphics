@@ -1,13 +1,15 @@
-// The showcase room: a replica of the owner's room (photos 2026-11-27), metres.
+// The showcase room: a lived-in bedroom with the shell (size, window, radiators, door) of
+// a real flat; all furniture and objects are original designs. Metres.
 // Room space: +X along the window wall, +Z towards the window (the window wall is
 // z = D), +Y up. The compass direction the window faces is a setting
 // (RenderSettings::windowFacingDeg); the renderer rotates the sun into room space.
 //
-// Layout (owner's room, approximate until measured):
-//   window wall  z = D : window + deep sill + two radiators, aquarium on the sill
-//   desk wall    x = W : chest of drawers (near the door wall), desk, ring light
-//   bed wall     x = 0 : bunk bed, wardrobe in the corner by the window wall
-//   door wall    z = 0 : door near the desk corner, world map, clothes rack
+// Layout:
+//   window wall  z = D : window + deep sill + two radiators, curtains, sill decor
+//   desk wall    x = W : bookshelf (near the door wall), desk + chair by the window
+//   bed wall     x = 0 : single bed (head towards the door wall), nightstand, wall art
+//   door wall    z = 0 : wardrobe, floor plant, door near the desk corner
+//   floor              : rug, knitted pouf
 // Furniture and objects are models (apps/showcase/models/*.cpp) placed by name;
 // a model that does not exist yet is simply skipped.
 #include <algorithm>
@@ -297,36 +299,30 @@ void buildRoom(Scene& sc, uint64_t seed) {
     // ---- Furniture and objects (models; missing ones are skipped) ----
     struct P { const char* name; mat4 xf; };
     const P items[] = {
-        // window wall
+        // window wall: architecture, curtains, a few things on the sill
         {"window_unit", trs({(WX0 + WX1) * 0.5f, WY0, D + 0.25f}, 180.0f)},
         {"window_sill", trs({(WX0 + WX1) * 0.5f, WY0 - 0.04f, D}, 180.0f)},
         {"radiator_long", trs({2.95f, 0.12f, D - 0.06f}, 180.0f)},
         {"radiator_short", trs({1.85f, 0.12f, D - 0.06f}, 180.0f)},
-        {"zebra_blind", trs({(WX0 + WX1) * 0.5f, WY1 + 0.20f, D - 0.06f}, 180.0f)},
-        {"aquarium", trs({1.70f, WY0 + 0.02f, D + 0.10f}, 180.0f)},
-        {"sill_clutter", trs({2.75f, WY0 + 0.02f, D + 0.08f}, 180.0f)},
-        {"bluetooth_speaker", trs({1.32f + 0.08f, WY0 + 0.02f, D - 0.05f}, 180.0f)},
-        // desk wall
-        {"chest_of_drawers", trs({W - 0.24f, 0, 0.75f}, -90.0f)},
-        {"kids_desk", trs({W - 0.36f, 0, 1.95f}, -90.0f)},
-        {"desk_clutter", trs({W - 0.36f, 0.76f, 1.95f}, -90.0f)},
-        {"bentwood_chair", trs({W - 1.05f, 0, 2.05f}, -110.0f)},
-        {"ring_light", trs({W - 0.55f, 0, D - 0.45f}, -135.0f)},
-        {"cardboard_boxes", trs({W - 0.30f, 0.80f, 0.70f}, -90.0f)},
-        // bed wall
-        {"bunk_bed", trs({0.47f, 0, 1.20f}, 90.0f)},
-        {"bunk_bedding", trs({0.47f, 0, 1.20f}, 90.0f)},
-        {"wardrobe", trs({0.31f, 0, D - 0.48f}, 90.0f)},
-        {"wooden_stool", trs({0.85f, 0, D - 0.18f}, 180.0f)},
-        {"pouf", trs({1.12f, 0, 2.52f}, 25.0f)},  // used to lie on the upper bunk
-        // door wall
+        {"curtains", trs({2.40f, 0, D - 0.17f}, 180.0f)},
+        {"sill_decor", trs({2.40f, WY0 - 0.01f, D + 0.10f}, 180.0f)},
+        // bed wall (x = 0): bed with its head towards the door wall, nightstand, art
+        {"bed_frame", trs({0.52f, 0, 1.95f}, 90.0f)},
+        {"bed_linen", trs({0.52f, 0, 1.95f}, 90.0f)},
+        {"nightstand", trs({0.26f, 0, 0.56f}, 90.0f)},
+        {"wall_art", trs({0.012f, 1.55f, 1.95f}, 90.0f)},
+        // door wall (z = 0): wardrobe, plant between wardrobe and door
         {"interior_door", trs({(DX0 + DX1) * 0.5f, 0, 0}, 0.0f)},
-        {"world_map_poster", trs({1.75f, 1.25f, 0.005f}, 0.0f)},
-        {"clothes_rack", trs({1.65f, 0, 0.42f}, 0.0f)},
-        {"valet_stand", trs({0.80f, 0, 0.30f}, 0.0f)},
+        {"wardrobe", trs({1.55f, 0, 0.30f}, 0.0f)},
+        {"floor_plant", trs({2.50f, 0, 0.32f}, 20.0f)},
+        // desk wall (x = W): bookshelf near the door, desk by the window
+        {"bookshelf", trs({W - 0.17f, 0, 1.30f}, -90.0f)},
+        {"desk", trs({W - 0.34f, 0, 2.45f}, -90.0f)},
+        {"desk_set", trs({W - 0.34f, 0.75f, 2.45f}, -90.0f)},
+        {"desk_chair", trs({W - 0.98f, 0, 2.38f}, 78.0f)},
         // floor
-        {"play_rug", trs({2.30f, 0, 1.55f}, 90.0f)},
-        {"floor_clutter", trs({1.40f, 0, 0.75f}, 0.0f)},
+        {"rug", trs({2.30f, 0, 1.75f}, 0.0f)},
+        {"knit_pouf", trs({3.55f, 0, 1.15f}, 15.0f)},
     };
     uint64_t s = 1;
     for (const P& p : items) placeModel(sc, p.name, p.xf, s++);

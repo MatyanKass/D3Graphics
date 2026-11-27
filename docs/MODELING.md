@@ -15,9 +15,11 @@ Reference: `apps/showcase/models/wooden_stool.cpp` (textured, bevelled, determin
    (y = 0) — for objects that sit on something else (sill items, desk items), y = 0 is
    the surface they stand on. The front faces **+Z**. Declared size in `D3_MODEL(id,
    summary, width_x, height_y, depth_z)` must match the real object.
-3. **Real proportions.** Measure from the photos using known sizes (door 2.0 m high,
-   laminate board 1.38 m x 0.19 m, radiator section 8 cm wide, A4 sheet 21 x 29.7 cm,
-   ceiling 2.65 m, sill at 0.86 m).
+3. **Real proportions, original designs.** Use real-world sizes (door 2.0 m high, ceiling
+   2.65 m, sill top at 0.85 m, desk top 0.75 m, seat 0.45 m, A4 21 x 29.7 cm, laminate
+   board 1.38 x 0.19 m). The room has the shell of a real flat, but every piece of
+   furniture and every object is designed by us: no replicas of anyone's belongings,
+   no brands, logos, real text or copied artwork.
 4. **No perfectly sharp edges.** Use `roundedBox` (r = 1–3 mm for small parts, 3–8 mm for
    furniture panels), `lathe` for turned/round parts, `tube` for rails, cables and bent
    metal, `sheet` for cloth, paper, blinds and anything soft (mark it two-sided:
@@ -91,6 +93,6 @@ The studio model stands at (4, 0, 4) with its front towards +X. `--cam x,y,z,yaw
 (degrees; yaw 0 looks along +Z, yaw -90 along -X, pitch negative looks down). Add
 `--time 20 --lamp 1` for an evening render, `--no-taa` to see raw shading.
 
-Look at every render. Compare with the room photos side by side: silhouette,
-proportions, colour, gloss, wear, clutter. Iterate until it reads as the real object at
-1 m and at 20 cm.
+Look at every render. Compare with how such an object really looks (silhouette,
+proportions, colour, gloss, wear) and check it in the room with `tools/roomview.sh`.
+Iterate until it reads as a photographed real object at 1 m and at 20 cm.

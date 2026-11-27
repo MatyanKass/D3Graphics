@@ -1,11 +1,11 @@
-// Short white aluminium sectional radiator (owner's room, under the window): 10 sections
+// Short white aluminium sectional radiator (under the window): 10 sections
 // of 80 mm, 580 mm tall, 80 mm deep. Same family as radiator_long: flat front plates with
 // dark slits, open louvre lattice under hooded half-cylinder caps, tabs at the back. A plain
 // manual angle valve with a white fluted hand wheel sits at the +X top end (supply riser to
 // the floor); the other end has a blind plug with an air vent on top and a brass
 // supply/return fitting with a lock-shield cap going to the floor at the bottom.
 // With the room's 180-degree turn the +X end is the outer (window wall left) end, as in the
-// owner's photos.
+// common practice.
 // Origin: bottom centre of the body (placed 12 cm above the floor; pipes reach y = -0.12).
 #include <algorithm>
 
