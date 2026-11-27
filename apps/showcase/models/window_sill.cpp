@@ -133,6 +133,14 @@ D3_MODEL(window_sill, "Deep white PVC window sill, 2.60 m", 2.60f, 0.040f, 0.38f
     m.b.roundedBox({-L + 0.02f, -0.006f, 0.066f}, {L - 0.02f, 0.006f, 0.092f}, 0.0025f, 2);
     m.b.roundedBox({-L + 0.02f, -0.008f, -0.17f}, {L - 0.02f, 0.002f, -0.158f}, 0.002f, 2);
     m.b.roundedBox({-L + 0.02f, -0.008f, -0.045f}, {L - 0.02f, 0.002f, -0.033f}, 0.002f, 2);
+    // The 2.6 m slab is not perfectly straight: it sags ~1.2 mm between the wall
+    // anchors and bows ~0.8 mm out at the middle of the nose.
+    for (auto& v : m.b.vertices) {
+        float t = v.px / L;
+        float bow = 1.0f - t * t;
+        v.py -= 0.0012f * bow * clampf((v.pz + 0.02f) / 0.12f, 0.0f, 1.0f);
+        if (v.pz > 0.0f) v.pz += 0.0008f * bow * (v.pz / zFront);
+    }
     m.emit(pvcM);
 
     // End caps (separate parts, slightly proud of the slab).
@@ -158,5 +166,59 @@ D3_MODEL(window_sill, "Deep white PVC window sill, 2.60 m", 2.60f, 0.040f, 0.38f
         bead.transform(translate({0, T, 0}) * scale(vec3(1.0f, 0.75f, 1.0f)) * translate({0, -T, 0}));
         m.b.append(bead);
     }
+    // Small details: screw cover caps on the end caps, sealant joints against the reveal
+    // walls and the wall plaster, the clip covering the slab joint under the frame, a
+    // peeled-off scrap of protective film left in a corner.
+    auto beadAlong = [&](vec3 a, vec3 b, float r, uint32_t seed) {
+        std::vector<vec3> p;
+        const int n = 18;
+        for (int i = 0; i <= n; ++i) {
+            float t = float(i) / n;
+            vec3 q = a + (b - a) * t;
+            q.y += 0.0004f * (noise2(t * 7.0f, 0.3f, seed) - 0.5f);
+            p.push_back(q);
+        }
+        MeshBuilder bd;
+        bd.tube(p, r, 7, true);
+        bd.transform(translate({0, T, 0}) * scale(vec3(1.0f, 0.7f, 1.0f)) * translate({0, -T, 0}));
+        m.b.append(bd);
+    };
+    for (int e = 0; e < 2; ++e) {
+        float sx = e ? 1.0f : -1.0f;
+        // reveal joint: sill meets the plastered reveal (opening at |x| = 1.10)
+        beadAlong({sx * 1.1015f, T + 0.0010f, -0.214f}, {sx * 1.1015f, T + 0.0010f, -0.002f}, 0.0022f, 81 + e);
+        // wall joint: the nose part beyond the opening meets the wall plane
+        beadAlong({sx * 1.103f, T + 0.0010f, 0.0012f}, {sx * (L - 0.006f), T + 0.0010f, 0.0012f}, 0.0020f, 83 + e);
+        // screw cover caps on the end caps (two per cap)
+        for (float z : {-0.10f, 0.04f}) {
+            MeshBuilder sc;
+            sc.lathe({0, 0, 0}, {{0.0f, 0.0f}, {0.0040f, 0.0f}, {0.0040f, 0.0005f}, {0.0032f, 0.0012f}, {0.0f, 0.0015f}}, 12, false, false);
+            sc.transform(translate({sx * (L + 0.003f), T * 0.5f, z}) * rotZ(-sx * 90.0f));
+            m.b.append(sc);
+        }
+    }
+    // joint cover clip on the front edge where two sill lengths were butted (left third)
+    m.b.roundedBox({-0.452f, T - 0.0012f, -0.200f}, {-0.448f, T + 0.0006f, zFront - 0.004f}, 0.0006f, 1);
     m.emit(capM);
+
+    Material film;   // blue protective film scrap, satin, slightly translucent
+    film.name = "window_sill/film";
+    film.albedo = srgb(118, 160, 196);
+    film.roughness = 0.45f;
+    film.transmission = 0.3f;
+    uint32_t filmM = m.material(film);
+    {
+        // a curled strip of film left in the right corner against the reveal
+        std::vector<vec3> pts;
+        for (int i = 0; i <= 10; ++i) {
+            float t = float(i) / 10.0f;
+            pts.push_back({1.090f - 0.060f * t, T + 0.0008f + 0.010f * t * t * t, -0.185f + 0.020f * t + 0.006f * std::sin(t * 3.0f)});
+        }
+        MeshBuilder f;
+        f.tube(pts, 0.0060f, 6, true);
+        f.transform(translate({0, T, 0}) * scale(vec3(1.0f, 0.12f, 1.0f)) * translate({0, -T, 0}));
+        m.b.append(f);
+        m.b.roundedBox({1.062f, T, -0.212f}, {1.099f, T + 0.0004f, -0.186f}, 0.0002f, 1);
+    }
+    m.emit(filmM, true);
 }

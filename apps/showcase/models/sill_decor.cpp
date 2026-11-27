@@ -384,7 +384,7 @@ D3_MODEL(sill_decor, "Sill things: echeveria, basil, framed print, candle in gla
         return m.material(mt);
     };
     uint32_t atlasM = texMat("sill_decor/atlas", atlasT, vec3(1.0f), 0.0f);
-    uint32_t basilM = texMat("sill_decor/basil", atlasT, vec3(1.0f), 0.45f);
+    uint32_t basilM = texMat("sill_decor/basil", atlasT, vec3(0.86f, 0.80f, 0.86f), 0.5f);
     uint32_t cupM = texMat("sill_decor/glaze-sage", atlasT, vec3(0.62f, 0.78f, 0.66f), 0.0f);
     uint32_t potM = texMat("sill_decor/glaze-cream", atlasT, vec3(0.98f, 0.92f, 0.80f), 0.0f);
     uint32_t earthM = texMat("sill_decor/earth", earthT, vec3(1.0f), 0.0f);
@@ -516,6 +516,13 @@ D3_MODEL(sill_decor, "Sill things: echeveria, basil, framed print, candle in gla
         roundedBoxUV(fr, {-W / 2, H - mw, -D}, {W / 2, H, 0.0f}, 0.0022f, 2, kOak);
         roundedBoxUV(fr, {-W / 2, mw + 0.0004f, -D}, {-W / 2 + mw, H - mw - 0.0004f, 0.0f}, 0.0022f, 2, kOak);
         roundedBoxUV(fr, {W / 2 - mw, mw + 0.0004f, -D}, {W / 2, H - mw - 0.0004f, 0.0f}, 0.0022f, 2, kOak);
+        // moulding profile: a raised rounded lip along the inner (sight) edge and a small
+        // step on the outer edge, so the frame is not four flat sticks
+        const float lw = 0.0045f, lh = 0.0028f;
+        roundedBoxUV(fr, {-W / 2 + mw - lw, mw - lw, -0.002f}, {W / 2 - mw + lw, mw, lh}, 0.0013f, 2, kOak);
+        roundedBoxUV(fr, {-W / 2 + mw - lw, H - mw, -0.002f}, {W / 2 - mw + lw, H - mw + lw, lh}, 0.0013f, 2, kOak);
+        roundedBoxUV(fr, {-W / 2 + mw - lw, mw, -0.002f}, {-W / 2 + mw, H - mw, lh}, 0.0013f, 2, kOak);
+        roundedBoxUV(fr, {W / 2 - mw, mw, -0.002f}, {W / 2 - mw + lw, H - mw, lh}, 0.0013f, 2, kOak);
         // mat board with a bevelled window: four strips with sloped inner edges
         const float zm = -0.0045f, mt = 0.0016f, ow = 0.112f, oh = 0.158f, oy = H * 0.5f + 0.006f;
         float ix0 = -W / 2 + mw - 0.004f, ix1 = W / 2 - mw + 0.004f, iy0 = mw - 0.004f, iy1 = H - mw + 0.004f;
@@ -587,16 +594,16 @@ D3_MODEL(sill_decor, "Sill things: echeveria, basil, framed print, candle in gla
     // =========== 5. Stack of three books ===========
     {
         MeshBuilder cloth, pages;
-        book(cloth, pages, 0, 0.240f, 0.165f, 0.028f, translate({0.45f, 0.0f, 0.015f}) * rotateY(0.04f));
-        book(cloth, pages, 1, 0.215f, 0.150f, 0.022f, translate({0.447f, 0.0285f, 0.020f}) * rotateY(-0.07f));
-        book(cloth, pages, 2, 0.190f, 0.128f, 0.019f, translate({0.455f, 0.0510f, 0.025f}) * rotateY(0.11f));
+        book(cloth, pages, 0, 0.240f, 0.165f, 0.028f, translate({0.45f, 0.0f, 0.015f}) * rotateY(0.04f) * rotX(0.25f));
+        book(cloth, pages, 1, 0.215f, 0.150f, 0.022f, translate({0.441f, 0.0290f, 0.022f}) * rotateY(-0.09f) * rotZ(-0.35f));
+        book(cloth, pages, 2, 0.190f, 0.128f, 0.019f, translate({0.462f, 0.0520f, 0.031f}) * rotateY(0.16f) * rotX(-0.45f));
         atlasB.append(cloth);
         atlasB.append(pages);
     }
 
     // =========== 6. Sage stoneware mug ===========
     {
-        const vec3 c(0.76f, 0.0f, 0.045f);
+        const vec3 c(0.76f, 0.0042f, 0.045f);  // stands on the cork coaster
         lathe(earthB, c, {{0.0f, 0.0016f}, {0.033f, 0.0016f}, {0.0345f, 0.0f}, {0.0365f, 0.0006f}, {0.0372f, 0.0050f}}, 40,
               kBuff, 0.10f, true, false);
         lathe(cupB, c, {{0.0372f, 0.0050f}, {0.0382f, 0.0090f}, {0.0405f, 0.0300f}, {0.0412f, 0.0600f}, {0.0404f, 0.0860f},
@@ -626,6 +633,124 @@ D3_MODEL(sill_decor, "Sill things: echeveria, basil, framed print, candle in gla
         m.b.append(b);
         m.emit(mat, twoSided, shadow, kind);
     };
+
+    // =========== 7. Small things of daily life ===========
+    uint32_t corkM = plainMat("sill_decor/cork", srgb(168, 128, 88), 0.85f);
+    uint32_t steelM = [&] {
+        Material mt;
+        mt.name = "sill_decor/steel";
+        mt.albedo = vec3(0.62f, 0.60f, 0.57f);
+        mt.metallic = 1.0f;
+        mt.roughness = 0.32f;
+        return m.material(mt);
+    }();
+    uint32_t brassM = [&] {
+        Material mt;
+        mt.name = "sill_decor/coin-brass";
+        mt.albedo = vec3(0.86f, 0.70f, 0.42f);
+        mt.metallic = 1.0f;
+        mt.roughness = 0.45f;
+        return m.material(mt);
+    }();
+    uint32_t kraftM = plainMat("sill_decor/kraft", srgb(176, 140, 98), 0.8f);
+    uint32_t fabricM = plainMat("sill_decor/fabric", srgb(120, 40, 48), 0.75f, 0.1f);
+    MeshBuilder corkB, steelB, brassB, kraftB, fabB;
+    {
+        // cork coaster under the mug (4 mm, bevelled edge, a little off-centre)
+        corkB.lathe({0.765f, 0.0f, 0.048f}, {{0.0f, 0.0f}, {0.0480f, 0.0f}, {0.0498f, 0.0012f}, {0.0498f, 0.0030f},
+                                             {0.0484f, 0.0042f}, {0.0f, 0.0042f}}, 40, false, false);
+        // teaspoon put down next to the coaster: oval bowl + tapering handle
+        {
+            MeshBuilder sp;
+            // dished bowl: thin shell with a real hollow, oval in plan
+            sp.lathe({0, 0, 0}, {{0.0f, 0.0f}, {0.0060f, 0.0004f}, {0.0110f, 0.0022f}, {0.0135f, 0.0046f}, {0.0128f, 0.0052f},
+                                 {0.0104f, 0.0034f}, {0.0055f, 0.0019f}, {0.0f, 0.0015f}}, 24, false, false);
+            sp.transform(scale(vec3(1.45f, 1.0f, 1.0f)));
+            MeshBuilder hd;
+            std::vector<vec3> hp;
+            for (int i = 0; i <= 10; ++i) {
+                float t = float(i) / 10.0f;
+                hp.push_back({0.018f + 0.105f * t, 0.0042f + 0.0050f * std::sin(t * 2.2f) * (1.0f - t) + 0.0016f * t, 0.0f});
+            }
+            hd.tube(hp, 0.0034f, 8, true);
+            hd.transform(translate({0.0f, 0.0040f, 0.0f}) * scale(vec3(1.0f, 0.38f, 1.0f)) * translate({0.0f, -0.0040f, 0.0f}));
+            sp.append(hd);
+            MeshBuilder tip;
+            tip.sphere({0.125f, 0.0026f, 0.0f}, 0.0042f, 8, 4);
+            tip.transform(translate({0.125f, 0.0026f, 0.0f}) * scale(vec3(1.4f, 0.55f, 1.0f)) * translate({-0.125f, -0.0026f, 0.0f}));
+            sp.append(tip);
+            sp.transform(translate({0.705f, 0.0f, 0.118f}) * rotateY(2.75f));
+            steelB.append(sp);
+        }
+        // two coins left in front of the books, one half over the other
+        auto coin = [&](vec3 p, float r, float tilt, float rotY) {
+            MeshBuilder cb;
+            cb.lathe({0, 0, 0}, {{0.0f, 0.0f}, {r - 0.0006f, 0.0f}, {r, 0.0005f}, {r, 0.0013f}, {r - 0.0006f, 0.0018f},
+                                 {r - 0.0012f, 0.0018f}, {r - 0.0013f, 0.0014f}, {0.0f, 0.0014f}}, 28, false, false);
+            cb.transform(translate(p) * rotateY(rotY) * rotX(tilt));
+            brassB.append(cb);
+        };
+        coin({0.585f, 0.0f, 0.085f}, 0.0118f, 0.0f, 0.3f);
+        coin({0.600f, 0.0011f, 0.092f}, 0.0101f, -5.5f, 1.1f);
+        // hair tie dropped by the books: soft fabric ring, slightly oval and twisted
+        {
+            std::vector<vec3> ring;
+            for (int i = 0; i <= 28; ++i) {
+                float a = float(i) / 28.0f * 2.0f * kPi;
+                float rr = 0.0135f * (1.0f + 0.08f * std::sin(a * 2.0f + 0.4f));
+                ring.push_back({0.31f + rr * std::cos(a), 0.0021f + 0.0009f * std::sin(a * 3.0f) * 0.5f + 0.0004f,
+                                0.085f + rr * 0.85f * std::sin(a)});
+            }
+            fabB.tube(ring, 0.0021f, 7, false);
+        }
+        // bookmark ribbon hanging out of the top book's head down onto the sill
+        fabB.tube({{0.378f, 0.0615f, 0.040f}, {0.366f, 0.0610f, 0.041f}, {0.359f, 0.052f, 0.043f}, {0.355f, 0.032f, 0.047f},
+                   {0.352f, 0.012f, 0.052f}, {0.349f, 0.0016f, 0.060f}, {0.340f, 0.0012f, 0.071f}, {0.333f, 0.0012f, 0.074f}},
+                  0.0011f, 5, true);
+        // matchbox beside the candle (plain kraft, dark striker strip) and a spent match
+        kraftB.roundedBox({0.150f, 0.0f, 0.054f}, {0.203f, 0.0145f, 0.090f}, 0.0012f, 2);
+        kraftB.roundedBox({0.156f, 0.0145f, 0.056f}, {0.197f, 0.0152f, 0.088f}, 0.0004f, 1);  // drawer lip line
+        wickB.roundedBox({0.2026f, 0.0035f, 0.058f}, {0.2034f, 0.0110f, 0.086f}, 0.0003f, 1);  // striker on the end
+        kraftB.tube({{0.160f, 0.0012f, 0.104f}, {0.199f, 0.0012f, 0.116f}}, 0.0011f, 5, true);  // match stick
+        wickB.sphere({0.157f, 0.0014f, 0.103f}, 0.0019f, 8, 5);                                // charred head
+        // folded paper note leaning on the frame foot (a little tent of two leaves)
+        {
+            MeshBuilder n;
+            n.roundedBox({-0.040f, 0.0f, -0.0003f}, {0.040f, 0.052f, 0.0003f}, 0.0002f, 1);
+            n.transform(rotX(-14.0f));
+            MeshBuilder n2;
+            n2.roundedBox({-0.040f, 0.0f, -0.0003f}, {0.040f, 0.052f, 0.0003f}, 0.0002f, 1);
+            n2.transform(rotX(16.0f));
+            n.append(n2);
+            n.transform(translate({-0.065f, 0.0f, 0.045f}) * rotateY(-0.25f));
+            matB.append(n);
+        }
+        // a fallen basil leaf on the sill in front of the pot
+        basilLeaf(basilB, 0.040f, 0.05f, 0.1f, translate({-0.53f, 0.0016f, 0.075f}) * rotateY(0.9f) * rotZ(-4.0f));
+        // crumbs of soil spilt when watering
+        const vec2 soilUV = at(kSoil, 0.55f, 0.45f);
+        for (int i = 0; i < 9; ++i) {
+            float rr = m.rng.range(0.0009f, 0.0022f);
+            uint32_t s0 = uint32_t(earthB.vertices.size());
+            earthB.sphere({-0.55f + m.rng.range(-0.035f, 0.045f), rr * 0.5f, 0.052f + m.rng.range(0.0f, 0.03f)}, rr, 6, 4);
+            constUV(earthB, s0, soilUV);
+        }
+        // sawtooth hanger and two felt pads on the back of the frame
+        {
+            const float lean = 6.0f, D = 0.020f, H = 0.240f;
+            MeshBuilder h;
+            h.roundedBox({-0.016f, H - 0.034f, -D - 0.0008f}, {0.016f, H - 0.026f, -D + 0.0002f}, 0.0005f, 1);
+            h.transform(translate({-0.21f, D * std::sin(lean * kDegToRad), -0.074f}) * rotateY(0.035f) * rotX(-lean));
+            steelB.append(h);
+        }
+        // wax drips / soot ring on the candle glass rim
+        wickB.tube({{0.0632f, 0.0882f, 0.034f}, {0.0640f, 0.0886f, 0.040f}, {0.0650f, 0.0889f, 0.046f}}, 0.0004f, 4, true);
+    }
+    emitB(corkB, corkM);
+    emitB(steelB, steelM);
+    emitB(brassB, brassM);
+    emitB(kraftB, kraftM);
+    emitB(fabB, fabricM);
     emitB(atlasB, atlasM);
     emitB(basilB, basilM, true);
     emitB(cupB, cupM);

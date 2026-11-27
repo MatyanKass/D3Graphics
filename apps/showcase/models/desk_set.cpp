@@ -270,7 +270,14 @@ Tex bookCloth(float lx, float ly) {
     float s1 = fbm2(lx * 6.0f, ly * 60.0f, 731u, 2);
     float s2 = fbm2(lx * 45.0f, ly * 5.0f, 732u, 2);
     float big = fbm2(lx * 3.0f, ly * 3.0f, 733u, 3);
-    vec3 c = vec3(0.150f, 0.022f, 0.026f) * (0.84f + 0.14f * s1 + 0.10f * s2 + 0.12f * big);
+    // plain weave, ~1.9 mm thread pitch (cover ~150 x 214 mm), slubbed weft
+    float wx = lx * 80.0f, wy = ly * 112.0f;  // coarse buckram, >= 3 texels per thread
+    float cxw = wx - std::floor(wx) - 0.5f, cyw = wy - std::floor(wy) - 0.5f;
+    bool over = ((int(std::floor(wx)) + int(std::floor(wy))) & 1) != 0;
+    float warp = 1.0f - 4.0f * cxw * cxw, weft = 1.0f - 4.0f * cyw * cyw;
+    float weave = over ? warp : weft;
+    float slub = sstep(0.62f, 0.85f, fbm2(lx * 4.0f, ly * 300.0f, 735u, 2));
+    vec3 c = vec3(0.150f, 0.022f, 0.026f) * (0.80f + 0.14f * s1 + 0.08f * s2 + 0.12f * big + 0.10f * weave + 0.10f * slub);
     float dx = std::fmin(lx, 1.0f - lx) * 152.0f, dy = std::fmin(ly, 1.0f - ly) * 214.0f;
     float edge = 1.0f - sstep(0.4f, 3.5f, std::fmin(dx, dy));
     float corner = 1.0f - sstep(2.0f, 14.0f, std::sqrt(dx * dx + dy * dy));
@@ -280,19 +287,53 @@ Tex bookCloth(float lx, float ly) {
     Tex t;
     t.c = c;
     t.rough = 0.80f + 0.08f * wear;
-    t.h = 0.5f + 0.35f * (s1 - 0.5f) + 0.3f * (s2 - 0.5f);
+    t.h = 0.5f + 0.15f * (s1 - 0.5f) + 0.1f * (s2 - 0.5f) + 0.25f * (weave - 0.5f) * (1.0f - 0.6f * wear) + 0.1f * slub;
     return t;
 }
 
-// Grey wool felt, tileable within its region (the mat repeats it every 10 cm).
+// Grey wool felt, tileable within its region (the mat repeats it every 10 cm):
+// heathered fibres (short strokes of lighter / darker wool at random angles, 0.2-0.6 mm
+// thick, 2-5 mm long), cloudy density mottling at 1-3 cm and small pills.
 Tex felt(float lx, float ly) {
     float n = fbm2(lx * 12.0f, ly * 12.0f, 741u, 3, 12);
     float n2 = fbm2(lx * 48.0f, ly * 48.0f, 742u, 2, 48);
-    float big = fbm2(lx * 3.0f, ly * 3.0f, 743u, 2, 3);
+    float big = fbm2(lx * 4.0f, ly * 4.0f, 743u, 3, 4);
+    const int G = 20;  // fibre cells per tile (5 mm; atlas texel ~0.4 mm)
+    float gx = lx * G, gy = ly * G;
+    int ix = int(std::floor(gx)), iy = int(std::floor(gy));
+    float fl = 0.0f, fd = 0.0f, pill = 0.0f;
+    for (int dy = -1; dy <= 1; ++dy)
+        for (int dx = -1; dx <= 1; ++dx) {
+            int cx = wrapi(ix + dx, G), cy = wrapi(iy + dy, G);
+            float ox = float(ix + dx), oy = float(iy + dy);
+            for (int k = 0; k < 3; ++k) {
+                int kk = cx * 3 + k;
+                float px = ox + h01(kk, cy, 744u), py = oy + h01(kk, cy, 745u);
+                float a = h01(kk, cy, 746u) * PI;
+                float L = 0.5f + 0.7f * h01(kk, cy, 747u);
+                float ca = std::cos(a), sa = std::sin(a);
+                float rx = gx - px, ry = gy - py;
+                float along = rx * ca + ry * sa, across = -rx * sa + ry * ca;
+                float w = 0.16f + 0.08f * h01(kk, cy, 748u);
+                float s = (1.0f - sstep(w * 0.5f, w, std::fabs(across))) * (1.0f - sstep(L * 0.7f, L, std::fabs(along)));
+                float tone = h01(kk, cy, 749u);
+                if (tone < 0.35f) fl = std::fmax(fl, s);
+                else if (tone > 0.75f) fd = std::fmax(fd, s);
+            }
+            if (h01(cx, cy, 750u) < 0.05f) {
+                float px = ox + 0.5f, py = oy + 0.5f;
+                float d = std::sqrt((gx - px) * (gx - px) + (gy - py) * (gy - py));
+                pill = std::fmax(pill, 1.0f - sstep(0.18f, 0.32f, d));
+            }
+        }
+    vec3 c = vec3(0.060f, 0.061f, 0.065f) * (0.84f + 0.14f * n + 0.08f * n2 + 0.16f * (big - 0.5f));
+    c = mix3(c, vec3(0.082f, 0.081f, 0.082f), 0.30f * fl);
+    c = mix3(c, vec3(0.044f, 0.045f, 0.048f), 0.30f * fd);
+    c = mix3(c, vec3(0.078f, 0.077f, 0.078f), 0.4f * pill);
     Tex t;
-    t.c = vec3(0.058f, 0.059f, 0.063f) * (0.80f + 0.22f * n + 0.16f * n2 + 0.12f * big);
-    t.rough = 0.93f + 0.05f * n2;
-    t.h = 0.5f + 0.22f * (n2 - 0.5f) + 0.12f * (n - 0.5f);
+    t.c = c;
+    t.rough = 0.90f + 0.05f * n2 + 0.04f * pill;
+    t.h = 0.5f + 0.10f * (n2 - 0.5f) + 0.10f * (n - 0.5f) + 0.05f * (fl + fd) + 0.2f * pill;
     return t;
 }
 
@@ -330,8 +371,12 @@ Tex alu(float lx, float ly) {
         float cx = 0.15f + 0.7f * h01(i, 1, 763u), cy = 0.62f + 0.33f * h01(i, 2, 763u);
         smudge = std::fmax(smudge, ell(cx, cy, 0.025f + 0.02f * h01(i, 3, 763u), 0.035f) * (0.5f + 0.5f * fine));
     }
-    rough -= 0.05f * palm + 0.04f * smudge;
-    c = c * (1.0f - 0.03f * palm);
+    // fine dust settled along the far edge (under the screen) and a lid-contact line
+    float dust = sstep(0.25f, 0.0f, ly) * sstep(0.45f, 0.75f, fbm2(lx * 70.0f, ly * 70.0f, 764u, 2));
+    float contact = 1.0f - sstep(0.004f, 0.012f, std::fabs(ly - 0.035f));
+    rough += 0.10f * dust - 0.06f * contact;
+    rough -= 0.09f * palm + 0.10f * smudge;
+    c = mix3(c * (1.0f - 0.04f * palm), vec3(0.55f, 0.54f, 0.52f), 0.25f * dust);
     Tex t;
     t.c = c;
     t.rough = rough;
@@ -937,12 +982,12 @@ D3_MODEL(desk_set, "Things on the work desk: task lamp, laptop, notebook, papers
         mt.transmission = transmission;
         return m.material(mt);
     };
-    const uint32_t mPaper = mk("desk_set/paper", vec3(1.0f), 0.85f, 0.0f, texA, 0.3f);
+    const uint32_t mPaper = mk("desk_set/paper", vec3(0.97f, 0.95f, 0.91f), 0.85f, 0.0f, texA, 0.3f);
     const uint32_t mCloth = mk("desk_set/book-cloth", vec3(1.0f), 0.8f, 0.0f, texA);
-    const uint32_t mFelt = mk("desk_set/felt", vec3(1.0f), 0.95f, 0.0f, texA);
+    const uint32_t mFelt = mk("desk_set/felt", vec3(1.10f, 1.0f, 0.86f), 0.95f, 0.0f, texA);
     const uint32_t mAlu = mk("desk_set/aluminium", vec3(1.0f), 0.36f, 1.0f, texA);
-    const uint32_t mGlaze = mk("desk_set/glaze", vec3(1.0f), 0.1f, 0.0f, texB);
-    const uint32_t mTerra = mk("desk_set/terracotta", vec3(1.0f), 0.88f, 0.0f, texB);
+    const uint32_t mGlaze = mk("desk_set/glaze", vec3(1.0f, 0.90f, 0.84f), 0.1f, 0.0f, texB);
+    const uint32_t mTerra = mk("desk_set/terracotta", vec3(0.86f, 0.93f, 1.0f), 0.88f, 0.0f, texB);
     const uint32_t mLeaf = mk("desk_set/leaf", vec3(1.0f), 0.55f, 0.0f, texB, 0.12f);
     const uint32_t mWood = mk("desk_set/pencil-wood", vec3(1.0f), 0.6f, 0.0f, texB);
     const uint32_t mGravel = mk("desk_set/gravel", vec3(1.0f), 0.8f, 0.0f, texB);
@@ -988,7 +1033,7 @@ D3_MODEL(desk_set, "Things on the work desk: task lamp, laptop, notebook, papers
     const mat4 lapXf = d3::translate({LX, MAT_T, LZ}) * rotYd(1.5f);
     const float hx = 0.152f, hz = 0.1075f, feet = 0.0012f, yd = feet + 0.0125f;
     {
-        slab(t, hx, hz, feet, yd, 0.009f, 0.0035f, 0.0012f, 6, [&](int part, vec3 p, float) {
+        slab(t, hx, hz, feet, yd, 0.009f, 0.0058f, 0.0016f, 6, [&](int part, vec3 p, float) {
             if (part == 1) return rAlu.at((p.x + hx) / (2 * hx), (p.z + hz) / (2 * hz));
             return rAlu.at(0.5f, 0.04f);
         });
@@ -1120,18 +1165,27 @@ D3_MODEL(desk_set, "Things on the work desk: task lamp, laptop, notebook, papers
             return BT + T * (1.0f - std::exp(-d / 0.011f)) * (1.0f - 0.25f * sstep(0.136f, 0.1485f, d)) + 0.0011f * std::sin(PI * d / 0.1485f);
         };
         const float Tl = 0.0052f, Tr = 0.0060f, zH = 0.1045f, dMax = 0.1485f;
+        // pages are never flat: a soft wave along the spine axis, the fore edge
+        // springing up at one corner (right page head, left page tail)
+        auto yPg = [&](float d, float T, float zz, int side) {
+            float w = 0.00045f * std::sin(zz * 31.0f + side * 1.3f) * sstep(0.02f, 0.12f, d);
+            float cz = side > 0 ? sstep(0.02f, zH, -zz) : sstep(0.04f, zH, zz);
+            float corner = (side > 0 ? 0.0062f : 0.0026f) * std::pow(sstep(0.07f, dMax, d), 2.0f) * cz * cz;
+            return yTop(d, T) + w + corner;
+        };
         for (int side = -1; side <= 1; side += 2) {
             float T = side < 0 ? Tl : Tr;
-            const int NU = 22, NV = 6;
+            const int NU = 22, NV = 14;
             std::vector<float> ds;
             for (int i = 0; i <= NU; ++i) ds.push_back(0.0015f + (dMax - 0.0015f) * std::pow(float(i) / NU, 1.6f));
             uint32_t base = uint32_t(t.vertices.size());
             for (int j = 0; j <= NV; ++j)
                 for (int i = 0; i <= NU; ++i) {
                     float d = ds[size_t(i)], zz = -zH + 2 * zH * float(j) / NV;
-                    float dy = (yTop(d + 0.0005f, T) - yTop(d - 0.0005f, T)) / 0.001f;
-                    vec3 n = normalize(vec3(-side * dy, 1.0f, 0));
-                    vtx(t, {side * d, yTop(d, T), zz}, n, rBook.at(0.5f + side * d / 0.296f, (zz + 0.105f) / 0.21f));
+                    float dy = (yPg(d + 0.0005f, T, zz, side) - yPg(d - 0.0005f, T, zz, side)) / 0.001f;
+                    float dz = (yPg(d, T, zz + 0.0005f, side) - yPg(d, T, zz - 0.0005f, side)) / 0.001f;
+                    vec3 n = normalize(vec3(-side * dy, 1.0f, -dz));
+                    vtx(t, {side * d, yPg(d, T, zz, side), zz}, n, rBook.at(0.5f + side * d / 0.296f, (zz + 0.105f) / 0.21f));
                 }
             uint32_t W = NU + 1;
             for (uint32_t j = 0; j < uint32_t(NV); ++j)
@@ -1141,10 +1195,11 @@ D3_MODEL(desk_set, "Things on the work desk: task lamp, laptop, notebook, papers
                 }
             // fore edge
             base = uint32_t(t.vertices.size());
-            float yt = yTop(dMax, T);
             for (int j = 0; j <= NV; ++j) {
                 float zz = -zH + 2 * zH * float(j) / NV;
-                vtx(t, {side * dMax, BT, zz}, {float(side), 0, 0}, rEdge.at((zz + zH) / (2 * zH), 0.0f));
+                float yt = yPg(dMax, T, zz, side);
+                // fore edge fans out slightly towards the top pages
+                vtx(t, {side * (dMax - 0.0012f), BT, zz}, {float(side), 0, 0}, rEdge.at((zz + zH) / (2 * zH), 0.0f));
                 vtx(t, {side * dMax, yt, zz}, {float(side), 0, 0}, rEdge.at((zz + zH) / (2 * zH), 1.0f));
             }
             for (uint32_t j = 0; j < uint32_t(NV); ++j) quadIdx(t, base + 2 * j, base + 2 * j + 1, base + 2 * j + 3, base + 2 * j + 2);
@@ -1154,7 +1209,8 @@ D3_MODEL(desk_set, "Things on the work desk: task lamp, laptop, notebook, papers
                 for (int i = 0; i <= NU; ++i) {
                     float d = ds[size_t(i)];
                     vtx(t, {side * d, BT, e * zH}, {0, 0, float(e)}, rEdge.at(d / dMax, 0.0f));
-                    vtx(t, {side * d, yTop(d, T), e * zH}, {0, 0, float(e)}, rEdge.at(d / dMax, (yTop(d, T) - BT) / T));
+                    float yy = yPg(d, T, e * zH, side);
+                    vtx(t, {side * d, yy, e * zH}, {0, 0, float(e)}, rEdge.at(d / dMax, std::fmin(1.0f, (yy - BT) / T)));
                 }
                 for (uint32_t i = 0; i < uint32_t(NU); ++i) quadIdx(t, base + 2 * i, base + 2 * i + 1, base + 2 * i + 3, base + 2 * i + 2);
             }
@@ -1168,7 +1224,7 @@ D3_MODEL(desk_set, "Things on the work desk: task lamp, laptop, notebook, papers
             for (int k = 0; k <= 20; ++k) {
                 float s = -half + 2 * half * float(k) / 20.0f;
                 float d = px + s * std::cos(ang * kDegToRad);
-                yMax = std::fmax(yMax, yTop(d, Tr));
+                yMax = std::fmax(yMax, yPg(d, Tr, pz + s * std::sin(ang * kDegToRad), 1));
             }
             MeshBuilder body, chrome;
             pen(body, chrome);
@@ -1218,7 +1274,7 @@ D3_MODEL(desk_set, "Things on the work desk: task lamp, laptop, notebook, papers
             bool flip;
         };
         const Sh sh[3] = {{-0.468f, 0.112f, 6.0f, true}, {-0.492f, 0.094f, -7.0f, false}, {-0.466f, 0.104f, -14.0f, false}};
-        auto H = [](float x, float z) { return 0.00025f + 0.0009f * fbm2(x * 7.0f + 3.0f, z * 7.0f + 5.0f, 905u, 2); };
+        auto H = [](float x, float z) { return 0.00025f + 0.0014f * fbm2(x * 6.0f + 3.0f, z * 6.0f + 5.0f, 905u, 3); };
         for (int k = 0; k < 3; ++k) {
             const Sh& s = sh[k];
             float c = std::cos(s.yaw * kDegToRad), sn = std::sin(s.yaw * kDegToRad);
@@ -1232,6 +1288,7 @@ D3_MODEL(desk_set, "Things on the work desk: task lamp, laptop, notebook, papers
                     float cu = std::fmax(0.0f, (u + v - 1.32f) / 0.68f);
                     y += 0.009f * std::pow(cu, 2.4f) + 0.0012f * sstep(0.88f, 1.0f, v);
                 }
+                if (k == 0) y += 0.0022f * std::pow(sstep(0.75f, 1.0f, u) * sstep(0.0f, 0.25f, 1.0f - v), 1.4f);  // corner lifted off the desk
                 if (k == 1) y += 0.0015f * std::pow(sstep(0.80f, 1.0f, 1.0f - u) * sstep(0.7f, 1.0f, v), 1.5f);
                 return vec3(X, y, Z);
             });
@@ -1552,6 +1609,121 @@ D3_MODEL(desk_set, "Things on the work desk: task lamp, laptop, notebook, papers
         c.push_back({-0.579f, -0.120f, -0.3318f});
         t.tube(catmull(c, 0.016f), cr, 6);
         put(gCable, t, mat4::identity());
+    }
+
+    // ---- small life details: things used and put down ----
+    {
+        // two coins on the mat, one partly over the other
+        const float coinR[2] = {0.0115f, 0.0095f}, coinT[2] = {0.0019f, 0.0017f};
+        const vec3 coinP[2] = {{0.468f, MAT_T, -0.085f}, {0.482f, MAT_T + 0.0002f, -0.070f}};
+        for (int k = 0; k < 2; ++k) {
+            float r = coinR[k], h = coinT[k];
+            t.lathe({0, 0, 0}, {{0.0f, 0.0f}, {r - 0.0004f, 0.0f}, {r, 0.0004f}, {r, h - 0.0004f}, {r - 0.0004f, h}, {r - 0.0010f, h},
+                                {r - 0.0012f, h - 0.0002f}, {0.0f, h - 0.0002f}}, 28, false, false);
+            mat4 xf = d3::translate(coinP[k]) * rotYd(37.0f * float(k));
+            if (k == 1) xf = xf * rotZ(4.0f);
+            put(gBrass, t, xf);
+        }
+        // hair tie: a loose, slightly squashed elastic loop
+        {
+            std::vector<vec3> p;
+            for (int i = 0; i <= 40; ++i) {
+                float a = float(i) / 40.0f * 6.2831853f;
+                float r = 0.0165f * (1.0f + 0.12f * std::sin(2.0f * a + 0.7f));
+                p.push_back({r * std::cos(a) * 1.15f, 0.0021f + 0.0007f * std::sin(3.0f * a), r * std::sin(a) * 0.85f});
+            }
+            p.back() = p.front();
+            t.tube(p, 0.0021f, 8, false);
+            put(gMatte, t, d3::translate({0.255f, MAT_T, -0.090f}) * rotYd(20.0f));
+        }
+        // eraser, worn round at one end
+        {
+            t.roundedBox({-0.020f, 0.0f, -0.0085f}, {0.020f, 0.010f, 0.0085f}, 0.0022f, 2);
+            for (auto& v : t.vertices)
+                if (v.px > 0.012f) v.py = std::fmin(v.py, 0.010f - 0.25f * (v.px - 0.012f) * (v.px - 0.012f) / 0.004f);
+            put(gPenWhite, t, d3::translate({0.215f, MAT_T, -0.045f}) * rotYd(-28.0f));
+        }
+        // paper clip on the corner of the sticky note side
+        {
+            std::vector<vec3> p = {{0.000f, 0, 0.000f},   {0.026f, 0, 0.000f},  {0.030f, 0, 0.0035f}, {0.026f, 0, 0.007f},
+                                   {0.004f, 0, 0.007f},   {0.0005f, 0, 0.0045f}, {0.004f, 0, 0.0020f}, {0.022f, 0, 0.0020f},
+                                   {0.0245f, 0, 0.0040f}, {0.022f, 0, 0.0055f},  {0.010f, 0, 0.0055f}};
+            t.tube(catmull(p, 0.0015f), 0.00045f, 6);
+            put(gSteel, t, d3::translate({-0.010f, MAT_T + 0.00045f, 0.205f}) * rotYd(65.0f));
+        }
+        // binder clip holding the top edge of the printouts
+        {
+            const vec3 bc = {-0.478f, 0.0012f, -0.046f};
+            const mat4 xf = d3::translate(bc) * rotYd(-4.0f);
+            // jaws: a triangular-section black steel body
+            t.roundedBox({-0.016f, -0.0004f, -0.0010f}, {0.016f, 0.0004f, 0.0120f}, 0.0003f, 1);
+            MeshBuilder top;
+            top.roundedBox({-0.016f, -0.0004f, -0.0010f}, {0.016f, 0.0004f, 0.0120f}, 0.0003f, 1);
+            top.transform(d3::translate({0, 0.0012f, 0}) * rotX(-24.0f));
+            t.append(top);
+            t.roundedBox({-0.016f, -0.0003f, 0.0105f}, {0.016f, 0.0060f, 0.0125f}, 0.0006f, 1);
+            put(gMatte, t, xf);
+            // folded-back wire handles
+            for (int sd = -1; sd <= 1; sd += 2) {
+                std::vector<vec3> p = {{float(sd) * 0.011f, 0.0025f, 0.0100f}, {float(sd) * 0.011f, 0.0045f, 0.0030f},
+                                       {float(sd) * 0.010f, 0.0050f, -0.0140f}, {0.0f, 0.0052f, -0.0175f},
+                                       {float(-sd) * 0.003f, 0.0052f, -0.0165f}};
+                if (sd < 0) p = {{-0.011f, 0.0006f, 0.0100f}, {-0.011f, 0.0008f, 0.0020f}, {-0.010f, 0.0010f, -0.0140f}, {0.0f, 0.0012f, -0.0175f},
+                                 {0.011f, 0.0010f, -0.0140f}, {0.011f, 0.0008f, 0.0020f}, {0.011f, 0.0006f, 0.0100f}};
+                else p = {{-0.011f, 0.0040f, 0.0100f}, {-0.011f, 0.0065f, 0.0040f}, {-0.010f, 0.0095f, -0.0080f}, {0.0f, 0.0105f, -0.0110f},
+                          {0.010f, 0.0095f, -0.0080f}, {0.011f, 0.0065f, 0.0040f}, {0.011f, 0.0040f, 0.0100f}};
+                t.tube(catmull(p, 0.0015f), 0.0006f, 6);
+            }
+            put(gSteel, t, xf);
+        }
+        // a folded note (tri-fold, half opened) on the desk by the lamp
+        {
+            const int NU = 12, NV = 6;
+            size_t st = t.vertices.size();
+            t.sheet(NU, NV, [](float s, float v) {
+                float x = (s - 0.5f) * 0.099f;
+                float y = 0.0003f;
+                float a = std::fabs(x) - 0.0165f;
+                if (a > 0.0f) y += a * (x > 0 ? 0.42f : 0.18f);
+                return vec3(x, y, (v - 0.5f) * 0.070f);
+            });
+            for (int j = 0; j <= NV; ++j)
+                for (int i = 0; i <= NU; ++i) {
+                    auto& vv = t.vertices[st + size_t(j) * (NU + 1) + size_t(i)];
+                    vec2 uv = rA4.at(0.01f + 0.03f * float(i) / NU, 0.01f + 0.02f * float(j) / NV);
+                    vv.u = uv.x;
+                    vv.v = uv.y;
+                }
+            put(gPaper, t, d3::translate({-0.360f, 0.0f, -0.250f}) * rotYd(38.0f));
+        }
+        // pencil shavings: thin frilled curls next to the mug
+        for (int k = 0; k < 3; ++k) {
+            std::vector<vec3> p;
+            float R = 0.0055f + 0.0015f * float(k);
+            for (int i = 0; i <= 10; ++i) {
+                float a = float(i) / 10.0f * 4.4f;
+                p.push_back({R * std::cos(a), 0.0012f + 0.0007f * std::sin(a * 1.7f), R * std::sin(a) * 0.8f});
+            }
+            t.tube(p, 0.0008f, 5);
+            t.transform(scale({1.0f, 0.35f, 1.0f}));
+            uvConst(t, 0, rWood.at(0.5f, 0.3f + 0.2f * float(k)));
+            put(gWood, t, d3::translate({0.240f + 0.014f * float(k), 0.0f, -0.272f + 0.009f * float(k * k)}) * rotYd(70.0f * float(k)));
+        }
+        // a dropped echeveria leaf and a few crumbs of top dressing around the pot
+        {
+            MeshBuilder lf;
+            leafMesh(lf, 0.030f, 0.016f, 0.0050f, 0.10f, rLeafDry, 5, 6);
+            lf.transform(d3::translate({0.600f, 0.0023f, -0.115f}) * rotYd(140.0f) * rotZ(-4.0f));
+            put(gLeaf, lf, mat4::identity());
+            for (int k = 0; k < 7; ++k) {
+                float a = 1.1f + float(k) * 0.83f + 0.3f * h01(k, 1, 77u);
+                float r = 0.060f + 0.022f * h01(k, 2, 77u);
+                float s = 0.0011f + 0.0012f * h01(k, 3, 77u);
+                t.sphere({0.522f + r * std::cos(a), s * 0.6f, -0.192f + r * std::sin(a)}, s, 6, 4);
+            }
+            uvConst(t, 0, rGravel.at(0.4f, 0.6f));
+            put(gGravel, t, mat4::identity());
+        }
     }
 
     // ---- emit ----

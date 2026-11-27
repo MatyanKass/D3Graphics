@@ -69,7 +69,7 @@ constexpr float kBotY0 = 0.080f, kBotY1 = kBotY0 + kSideT;   // bottom panel
 constexpr float kTopY = kH - kTopT;             // underside of the top
 constexpr float kDoorT = 0.019f;
 constexpr float kReveal = 0.0025f, kMeet = 0.0015f;   // half of the 3 mm meeting gap
-constexpr float kStile = 0.070f, kTopRail = 0.075f, kBotRail = 0.100f, kMidRail = 0.075f;
+constexpr float kStile = 0.070f, kTopRail = 0.100f, kBotRail = 0.100f, kMidRail = 0.075f;
 constexpr float kMidRailY = 0.80f;              // centre of the mid rail above the floor
 constexpr float kPullY = 1.06f, kPullLen = 0.30f, kPullPitch = 0.256f;
 constexpr float kPullX = kMeet + kStile * 0.5f;
@@ -123,8 +123,24 @@ vec4 oakAlbedo(float u, float v) {
     float k = clampf(0.60f * o.early + 0.30f * (tone - 0.5f) + 0.12f, 0.0f, 1.0f);
     vec3 c = mix3(light, dark, k) * (1.0f + 0.08f * leafTone);
     c = mix3(c, poreC, o.pore * 0.45f);
+    // medullary ray flecks: short lighter satin dashes across quarter-sawn zones
+    float ray = sstep(0.80f, 0.90f, pn(u, v, 1400, 90, 2926)) * sstep(0.45f, 0.70f, pn(u, v, 20, 12, 2927));
+    c = mix3(c, srgb(222, 192, 150), 0.35f * ray);
+    // large-scale colour drift of the log (sapwood-ish paler streaks, mineral greyer ones)
+    float drift = pfbm(u, v, 4, 2, 2928, 2) - 0.5f;
+    c = c * vec3(1.0f + 0.10f * drift, 1.0f + 0.08f * drift, 1.0f + 0.03f * drift);
     c = c * (1.0f - 0.08f * sstep(0.0015f, 0.0f, o.joint));   // veneer joint, barely visible
-    float rough = 0.38f + 0.07f * o.early + 0.12f * o.pore + 0.04f * (tone - 0.5f);
+    float rough = 0.38f + 0.07f * o.early + 0.12f * o.pore + 0.04f * (tone - 0.5f) - 0.05f * ray;
+    // fine lacquer sheen variation (rubbing marks along the grain)
+    rough += 0.05f * (pn(u, v, 30, 400, 2929) - 0.5f);
+    // edge wear: lower 10 cm of the sides (u along y from the floor) scuffed by shoes/mop
+    if (x < 2.14f) {
+        float yy = x;   // sides: u = height (left), mirrored for the right
+        float low = sstep(0.12f, 0.0f, std::fmin(yy, 2.14f - yy));
+        float sc = sstep(0.55f, 0.75f, pn(u, v, 900, 40, 2930));
+        c = mix3(c, srgb(150, 130, 108), 0.25f * low * sc);
+        rough = lerpf(rough, 0.6f, 0.6f * low * sc);
+    }
 
     // --- top: dust film, heavier towards the back and the corners, a few fluff specks
     float tx = x - kTopU0, tz = y;   // metres on the top: tx 0..1 (left..right), tz 0..0.59 (back..front)
@@ -186,6 +202,48 @@ vec4 paintAlbedo(float u, float v) {
             c = c * (1.0f - 0.02f * sm);
         }
     }
+    // --- spray-lacquer mottle: thicker/thinner passes (gloss bands across the door), a
+    //     faint warm yellowing towards the top where the light falls
+    {
+        float pass = pfbm(u, v, 3, 40, 3151, 2);
+        rough += 0.06f * (pass - 0.5f) + 0.03f * (pn(u, v, 90, 190, 3152) - 0.5f);
+        c = c * (1.0f - 0.012f * (pass - 0.5f));
+        c = mix3(c, c * vec3(1.0f, 0.985f, 0.95f), sstep(0.8f, 2.1f, y));
+    }
+    // --- panel recesses: dust and grime collect on the bottom of each opening and in
+    //     the inner corners (front-projected UVs: the bevel lands within a few mm)
+    for (int d = 0; d < 2; ++d) {
+        float sx = d ? 1.0f : -1.0f;
+        float xa = sx * (kMeet + kStile), xb = sx * (kInX - kReveal - kStile);
+        float px0 = std::fmin(xa, xb), px1 = std::fmax(xa, xb);
+        if (x < px0 - 0.004f || x > px1 + 0.004f) continue;
+        const float oy[2][2] = {{kBotY1 + kReveal + kBotRail, kMidRailY - kMidRail * 0.5f},
+                                {kMidRailY + kMidRail * 0.5f, kTopY - kReveal - kTopRail}};
+        for (int k = 0; k < 2; ++k) {
+            if (y < oy[k][0] - 0.004f || y > oy[k][1] + 0.004f) continue;
+            float db = std::exp(-std::fabs(y - oy[k][0] - 0.006f) / 0.009f);       // ledge at the bottom
+            float dt = std::exp(-std::fabs(y - oy[k][1] + 0.004f) / 0.004f) * 0.4f;   // finer line under the top
+            float ds = std::exp(-std::fmin(std::fabs(x - px0), std::fabs(x - px1)) / 0.005f) * 0.35f;
+            float dn = 0.5f + 0.5f * pfbm(u, v, 120, 300, 3161 + uint32_t(2 * d + k), 2);
+            float dust = clampf((db + dt + ds) * dn, 0.0f, 1.0f);
+            c = mix3(c, srgb(168, 160, 146), 0.50f * dust);
+            rough = lerpf(rough, 0.80f, 0.6f * dust);
+        }
+    }
+    // --- chips on the meeting edges (doors knock together) and at the pull height:
+    //     tiny flakes showing the white primer and, rarely, the bare MDF below
+    for (int d = 0; d < 2; ++d) {
+        float sx = d ? 1.0f : -1.0f;
+        float ex = std::fabs(x - sx * kMeet);
+        if (ex > 0.004f || y < 0.15f) continue;
+        float ch = pn(u, v, 300, 1600, 3171 + uint32_t(d)) * (1.0f - ex / 0.004f);
+        float hot = 0.6f + 0.4f * std::exp(-((y - kPullY) * (y - kPullY)) / 0.09f);
+        float chip = sstep(0.62f, 0.68f, ch * hot + 0.12f);
+        float deep = sstep(0.74f, 0.78f, ch * hot + 0.12f);
+        c = mix3(c, srgb(240, 238, 232), chip * 0.8f);
+        c = mix3(c, srgb(150, 120, 88), deep);
+        rough = lerpf(rough, 0.75f, chip);
+    }
     // --- shoe and vacuum scuffs low on the doors: faint grey horizontal marks
     if (y < 0.30f) {
         float sc = sstep(0.76f, 0.88f, pn(u, v, 40, 700, 3131)) * sstep(0.66f, 0.80f, pn(u, v, 7, 50, 3132));
@@ -196,7 +254,12 @@ vec4 paintAlbedo(float u, float v) {
     return vec4(c.x, c.y, c.z, clampf(rough, 0.05f, 1.0f));
 }
 // orange peel of sprayed lacquer (cells of ~4 texels)
-float paintHeight(float u, float v) { return 0.5f + 0.06f * (pfbm(u, v, 250, 270, 3141, 2) - 0.5f); }
+float paintHeight(float u, float v) {
+    // orange peel (two scales) plus a few dust nibs trapped in the lacquer
+    float h = 0.5f + 0.10f * (pfbm(u, v, 250, 540, 3141, 2) - 0.5f) + 0.05f * (pn(u, v, 60, 130, 3142) - 0.5f);
+    h += 0.25f * sstep(0.93f, 0.97f, pn(u, v, 500, 1080, 3143));
+    return h;
+}
 
 // ---------------------------------------------------------------------------
 // UV helpers: planar UVs from positions, chosen by the dominant normal axis, so the
@@ -326,7 +389,7 @@ D3_MODEL(wardrobe, "Two-door wardrobe: oak carcass, painted shaker doors, oak ba
 
     Material paintM;
     paintM.name = "wardrobe/paint";
-    paintM.albedo = vec3(1.0f);
+    paintM.albedo = vec3(0.975f, 0.950f, 0.900f);   // warm off-white, sits with the walls
     paintM.albedoTexture = m.texture("wardrobe/paint", paintAlbedo, paintHeight, 0.06f);
     paintM.normalTexture = paintM.albedoTexture;
     paintM.uvScaleU = 1.0f / kPaintU;
@@ -379,6 +442,16 @@ D3_MODEL(wardrobe, "Two-door wardrobe: oak carcass, painted shaker doors, oak ba
     oakBox(m.b, {-kInX, kBotY0, kBackZ + 0.008f}, {kInX, kBotY1, kFrontZ}, 0.002f, 0, 0.95f, 0.43f);
     // kick plate set back 40 mm, 2 mm off the floor
     oakBox(m.b, {-kInX, 0.002f, kFrontZ - 0.058f}, {kInX, kBotY0, kFrontZ - 0.040f}, 0.002f, 0, 1.2f, 0.17f);
+    // cornice: a stepped frieze under the top (the top's front/side overhang reads as a
+    // two-step crown instead of a single thin slab), then a small cove fillet under it
+    oakBox(m.b, {-kW * 0.5f + 0.004f, kTopY - 0.020f, -kD * 0.5f + 0.006f}, {kW * 0.5f - 0.004f, kTopY, kD * 0.5f - 0.004f}, 0.004f, 0,
+           kTopU0 + 0.2f, 0.05f, 1.0f, 3);
+    oakBox(m.b, {-kW * 0.5f + 0.007f, kTopY - 0.030f, -kD * 0.5f + 0.008f}, {kW * 0.5f - 0.007f, kTopY - 0.019f, kD * 0.5f - 0.007f}, 0.006f, 0,
+           kTopU0 + 0.3f, 0.12f, 1.0f, 4);
+    // plinth fascia: a base moulding wrapping the bottom of the sides and the front
+    oakBox(m.b, {-kW * 0.5f + 0.006f, 0.0015f, -kD * 0.5f + 0.010f}, {-kSideX + 0.0005f, 0.070f, kFrontZ + 0.0045f}, 0.003f, 2, 0.3f, 0.40f);
+    oakBox(m.b, {kSideX - 0.0005f, 0.0015f, -kD * 0.5f + 0.010f}, {kW * 0.5f - 0.006f, 0.070f, kFrontZ + 0.0045f}, 0.003f, 2, 1.4f, 0.40f);
+    oakBox(m.b, {-kW * 0.5f + 0.006f, 0.0015f, kFrontZ - 0.001f}, {kW * 0.5f - 0.006f, 0.070f, kFrontZ + 0.0045f}, 0.003f, 0, 1.6f, 0.22f);
     // rear plinth rail and a centre stretcher under the top (rarely seen, but real)
     oakBox(m.b, {-kInX, 0.002f, kBackZ + 0.010f}, {kInX, kBotY0, kBackZ + 0.028f}, 0.002f, 0, 0.3f, 0.05f);
     m.emit(oak);
@@ -443,11 +516,22 @@ D3_MODEL(wardrobe, "Two-door wardrobe: oak carcass, painted shaker doors, oak ba
                 v.pz += twistL * t;
             }
         }
+        // hinge sag: the meeting edge drops ~0.9 mm (more on the heavier left door) and
+        // leans out a hair at the top, so the meeting gap is slightly tapered
+        {
+            float sag = d ? 0.0007f : 0.0010f, lean = d ? 0.0006f : 0.0003f;
+            for (size_t i = first; i < m.b.vertices.size(); ++i) {
+                Vertex& v = m.b.vertices[i];
+                float t = std::fabs(v.px - xOut) / (x1 - x0);
+                v.py -= sag * t;
+                v.pz += lean * t * (v.py - y0) / (y1 - y0);
+            }
+        }
         // door edge faces in the reveals (behind the front round-over) -> shaded edge paint
         splitTris(m.b, firstIdx, edges, [&](vec3 c, vec3 n) {
             if (c.z > zf - 0.0022f) return false;
             bool sideEdge = std::fabs(n.x) > 0.7f && (std::fabs(c.x - x0) < 0.0008f || std::fabs(c.x - x1) < 0.0008f);
-            bool endEdge = std::fabs(n.y) > 0.7f && (std::fabs(c.y - y0) < 0.0008f || std::fabs(c.y - y1) < 0.0008f);
+            bool endEdge = std::fabs(n.y) > 0.7f && (std::fabs(c.y - y0) < 0.0016f || std::fabs(c.y - y1) < 0.0016f);
             return sideEdge || endEdge;
         });
     }
@@ -508,5 +592,173 @@ D3_MODEL(wardrobe, "Two-door wardrobe: oak carcass, painted shaker doors, oak ba
             m.b.append(h);
         }
         m.emit(metal);
+    }
+
+    // ---- small details and signs of life -----------------------------------------------
+    Material brassM;
+    brassM.name = "wardrobe/brass";
+    brassM.albedo = vec3(0.86f, 0.66f, 0.32f);
+    brassM.metallic = 1.0f;
+    brassM.roughness = 0.38f;
+    uint32_t brass = m.material(brassM);
+    Material capM;
+    capM.name = "wardrobe/cap";
+    capM.albedo = srgb(196, 160, 116);
+    capM.roughness = 0.45f;
+    uint32_t cap = m.material(capM);
+    Material leatherM;
+    leatherM.name = "wardrobe/leather";
+    leatherM.albedo = srgb(98, 58, 34);
+    leatherM.roughness = 0.6f;
+    uint32_t leather = m.material(leatherM);
+    Material cardM;
+    cardM.name = "wardrobe/cardboard";
+    cardM.albedo = srgb(160, 126, 90);
+    cardM.roughness = 0.88f;
+    uint32_t card = m.material(cardM);
+    Material paperM;
+    paperM.name = "wardrobe/paper";
+    paperM.albedo = srgb(218, 212, 196);
+    paperM.roughness = 0.85f;
+    paperM.transmission = 0.3f;
+    uint32_t paper = m.material(paperM);
+    Material rubberM;
+    rubberM.name = "wardrobe/mat";
+    rubberM.albedo = srgb(92, 102, 100);
+    rubberM.roughness = 0.78f;
+    uint32_t rubber = m.material(rubberM);
+    Material fabM;
+    fabM.name = "wardrobe/strap";
+    fabM.albedo = srgb(34, 33, 32);
+    fabM.roughness = 0.92f;
+    uint32_t fabric = m.material(fabM);
+
+    const float keyX = -kPullX, keyY = 1.30f;
+    // brass: escutcheon, key, split ring, tag grommet, two coins on the top
+    {
+        zLathe(m.b, keyX, keyY, kFrontZ - 0.0004f, {{0.0f, 0.0f}, {0.0095f, 0.0f}, {0.0095f, 0.0007f}, {0.0084f, 0.0016f}, {0.0f, 0.0019f}}, 24);
+        // shaft with a collar, then the flat bow (vertical, in the y-z plane)
+        zLathe(m.b, keyX, keyY, kFrontZ + 0.001f, {{0.0f, 0.0f}, {0.0024f, 0.0f}, {0.0024f, 0.012f}, {0.0034f, 0.013f}, {0.0034f, 0.016f}, {0.0026f, 0.018f}, {0.0f, 0.018f}}, 12);
+        m.b.roundedBox({keyX - 0.0013f, keyY - 0.0105f, kFrontZ + 0.018f}, {keyX + 0.0013f, keyY + 0.0105f, kFrontZ + 0.041f}, 0.0011f, 2);
+        // split ring through the bow hole, hanging in the x-y plane
+        std::vector<vec3> ring;
+        const float rr = 0.0095f, rz = kFrontZ + 0.035f;
+        for (int i = 0; i <= 40; ++i) {
+            float a = float(i) / 40.0f * 6.2831853f * 1.05f;
+            ring.push_back({keyX + rr * std::sin(a) + 0.0004f * float(i) / 40.0f, keyY - rr + rr * std::cos(a), rz + 0.0010f * float(i) / 40.0f});
+        }
+        m.b.tube(ring, 0.0007f, 6);
+        // grommet in the tag
+        {
+            MeshBuilder g;
+            g.lathe({0, 0, 0}, {{0.0014f, 0.0f}, {0.0034f, 0.0f}, {0.0034f, 0.0008f}, {0.0014f, 0.0008f}}, 14, false, false);
+            g.transform(translate({keyX, keyY - 2 * rr - 0.0035f, rz + 0.0018f}) * rotX(90.0f));
+            m.b.append(g);
+        }
+        // coins on the top, near the front right corner
+        for (int k = 0; k < 2; ++k) {
+            MeshBuilder c;
+            c.lathe({0, 0, 0}, {{0.0f, 0.0f}, {0.0118f, 0.0f}, {0.0121f, 0.0004f}, {0.0121f, 0.0014f}, {0.0115f, 0.0019f}, {0.0f, 0.0019f}}, 24);
+            c.transform(translate({0.40f + 0.018f * float(k), kH + 0.0019f * float(k), 0.20f + 0.008f * float(k)}));
+            m.b.append(c);
+        }
+        m.emit(brass);
+    }
+    // leather tag on the key ring, turned a little
+    {
+        MeshBuilder t;
+        t.roundedBox({-0.010f, -0.032f, -0.0012f}, {0.010f, 0.0f, 0.0012f}, 0.0011f, 2);
+        t.transform(translate({keyX, keyY - 2 * 0.0095f - 0.0005f, kFrontZ + 0.0365f}) * rotZ(7.0f));
+        m.b.append(t);
+        m.emit(leather);
+    }
+    // plastic cover caps over the assembly screws on the outer faces of the sides
+    {
+        const float ys[2] = {kBotY0 + 0.0095f, kTopY - 0.040f}, zs[2] = {kFrontZ - 0.050f, kBackZ + 0.060f};
+        for (int s = 0; s < 2; ++s)
+            for (float y : ys)
+                for (float z : zs) {
+                    MeshBuilder c;
+                    c.lathe({0, 0, 0}, {{0.0f, 0.0f}, {0.0065f, 0.0f}, {0.0062f, 0.0007f}, {0.0045f, 0.0013f}, {0.0f, 0.0015f}}, 16);
+                    c.transform(translate({s ? kSideX - 0.0002f : -kSideX + 0.0002f, y, z}) * rotZ(s ? -90.0f : 90.0f));
+                    m.b.append(c);
+                }
+        m.emit(cap);
+    }
+    // edge banding on the front edges of the sides (a hairline joint and cross grain)
+    oakBox(m.b, {-kSideX + 0.0004f, 0.071f, kFrontZ - 0.0002f}, {-kInX - 0.0004f, kTopY - 0.0005f, kFrontZ + 0.0006f}, 0.0003f, 1, 1.8f, 0.52f, 1.0f, 1);
+    oakBox(m.b, {kInX + 0.0004f, 0.071f, kFrontZ - 0.0002f}, {kSideX - 0.0004f, kTopY - 0.0005f, kFrontZ + 0.0006f}, 0.0003f, 1, 0.4f, 0.55f, 1.0f, 1);
+    m.emit(oak);
+    // anti-tip wall bracket on the top at the back, with two pan-head screws
+    {
+        m.b.roundedBox({-0.020f, kH, -kD * 0.5f + 0.001f}, {0.020f, kH + 0.0018f, -kD * 0.5f + 0.030f}, 0.0007f, 1);
+        m.b.roundedBox({-0.020f, kH, -kD * 0.5f - 0.0008f}, {0.020f, kH + 0.040f, -kD * 0.5f + 0.001f}, 0.0007f, 1);
+        for (int k = 0; k < 2; ++k) {
+            MeshBuilder s;
+            s.lathe({0, 0, 0}, {{0.0f, 0.0f}, {0.0040f, 0.0f}, {0.0036f, 0.0012f}, {0.0020f, 0.0020f}, {0.0f, 0.0022f}}, 12);
+            s.transform(translate({k ? 0.010f : -0.010f, kH + 0.0018f, -kD * 0.5f + 0.017f}));
+            m.b.append(s);
+        }
+        m.emit(metal);
+    }
+    // a storage box on the top, pushed back and a little askew, with its lid
+    {
+        m.b.roundedBox({-0.21f, 0.0f, -0.16f}, {0.21f, 0.165f, 0.16f}, 0.003f, 2);
+        m.b.roundedBox({-0.213f, 0.135f, -0.163f}, {0.213f, 0.177f, 0.163f}, 0.0025f, 2);
+        // a fold flap edge on the lid and a crushed corner dent: a strip of tape across
+        m.b.transform(translate({-0.22f, kH, -0.05f}) * rotateY(0.06f));
+        m.emit(card);
+        // packing tape over the lid seam and down both ends (glossier, a shade lighter)
+        m.b.roundedBox({-0.024f, 0.1765f, -0.1640f}, {0.024f, 0.1778f, 0.1640f}, 0.0004f, 1);
+        m.b.roundedBox({-0.024f, 0.095f, 0.1628f}, {0.024f, 0.1778f, 0.1642f}, 0.0004f, 1);
+        m.b.roundedBox({-0.024f, 0.095f, -0.1642f}, {0.024f, 0.1778f, -0.1628f}, 0.0004f, 1);
+        m.b.transform(translate({-0.22f, kH, -0.05f}) * rotateY(0.06f));
+        Material tapeM;
+        tapeM.name = "wardrobe/tape";
+        tapeM.albedo = srgb(176, 146, 104);
+        tapeM.roughness = 0.30f;
+        m.emit(m.material(tapeM));
+    }
+    // a rolled exercise mat on the right of the top, with a spiral end and two straps
+    {
+        const float mr = 0.055f, ml = 0.50f, mx = 0.24f, my = kH + mr;
+        MeshBuilder r;
+        r.lathe({0, 0, 0}, {{0.012f, 0.0f}, {mr, 0.0f}, {mr, ml}, {0.012f, ml}, {0.012f, 0.0f}}, 32, false, false);
+        for (int e = 0; e < 2; ++e) {
+            std::vector<vec3> sp;
+            for (int i = 0; i <= 160; ++i) {
+                float t = float(i) / 160.0f, a = t * 6.2831853f * 7.0f;
+                float rad = 0.013f + (mr - 0.015f) * t;
+                sp.push_back({rad * std::cos(a), e ? ml + 0.0004f : -0.0004f, rad * std::sin(a)});
+            }
+            r.tube(sp, 0.0011f, 5, false);
+        }
+        r.transform(translate({mx, my, -ml * 0.5f + 0.01f}) * rotateY(-0.05f) * rotX(90.0f));
+        m.b.append(r);
+        m.emit(rubber);
+        // straps built in the roll's own frame so they hug it exactly (snug, flattened band)
+        for (int k = 0; k < 2; ++k) {
+            std::vector<vec3> st;
+            float y = ml * 0.5f + (k ? 0.15f : -0.15f);
+            for (int i = 0; i <= 36; ++i) {
+                float a = float(i) / 36.0f * 6.2831853f;
+                st.push_back({(mr + 0.0008f) * std::cos(a), y, (mr + 0.0008f) * std::sin(a)});
+            }
+            m.b.tube(st, 0.0016f, 6, false);
+        }
+        m.b.transform(translate({mx, my, -ml * 0.5f + 0.01f}) * rotateY(-0.05f) * rotX(90.0f));
+        m.emit(fabric);
+    }
+    // a folded sheet of paper lying on the top near the front, half opened
+    {
+        const float pw = 0.148f, ph = 0.105f;
+        m.b.sheet(10, 6, [&](float s, float t) {
+            float x = (s - 0.5f) * pw, z = (t - 0.5f) * ph * 2.0f;
+            float lift = 0.012f * sstep(0.0f, 1.0f, std::fabs(z) / ph) * (z > 0 ? 1.0f : 0.25f);
+            lift += 0.0008f * (1.0f - std::fabs(z) / ph);
+            return vec3(x, lift + 0.0003f, z);
+        });
+        m.b.transform(translate({-0.06f, kH, 0.205f}) * rotateY(0.30f));
+        m.emit(paper, true);
     }
 }

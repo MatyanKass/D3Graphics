@@ -66,7 +66,7 @@ constexpr float kTopW = 0.45f, kTopD = 0.38f;
 constexpr float kDrawerW = 0.389f, kDrawerH = 0.160f;
 constexpr float kStaveY[] = {0.0f, 0.125f, 0.262f, 0.40f, 0.60f};  // glue lines across v (m)
 
-struct OakSample { float early, pore, stave, glue; };
+struct OakSample { float early, pore, stave, glue, ray, streak; };
 OakSample oakSample(float u, float v) {
     float x = u * kOakU, y = v * kOakV;
     int s = 0;
@@ -92,10 +92,17 @@ OakSample oakSample(float u, float v) {
     float early = sstep(0.0f, 0.05f, f) * (1.0f - sstep(ew, ew + 0.14f, f));
     early = std::fmax(early * (0.75f + 0.25f * hr), 0.22f * sstep(0.55f, 1.0f, f));
     // pores: short dashes along the grain, mostly in the earlywood
-    float pn = vn(x * 170.0f, y * 680.0f, 0, 0, 921);
+    float pn = vn(x * 110.0f, y * 640.0f, 0, 0, 921);
     float pore = sstep(0.70f, 0.90f, pn) * (0.15f + 0.85f * early);
     float glue = std::fmin(y - y0, y1 - y);
-    return {early, pore, float(s), glue};
+    // medullary rays: where the board cuts the rings steeply (|dy| >> dist, rift/quartered
+    // grain) oak shows lighter, satiny flecks a few mm long along the grain
+    float quarter = sstep(0.4f, 0.85f, std::fabs(dy) / (r + 1e-4f));
+    float rn = vn(x * 55.0f, y * 420.0f, 0, 0, sd + 13);
+    float ray = quarter * sstep(0.74f, 0.88f, rn) * (0.5f + 0.5f * vn(x * 9.0f, y * 60.0f, 0, 0, sd + 14));
+    // mineral / colour streaks running with the grain
+    float streak = vn(x * 1.3f, y * 70.0f, 0, 0, sd + 15) - 0.5f;
+    return {early, pore, float(s), glue, ray, streak};
 }
 
 vec4 oakAlbedo(float u, float v) {
@@ -103,13 +110,26 @@ vec4 oakAlbedo(float u, float v) {
     float x = u * kOakU, y = v * kOakV;
     float tone = vn(x * 4.0f, y * 2.0f, 0, 0, 923) * 0.6f + 0.4f * vn(x * 11.0f, y * 30.0f, 0, 0, 924);
     float staveTone = h01(int(o.stave), 9, 925) - 0.5f;
-    vec3 light = srgb(210, 176, 132), dark = srgb(162, 122, 80), poreC = srgb(118, 84, 52);
-    float k = clampf(0.62f * o.early + 0.30f * (tone - 0.5f) + 0.10f, 0.0f, 1.0f);
-    vec3 c = mix3(light, dark, k) * (1.0f + 0.09f * staveTone);
-    c = mix3(c, poreC, o.pore * 0.45f);
+    // oiled white oak: warm honey latewood, darker brown earlywood (sRGB ~0.35-0.55 linear)
+    vec3 light = srgb(206, 176, 136), dark = srgb(164, 128, 90), poreC = srgb(108, 82, 58);
+    float k = clampf(0.52f * o.early + 0.30f * (tone - 0.5f) + 0.35f * o.streak + 0.10f, 0.0f, 1.0f);
+    vec3 c = mix3(light, dark, k) * (1.0f + 0.10f * staveTone);
+    c = mix3(c, poreC, o.pore * 0.38f);
+    c = mix3(c, srgb(224, 200, 160), 0.45f * o.ray);
+    // fine hairline scratches across the lacquer (a few, short, random direction)
+    float sc = 0.0f;
+    for (int q = 0; q < 2; ++q) {
+        float a = 6.2832f * vn(x * 3.0f + q * 7.0f, y * 3.0f, 0, 0, 960 + q);
+        float lx = std::cos(a) * x + std::sin(a) * y, ly = -std::sin(a) * x + std::cos(a) * y;
+        float line = sstep(0.03f, 0.0f, std::fabs(vn(lx * 3.0f, ly * 60.0f, 0, 0, 962 + q) - 0.5f));
+        sc = std::fmax(sc, line * sstep(0.72f, 0.9f, vn(lx * 18.0f, ly * 6.0f, 0, 0, 964 + q)));
+    }
+    c = c * (1.0f + 0.06f * sc);
     // glue line: barely visible
     c = c * (1.0f - 0.10f * sstep(0.0012f, 0.0f, o.glue));
-    float rough = 0.36f + 0.08f * o.early + 0.14f * o.pore + 0.03f * (tone - 0.5f);
+    float rough = 0.36f + 0.08f * o.early + 0.14f * o.pore + 0.03f * (tone - 0.5f) - 0.08f * o.ray + 0.12f * sc;
+    // satin finish is uneven at hand scale: rubbed-out and slightly hazy patches
+    rough += 0.06f * (fbmT(u * 18.0f, v * 7.0f, 18, 7, 966, 3) - 0.5f);
 
     // --- wear and dust in the regions of the top and of the drawer front ---
     float tu = (u - kTopU0) * kOakU, tv = (v - kTopV0) * kOakV;   // metres on the top
@@ -148,7 +168,7 @@ vec4 oakAlbedo(float u, float v) {
 
 float oakHeight(float u, float v) {
     OakSample o = oakSample(u, v);
-    return 0.6f - 0.5f * o.pore - 0.10f * o.early - 0.3f * sstep(0.0008f, 0.0f, o.glue);
+    return 0.6f - 0.5f * o.pore - 0.10f * o.early + 0.06f * o.ray - 0.3f * sstep(0.0008f, 0.0f, o.glue);
 }
 
 // ---------------------------------------------------------------------------
@@ -194,9 +214,12 @@ vec4 linenAlbedo(float u, float v) {
     float h, tone;
     weave(u, v, h, tone);
     float big = fbmT(u * 4.0f, v * 4.0f, 4, 4, 947, 3);
-    float c = tone * (0.62f + 0.38f * sstep(0.0f, 0.55f, h)) * (0.96f + 0.08f * (big - 0.5f));
-    c = clampf(c, 0.0f, 1.0f);
-    return vec4(c * 0.985f, c * 0.975f, c * 0.95f, 0.86f + 0.08f * (1.0f - h));
+    // pilling / loose fibre fuzz: small light bobbles a few threads wide, sparse
+    float pill = sstep(0.80f, 0.93f, vn(u * 48.0f, v * 48.0f, 48, 48, 948)) * sstep(0.55f, 0.8f, vn(u * 9.0f, v * 9.0f, 9, 9, 949));
+    float mott = fbmT(u * 16.0f, v * 16.0f, 16, 16, 950, 2);
+    float c = tone * (0.62f + 0.38f * sstep(0.0f, 0.55f, h)) * (0.96f + 0.08f * (big - 0.5f)) * (0.97f + 0.06f * (mott - 0.5f));
+    c = clampf(c * (1.0f + 0.10f * pill), 0.0f, 1.0f);
+    return vec4(c * 0.985f, c * 0.975f, c * 0.95f, clampf(0.86f + 0.08f * (1.0f - h) + 0.05f * pill, 0.0f, 1.0f));
 }
 float linenHeight(float u, float v) {
     if (inClear(u, v)) return 0.5f;
@@ -425,7 +448,7 @@ D3_MODEL(nightstand, "Oak bedside table with drawer, open shelf, table lamp, boo
     uint32_t brass = plain("nightstand/brass", vec3(0.86f, 0.66f, 0.30f), 0.30f, 1.0f);
     Material gl;
     gl.name = "nightstand/glaze";
-    gl.albedo = srgb(92, 116, 104);
+    gl.albedo = srgb(106, 122, 112);
     gl.roughness = 0.14f;
     uint32_t glaze = m.material(gl);
     uint32_t bisque = plain("nightstand/bisque", srgb(196, 182, 160), 0.88f);
@@ -437,8 +460,8 @@ D3_MODEL(nightstand, "Oak bedside table with drawer, open shelf, table lamp, boo
     uint32_t bookSlate = cloth("nightstand/book-slate", srgb(78, 94, 116), 0.05f);
     uint32_t bookRust = cloth("nightstand/book-rust", srgb(152, 84, 58), 0.05f);
     uint32_t pbCream = plain("nightstand/pb-cream", srgb(224, 214, 192), 0.42f);
-    uint32_t pbTeal = plain("nightstand/pb-teal", srgb(44, 86, 92), 0.38f);
-    uint32_t pbOchre = plain("nightstand/pb-ochre", srgb(196, 150, 64), 0.45f);
+    uint32_t pbTeal = plain("nightstand/pb-teal", srgb(62, 88, 90), 0.38f);
+    uint32_t pbOchre = plain("nightstand/pb-ochre", srgb(188, 154, 92), 0.45f);
     uint32_t ribbonM = plain("nightstand/ribbon", srgb(128, 30, 38), 0.42f);
     uint32_t steel = plain("nightstand/gunmetal", vec3(0.36f, 0.35f, 0.34f), 0.28f, 1.0f);
     uint32_t acetate = plain("nightstand/acetate", srgb(52, 34, 26), 0.30f);
@@ -450,6 +473,11 @@ D3_MODEL(nightstand, "Oak bedside table with drawer, open shelf, table lamp, boo
     cl.alphaMask = true;
     cl.metallic = 1.0f;  // a sparse mirror: at 10-15 % coverage it reflects about as much as glass
     uint32_t clearM = m.material(cl);
+    uint32_t corkM = plain("nightstand/cork", srgb(166, 136, 104), 0.92f);
+    uint32_t plasticM = plain("nightstand/plastic", srgb(226, 223, 216), 0.42f);
+    uint32_t nickelM = plain("nightstand/nickel", vec3(0.66f, 0.64f, 0.60f), 0.32f, 1.0f);
+    uint32_t feltM = cloth("nightstand/felt", srgb(46, 40, 44), 0.03f);
+    uint32_t pencilM = plain("nightstand/pencil", srgb(46, 68, 60), 0.36f);
 
     // ---- carcass ----
     const float W = 0.45f, D = 0.38f, H = 0.55f;
@@ -467,13 +495,25 @@ D3_MODEL(nightstand, "Oak bedside table with drawer, open shelf, table lamp, boo
     // bottom, divider (grain along x), back panel
     woodBox(fIn, endG, {-xs + st, yBot, zb + 0.006f}, {xs - st, yBot + st, zf}, 0.002f, 0, {kFreeU + 0.03f, 0.02f});
     woodBox(fIn, endG, {-xs + st, yDiv, zb + 0.006f}, {xs - st, yDiv + st, zf - 0.002f}, 0.002f, 0, {kFreeU + 0.16f, 0.23f});
-    woodBox(fIn, endG, {-xs + st, yBot + st, zb}, {xs - st, yTopU, zb + 0.006f}, 0.0015f, 0, {kFreeU + 0.09f, 0.18f});
+    // back panel housed in rebates 8 mm in from the back edges of the sides (a real reveal from behind)
+    woodBox(fIn, endG, {-xs + st - 0.004f, yBot + st, zb + 0.008f}, {xs - st + 0.004f, yTopU, zb + 0.014f}, 0.0015f, 0, {kFreeU + 0.09f, 0.18f});
+    // front apron rail under the bottom, set back 6 mm, with a corner block at each leg
+    woodBox(fB, endG, {-xs + st, yBot - 0.028f, zf - 0.024f}, {xs - st, yBot + 0.0005f, zf - 0.006f}, 0.002f, 0, {kFreeU + 0.27f, 0.31f}, 2);
+    woodBox(fB, endG, {-xs + st, yBot - 0.028f, zb + 0.010f}, {xs - st, yBot + 0.0005f, zb + 0.026f}, 0.002f, 0, {kFreeU + 0.31f, 0.06f}, 2);
+    for (int i = 0; i < 4; ++i) {
+        float sx = (i & 1) ? 1.0f : -1.0f, sz = (i & 2) ? 1.0f : -1.0f;
+        vec3 c(sx * (xs - 0.045f), yBot, sz * (cd / 2 - 0.045f));
+        woodBox(fIn, endG, c + vec3(-0.026f, -0.010f, -0.026f), c + vec3(0.026f, 0.0005f, 0.026f), 0.003f, 0,
+                {kFreeU + 0.05f * float(i), 0.5f + 0.07f * float(i)}, 2);
+    }
+    // book-stop lip along the shelf front and a slim lipping strip under the divider
+    woodBox(fIn, endG, {-xs + st, yBot + st - 0.0005f, zf - 0.012f}, {xs - st, yBot + st + 0.004f, zf - 0.0015f}, 0.0015f, 0, {kFreeU + 0.22f, 0.27f}, 2);
     // front edges of bottom and divider show as long grain on the front: already part of the boxes
     // drawer front, inset with 2.5 mm reveals, flush with the carcass front
     const float gap = 0.0025f;
     const float dx0 = -xs + st + gap, dx1 = xs - st - gap;
-    const float dy0 = yDiv + st + gap, dy1 = yTopU - gap;
-    const float dzf = zf - 0.0005f;
+    const float dy0 = yDiv + st + gap - 0.0006f, dy1 = yTopU - gap - 0.0006f;
+    const float dzf = zf + 0.0008f;
     woodBox(fA, endG, {dx0, dy0, dzf - 0.018f}, {dx1, dy1, dzf}, 0.0022f, 0,
             {kDrawerU0 * kOakU, kDrawerV0 * kOakV}, 3);
     // UV note: woodBox measures from mn, so the drawer front's u starts at kDrawerU0 and v
@@ -763,7 +803,7 @@ D3_MODEL(nightstand, "Oak bedside table with drawer, open shelf, table lamp, boo
     }
     // tumbler of water near the front corner on the bed side
     {
-        vec3 o(-0.180f, TY, 0.142f);
+        vec3 o(-0.180f, TY + 0.0042f, 0.142f);  // stands on the cork coaster
         size_t g0 = lenses.vertices.size();
         lenses.lathe(o, {{0.0f, 0.0012f}, {0.0285f, 0.0003f}, {0.0318f, 0.0016f}, {0.0333f, 0.0060f}, {0.0371f, 0.0935f},
                         {0.0370f, 0.0952f}, {0.0361f, 0.0957f}, {0.0353f, 0.0945f}, {0.0318f, 0.0135f}, {0.0292f, 0.0108f},
@@ -773,7 +813,7 @@ D3_MODEL(nightstand, "Oak bedside table with drawer, open shelf, table lamp, boo
         // darkens) a bit denser than above it
         for (size_t i = g0; i < lenses.vertices.size(); ++i) {
             const auto& vv = lenses.vertices[i];
-            float h = vv.py - TY;
+            float h = vv.py - o.y;
             float rr = std::sqrt((vv.px - o.x) * (vv.px - o.x) + (vv.pz - o.z) * (vv.pz - o.z));
             bool inner = rr < 0.0318f + (0.0353f - 0.0318f) * clampf((h - 0.0135f) / 0.081f, 0.0f, 1.0f) + 0.0004f;
             float op = h < 0.0115f ? 0.40f : (h > 0.0925f ? 0.62f : (inner ? (h < 0.064f ? 0.12f : 0.035f) : 0.06f));
@@ -784,6 +824,157 @@ D3_MODEL(nightstand, "Oak bedside table with drawer, open shelf, table lamp, boo
         size_t w0 = lenses.vertices.size();
         lenses.lathe(o, {{0.0f, 0.0640f}, {0.0300f, 0.0640f}, {0.0334f, 0.0646f}, {0.0339f, 0.0656f}}, 48, false, false);
         for (size_t i = w0; i < lenses.vertices.size(); ++i) lenses.vertices[i].u = clearUV(0.20f), lenses.vertices[i].v = kClearU;
+    }
+
+
+    // ---- small details: things used and put down ----
+    MeshBuilder cork, plastic, nickel, hairB, pencilPaint;
+    {
+        // cork coaster under the tumbler: 4 mm disc, softly rounded edge
+        vec3 c(-0.180f, TY, 0.142f);
+        cork.lathe(c, {{0.0f, 0.0f}, {0.0440f, 0.0f}, {0.0462f, 0.0008f}, {0.0468f, 0.0021f}, {0.0462f, 0.0034f},
+                       {0.0440f, 0.0042f}, {0.0f, 0.0042f}}, 48, true, true);
+        // three coins in a loose spill near the front right (one partly on another)
+        const vec3 cp[3] = {{0.150f, TY, 0.140f}, {0.168f, TY + 0.0019f, 0.128f}, {0.132f, TY, 0.118f}};
+        const float cr[3] = {0.0118f, 0.0102f, 0.0093f};
+        for (int i = 0; i < 3; ++i) {
+            MeshBuilder coin;
+            float r = cr[i], t = 0.0018f;
+            coin.lathe({0, 0, 0}, {{0.0f, 0.0f}, {r - 0.0003f, 0.0f}, {r, 0.0003f}, {r, t - 0.0003f}, {r - 0.0003f, t},
+                                    {r - 0.0012f, t}, {r - 0.0013f, t + 0.0002f}, {0.0f, t + 0.0002f}}, 28, true, true);
+            float tilt = i == 1 ? 6.0f : 0.0f;
+            coin.transform(translate(cp[i]) * rotZ(tilt));
+            (i == 2 ? br : nickel).append(coin);
+        }
+        // pencil (hex, painted) lying diagonally, its sharpened tip towards the lamp
+        {
+            vec3 a(0.040f, TY + 0.0037f, 0.168f);
+            float ang = 31.0f;
+            mat4 xf = translate(a) * rotateY(ang * kDegToRad) * rotZ(-90.0f);  // pencil axis along +x
+            MeshBuilder hex, wood, lead, fer, eraser;
+            hex.lathe({0, 0, 0}, {{0.0f, 0.0f}, {0.0036f, 0.0f}, {0.0040f, 0.0006f}, {0.0040f, 0.128f}, {0.0f, 0.128f}}, 6, true, false);
+            wood.lathe({0, 0.128f, 0}, {{0.0040f, 0.0f}, {0.0026f, 0.0090f}, {0.0011f, 0.0160f}, {0.0f, 0.0160f}}, 12, false, false);
+            lead.lathe({0, 0.1405f, 0}, {{0.0012f, 0.0f}, {0.0007f, 0.0030f}, {0.0002f, 0.0052f}, {0.0f, 0.0055f}}, 10, false, false);
+            fer.lathe({0, -0.0085f, 0}, {{0.0040f, 0.0f}, {0.0041f, 0.001f}, {0.0040f, 0.0025f}, {0.0041f, 0.004f}, {0.0040f, 0.0085f}}, 14, false, false);
+            eraser.lathe({0, -0.0140f, 0}, {{0.0f, 0.0f}, {0.0030f, 0.0f}, {0.0037f, 0.0010f}, {0.0037f, 0.0055f}}, 14, true, false);
+            for (auto* mb : {&hex, &wood, &lead, &fer, &eraser}) mb->transform(xf);
+            pencilPaint.append(hex);
+            endG.append(wood);
+            dark.append(lead);
+            nickel.append(fer);
+            cRust.append(eraser);
+            // three curls of shavings beside it
+            for (int k = 0; k < 3; ++k) {
+                MeshBuilder sh;
+                std::vector<vec3> c;
+                for (int j = 0; j <= 10; ++j) {
+                    float t = float(j) / 10.0f, a2 = t * 4.2f;
+                    float rr = 0.0068f * (1.0f - 0.45f * t);
+                    c.push_back({rr * std::cos(a2), 0.0012f + 0.0008f * t, rr * std::sin(a2)});
+                }
+                sh.tube(c, 0.0009f, 5, true);
+                sh.transform(translate({0.072f + 0.014f * float(k), TY, 0.172f + 0.007f * float(k % 2)}) * rotateY(float(k) * 1.9f));
+                endG.append(sh);
+            }
+        }
+        // lip balm tube lying on its side
+        {
+            mat4 xf = translate({0.188f, TY + 0.0080f, 0.072f}) * rotateY(20.0f * kDegToRad) * rotX(90.0f);
+            MeshBuilder lb, cap;
+            lb.lathe({0, -0.034f, 0}, {{0.0f, 0.0f}, {0.0074f, 0.0f}, {0.0080f, 0.0008f}, {0.0080f, 0.026f}, {0.0076f, 0.0265f}, {0.0076f, 0.0275f}}, 24, true, false);
+            cap.lathe({0, -0.0075f, 0}, {{0.0081f, 0.0f}, {0.0084f, 0.0006f}, {0.0084f, 0.032f}, {0.0078f, 0.0335f}, {0.0f, 0.0335f}}, 24, false, true);
+            lb.transform(xf);
+            cap.transform(xf);
+            plastic.append(lb);
+            cTeal.append(cap);
+        }
+        // fabric hair tie, slightly flattened and twisted, near the lamp foot
+        {
+            std::vector<vec3> c;
+            for (int k = 0; k <= 40; ++k) {
+                float a = 2.0f * kPi * float(k) / 40.0f;
+                float rr = 0.0155f + 0.0015f * std::sin(3.0f * a);
+                c.push_back({0.030f + rr * std::cos(a) * 1.08f, TY + 0.0026f + 0.0006f * std::sin(2.0f * a), -0.030f + rr * std::sin(a)});
+            }
+            c.back() = c.front();
+            hairB.tube(c, 0.0026f, 8, false);
+        }
+        // folded note tucked under the book's left edge (two panels, slightly open fold)
+        {
+            mat4 xf = translate({-0.165f, TY, -0.040f}) * rotateY(14.0f * kDegToRad);
+            MeshBuilder note;
+            note.sheet(6, 2, [&](float s, float t) {
+                float x = -0.040f + s * 0.074f, z = (t - 0.5f) * 0.105f;
+                float y = 0.0004f + 0.0022f * std::exp(-((s - 0.0f) * 9.0f) * ((s - 0.0f) * 9.0f));
+                return vec3(x, y, z);
+            });
+            note.transform(xf);
+            pages.append(note);
+        }
+        // phone charging cable: comes up over the back edge, lies in loose loops, USB-C end
+        {
+            const float r = 0.0017f;
+            std::vector<vec3> c = {{-0.060f, r, -0.300f}, {-0.105f, r, -0.240f}, {-0.122f, 0.020f, -0.2060f}, {-0.121f, 0.25f, -0.1995f},
+                                   {-0.118f, TY - 0.030f, -0.1972f}, {-0.117f, TY - 0.004f, -0.1960f},
+                                   {-0.115f, TY + r, -0.183f}, {-0.105f, TY + r, -0.150f}, {-0.070f, TY + r, -0.132f},
+                                   {-0.040f, TY + r, -0.150f}, {-0.052f, TY + r, -0.172f}, {-0.090f, TY + r, -0.160f},
+                                   {-0.118f, TY + r, -0.118f}, {-0.130f, TY + r, -0.092f}};
+            std::vector<vec3> path = smoothPath(c, 6);
+            for (vec3& q : path) q.y = std::fmax(q.y, r + 0.0002f);
+            plastic.tube(path, r, 8, true);
+            vec3 end = c.back(), dir = normalize(c.back() - c[c.size() - 2]);
+            float ya = std::atan2(dir.x, dir.z);
+            mat4 xf = translate(end) * rotateY(ya);
+            MeshBuilder strain, body, plug;
+            strain.lathe({0, 0, 0}, {{0.0019f, 0.0f}, {0.0026f, 0.012f}}, 12, false, false);
+            strain.transform(xf * translate({0, r, 0}) * rotX(90.0f));
+            body.roundedBox({-0.0045f, 0.0f, 0.010f}, {0.0045f, 0.0058f, 0.032f}, 0.0018f, 3);
+            body.transform(xf);
+            plug.roundedBox({-0.0042f, 0.0016f, 0.032f}, {0.0042f, 0.0042f, 0.0405f}, 0.0012f, 3);
+            plug.transform(xf);
+            plastic.append(strain);
+            plastic.append(body);
+            nickel.append(plug);
+        }
+        // lamp cord: inline rocker switch on the hanging part and a two-pin plug on the floor
+        {
+            vec3 sp(LX + 0.052f, 0.25f, -0.2062f);
+            plastic.roundedBox(sp + vec3(-0.0085f, -0.030f, -0.0065f), sp + vec3(0.0085f, 0.030f, 0.0065f), 0.0035f, 3);
+            plastic.roundedBox(sp + vec3(-0.0042f, -0.006f, -0.0085f), sp + vec3(0.0042f, 0.010f, -0.0050f), 0.0012f, 2);
+            vec3 pe(LX - 0.170f, 0.0f, -0.125f);
+            vec3 d = normalize(vec3(-0.030f, 0, 0.045f));
+            float ya = std::atan2(d.x, d.z);
+            mat4 xf = translate(pe) * rotateY(ya);
+            MeshBuilder pl, pins;
+            pl.roundedBox({-0.012f, 0.0f, -0.004f}, {0.012f, 0.016f, 0.034f}, 0.004f, 3);
+            pins.cylinder({0, 0, 0}, 0.0020f, 0.019f, 10);
+            pins.transform(translate({-0.0095f, 0.008f, 0.033f}) * rotX(90.0f));
+            MeshBuilder p2;
+            p2.cylinder({0, 0, 0}, 0.0020f, 0.019f, 10);
+            p2.transform(translate({0.0095f, 0.008f, 0.033f}) * rotX(90.0f));
+            pins.append(p2);
+            pl.transform(xf);
+            pins.transform(xf);
+            plastic.append(pl);
+            nickel.append(pins);
+        }
+        // slotted brass screws holding the back panel (visible from behind) and the pull's roses
+        for (int i = 0; i < 6; ++i) {
+            float x = (i % 3 - 1) * 0.16f, y = (i < 3) ? yBot + st + 0.03f : yTopU - 0.03f;
+            MeshBuilder sc;
+            sc.lathe({0, 0, 0}, {{0.0f, 0.0f}, {0.0040f, 0.0f}, {0.0038f, 0.0006f}, {0.0028f, 0.0013f}, {0.0f, 0.0015f}}, 14, false, true);
+            sc.box({-0.0035f, 0.0010f, -0.0004f}, {0.0035f, 0.0017f, 0.0004f});  // slot reads as a dark line from the edges
+            sc.transform(translate({x, y, zb + 0.0075f}) * rotZ(float(i) * 37.0f) * rotX(-90.0f));
+            br.append(sc);
+        }
+        // felt glide discs under the ferrules
+        for (int i = 0; i < 4; ++i) {
+            float sx = (i & 1) ? 1.0f : -1.0f, sz = (i & 2) ? 1.0f : -1.0f;
+            const float sa = 5.0f * kDegToRad;
+            float L = (yBot + 0.0012f) / std::cos(sa);
+            vec3 foot = vec3(sx * (xs - 0.045f), 0, sz * (cd / 2 - 0.045f)) + normalize(vec3(sx, 0, sz)) * (L * std::sin(sa) * 0.98f);
+            hairB.lathe(foot, {{0.0f, 0.0f}, {0.0098f, 0.0f}, {0.0102f, 0.0010f}, {0.0098f, 0.0017f}, {0.0f, 0.0017f}}, 16, true, true);
+        }
     }
 
     // ---- emit ----
@@ -809,6 +1000,11 @@ D3_MODEL(nightstand, "Oak bedside table with drawer, open shelf, table lamp, boo
     m.b.append(rims); m.emit(steel);
     m.b.append(tips); m.emit(acetate);
     // (lens and pad UVs were set where they were built)
+    m.b.append(cork); m.emit(corkM);
+    m.b.append(plastic); m.emit(plasticM);
+    m.b.append(nickel); m.emit(nickelM);
+    m.b.append(hairB); m.emit(feltM);
+    m.b.append(pencilPaint); m.emit(pencilM);
     m.b.append(lenses); m.emit(clearM, true, true);
 
 }

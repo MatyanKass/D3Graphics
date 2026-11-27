@@ -49,36 +49,50 @@ float tnoise(float u, float v, int cx, int cy, int octaves, uint32_t seed) {
 // streaks and slow cathedral-like figure, grain runs along v. Tile = 2 m in both directions
 // (so the 2 m leaf does not repeat), roughness follows the pores (satin film in the pores is
 // duller, the flat between them a little glossier) and there are a few faint light scuffs.
+// Quarter-cut wenge figure: straight alternating dark/light growth bands, domain-warped so
+// they wander and pinch; open pores as elongated dashes (~0.4 x 6 mm) filled dark; faint
+// ray flecks across the grain; per-leaf tone drift; satin lacquer roughness with duller
+// pores, polish near the handle height band and a few light scuffs.
 vec4 wengeAlbedo(float u, float v) {
-    float broad = tnoise(u, v, 9, 2, 4, 7101);       // slow tone changes across the board
-    float streak = tnoise(u, v, 200, 4, 2, 7102);   // fine lengthwise lines (~1 cm)
-    float pore = tnoise(u, v, 420, 36, 2, 7103);    // pores and flecks
-    float fig = tnoise(u, v, 14, 3, 3, 7104);       // large figure
-    float vein = tnoise(u + 0.05f * fig, v, 40, 3, 3, 7106);   // soft lengthwise figure, no sin stripes
-    vein = std::pow(vein, 2.0f);
-    vec3 dark = srgb(32, 19, 14), mid = srgb(66, 38, 27), light = srgb(104, 70, 50);
-    float k = clampf(0.38f * streak + 0.40f * vein + 0.30f * (broad - 0.5f) + 0.20f * (fig - 0.5f), 0.0f, 1.0f);
+    float warpA = tnoise(u, v, 6, 2, 3, 7121);
+    float warpB = tnoise(u, v, 24, 3, 2, 7122);
+    float bu = u + 0.020f * (warpA - 0.5f) + 0.004f * (warpB - 0.5f);
+    float band = tnoise(bu, v, 160, 2, 2, 7123);          // ~1.2 cm wide growth bands
+    float bandF = tnoise(bu, v, 256, 4, 2, 7124);         // fine lines inside them
+    band = clampf((band - 0.5f) * 2.4f + 0.5f, 0.0f, 1.0f);
+    float pore = tnoise(u, v, 512, 48, 1, 7103);          // dashes: long along v
+    float poreM = clampf((0.30f - pore) * 5.0f, 0.0f, 1.0f);
+    float ray = tnoise(u, v, 40, 220, 1, 7125);           // short flecks across the grain
+    float rayM = clampf((ray - 0.80f) * 6.0f, 0.0f, 1.0f);
+    float broad = tnoise(u, v, 5, 2, 3, 7101);
+    vec3 dark = srgb(30, 18, 13), mid = srgb(62, 38, 27), light = srgb(98, 66, 46);
+    float k = clampf(0.75f * band + 0.15f * bandF - 0.08f + 0.25f * (broad - 0.5f), 0.0f, 1.0f);
     vec3 c = dark * (1.0f - k) + mid * k;
-    float hl = clampf((streak - 0.60f) * 2.8f + (vein - 0.75f), 0.0f, 1.0f);
-    c = c * (1.0f - 0.12f * hl) + light * (0.12f * hl);
-    c = c * (0.90f + 0.20f * pore);
-    float scuff = std::max(0.0f, tnoise(u, v, 5, 5, 3, 7105) - 0.66f) * 3.0f;   // dull worn patches
-    float rough = 0.38f + 0.10f * pore + 0.06f * (1.0f - k) + 0.20f * scuff;
-    c = c * (1.0f + 0.25f * scuff);
-    return vec4(c.x, c.y, c.z, clampf(rough, 0.2f, 0.7f));
+    float hl = clampf((bandF - 0.62f) * 3.0f, 0.0f, 1.0f) * k;
+    c = c * (1.0f - 0.25f * hl) + light * (0.25f * hl);
+    c = c * (1.0f + 0.12f * rayM);
+    c = c * (1.0f - 0.25f * poreM);
+    float scuff = std::max(0.0f, tnoise(u, v, 5, 5, 3, 7105) - 0.66f) * 3.0f;
+    float polish = tnoise(u, v, 3, 12, 2, 7126);
+    float rough = 0.55f + 0.15f * poreM + 0.05f * (1.0f - k) + 0.18f * scuff - 0.06f * clampf((polish - 0.6f) * 3.0f, 0.0f, 1.0f);
+    c = c * (1.0f + 0.20f * scuff);
+    return vec4(c.x, c.y, c.z, clampf(rough, 0.45f, 0.85f));
 }
 float wengeHeight(float u, float v) {
-    float pore = tnoise(u, v, 420, 36, 2, 7103);
-    float streak = tnoise(u, v, 340, 4, 3, 7102);
-    return 0.55f * pore + 0.45f * streak;
+    float pore = tnoise(u, v, 512, 48, 1, 7103);
+    float poreM = clampf((0.30f - pore) * 5.0f, 0.0f, 1.0f);
+    float bandF = tnoise(u + 0.020f * (tnoise(u, v, 6, 2, 3, 7121) - 0.5f) + 0.004f * (tnoise(u, v, 24, 3, 2, 7122) - 0.5f), v, 256, 4, 2, 7124);
+    return 0.75f - 0.30f * poreM + 0.20f * bandF;
 }
 
 // Brushed stainless: fine streaks along u.
 vec4 brushedAlbedo(float u, float v) {
     float s = tnoise(u, v, 4, 220, 3, 7111);
     float f = tnoise(u, v, 30, 600, 2, 7112);
-    vec3 c = srgb(172, 174, 176) * (0.90f + 0.14f * s + 0.04f * f);
-    return vec4(c.x, c.y, c.z, 0.30f + 0.14f * s);
+    float smear = tnoise(u, v, 6, 6, 3, 7113);   // fingerprint smears: glossier, slightly darker
+    float fp = clampf((smear - 0.58f) * 4.0f, 0.0f, 1.0f);
+    vec3 c = srgb(172, 174, 176) * (0.90f + 0.14f * s + 0.04f * f - 0.05f * fp);
+    return vec4(c.x, c.y, c.z, clampf(0.30f + 0.14f * s - 0.12f * fp + 0.04f * f, 0.12f, 0.6f));
 }
 float brushedHeight(float u, float v) { return tnoise(u, v, 4, 220, 3, 7111); }
 
@@ -130,8 +144,47 @@ D3_MODEL(interior_door, "Closed dark wenge interior door with casing and lever h
     m.emit(dark);
 
     // ---- Door leaf (z in [-0.04, 0]); grain runs vertically -------------------------------
-    m.b.roundedBox({-lw, kLeafBot, -kLeafT}, {lw, kLeafTop, 0.0f}, 0.003f, 2);
-    m.emit(leafM);
+    {
+        // leaf hangs very slightly out of true (latch side drops ~1 mm, a hair of twist)
+        MeshBuilder leaf;
+        leaf.roundedBox({-lw, kLeafBot, -kLeafT}, {lw, kLeafTop, 0.0f}, 0.003f, 2);
+        // routed V-grooves: four horizontal decorative lines in the upper half and one low
+        addTo(m.b, leaf, translate({-lw, 0, 0}) * rotZ(-0.07f) * trs(vec3(0.0f), 0.05f) * translate({lw, 0, 0}));
+        m.emit(leafM);
+        // grooves routed by hand-fed router: split in short runs with sub-mm wander in height/width
+        for (float gy : {0.42f, 1.24f, 1.40f, 1.56f, 1.72f}) {
+            const int ns = 8;
+            const float x0 = -lw + 0.085f, x1 = lw - 0.085f;
+            for (int k = 0; k < ns; ++k) {
+                float a = lerpf(x0, x1, float(k) / ns), b = lerpf(x0, x1, float(k + 1) / ns);
+                float dy = 0.00035f * (noise2(gy * 13.0f, k * 0.7f, 7311) - 0.5f) * 2.0f;
+                float dw = 0.00025f * (noise2(gy * 9.0f, k * 1.3f, 7312) - 0.5f);
+                m.b.box({a, gy - 0.0022f + dy - dw, 0.0002f}, {b + 0.0005f, gy + 0.0022f + dy + dw, 0.0009f});
+            }
+        }
+        m.emit(dark);
+        // groove lips: thin lighter bevel faces catching the light above each groove
+        for (float gy : {0.42f, 1.24f, 1.40f, 1.56f, 1.72f}) {
+            MeshBuilder lip;
+            lip.box({-lw + 0.085f, -0.0010f, 0.0f}, {lw - 0.085f, 0.0010f, 0.0016f});
+            addTo(m.b, lip, translate({0, gy + 0.0030f, 0.0f}) * rotX(-35.0f));
+        }
+        m.emit(caseM);
+        // edge band on the latch edge: slightly lighter strip visible from an angle
+        m.b.box({lw - 0.0005f, kLeafBot + 0.003f, -kLeafT + 0.003f}, {lw + 0.0004f, kLeafTop - 0.004f, -0.003f});
+        m.emit(caseM);
+    }
+    // door stop beads on the jambs (the leaf closes against them) and a threshold strip
+    {
+        const float jt = (kOpenW - 0.8070f) / 2;
+        m.b.roundedBox({-hw + jt, 0.0f, -kLeafT - 0.030f}, {-hw + jt + 0.012f, kOpenH - jt, -kLeafT - 0.0015f}, 0.0015f, 1);
+        m.b.roundedBox({hw - jt - 0.012f, 0.0f, -kLeafT - 0.030f}, {hw - jt, kOpenH - jt, -kLeafT - 0.0015f}, 0.0015f, 1);
+        m.b.roundedBox({-hw + jt, kOpenH - jt - 0.012f, -kLeafT - 0.030f}, {hw - jt, kOpenH - jt, -kLeafT - 0.0015f}, 0.0015f, 1);
+        m.emit(jambM);
+        // low oak-tone threshold under the leaf, chamfered on the room side
+        m.b.roundedBox({-hw + jt, 0.0f, -kWall + 0.01f}, {hw - jt, 0.012f, 0.006f}, 0.004f, 2);
+        m.emit(caseM);
+    }
 
     // ---- Box jambs lining the wall opening (z from -0.20 to 0) ---------------------------
     {
@@ -151,6 +204,9 @@ D3_MODEL(interior_door, "Closed dark wenge interior door with casing and lever h
         const float xi = hw - 0.0015f, xo = hw + kCaseW - 0.0015f;
         m.b.roundedBox({-xo, 0.0f, 0.0f}, {-xi, kOpenH, kCaseT}, 0.0035f, 2);
         m.b.roundedBox({xi, 0.0f, 0.0f}, {xo, kOpenH, kCaseT}, 0.0035f, 2);
+        // plinth blocks at the casing feet (thicker, the skirting dies into them)
+        m.b.roundedBox({-xo - 0.004f, 0.0f, 0.0f}, {-xi + 0.002f, 0.14f, kCaseT + 0.008f}, 0.003f, 2);
+        m.b.roundedBox({xi - 0.002f, 0.0f, 0.0f}, {xo + 0.004f, 0.14f, kCaseT + 0.008f}, 0.003f, 2);
         // inner bead along the opening edge
         m.b.roundedBox({-xi - 0.0055f, 0.0f, kCaseT - 0.0005f}, {-xi, kOpenH, kCaseT + 0.004f}, 0.0018f, 1);
         m.b.roundedBox({xi, 0.0f, kCaseT - 0.0005f}, {xi + 0.0055f, kOpenH, kCaseT + 0.004f}, 0.0018f, 1);
@@ -263,5 +319,134 @@ D3_MODEL(interior_door, "Closed dark wenge interior door with casing and lever h
         // latch tongue just visible in the side gap
         m.b.roundedBox({lw - 0.001f, hy - 0.012f, -0.026f}, {lw + 0.0018f, hy + 0.012f, -0.014f}, 0.0006f, 1);
         m.emit(steel);
+    }
+    // ---- Stage-2 small details -------------------------------------------------------------
+    {
+        const float hx = lw - 0.058f, hy = 1.00f, ky = hy - 0.059f;
+        Material fb; fb.name = "interior_door/fob"; fb.albedo = srgb(92, 46, 30); fb.roughness = 0.62f;
+        uint32_t fob = m.material(fb);
+        Material pt; pt.name = "interior_door/putty"; pt.albedo = srgb(70, 50, 38); pt.roughness = 0.75f;
+        uint32_t putty = m.material(pt);
+
+        // 1. key left in the lock: short blade stub, flat round bow with a hole (bow plane = y-z)
+        m.b.roundedBox({hx - 0.0010f, ky - 0.0050f, 0.0028f}, {hx + 0.0010f, ky + 0.0040f, 0.0105f}, 0.0004f, 1);   // shoulder + shank
+        {
+            MeshBuilder bow;
+            bow.lathe(vec3(0), {{0.0f, 0.0f}, {0.0098f, 0.0f}, {0.0108f, 0.0007f}, {0.0108f, 0.0015f}, {0.0098f, 0.0022f}, {0.0f, 0.0022f}}, 20, false, false);
+            addTo(m.b, bow, translate({hx - 0.0011f, ky, 0.0200f}) * rotZ(-90.0f));
+        }
+        // 2. split key ring through the bow hole, hanging down and resting on the leaf
+        {
+            std::vector<vec3> ring;
+            const vec3 rc(hx + 0.0006f, ky - 0.0100f, 0.0185f);
+            for (int i = 0; i <= 24; ++i) {
+                float a = 2.0f * kPi * i / 24.0f;
+                // ring hangs in a plane tilted ~65 deg towards the door
+                float cy = std::cos(a) * 0.0115f, sz = std::sin(a) * 0.0115f;
+                ring.push_back(rc + vec3(0.0003f * std::sin(3 * a) + sz * 0.55f, cy * 1.15f - 0.006f, sz * 0.30f));
+            }
+            m.b.tube(ring, 0.0008f, 6, false);
+        }
+        // 3. second (smaller) key on the ring, hanging flat against the leaf
+        {
+            MeshBuilder k2;
+            {
+                MeshBuilder bw;
+                bw.lathe(vec3(0), {{0.0f, 0.0f}, {0.0085f, 0.0f}, {0.0092f, 0.0006f}, {0.0092f, 0.0012f}, {0.0085f, 0.0018f}, {0.0f, 0.0018f}}, 18, false, false);
+                bw.transform(rotX(90.0f));
+                k2.append(bw);
+            }
+            k2.roundedBox({-0.0024f, -0.0300f, 0.0002f}, {0.0024f, -0.0070f, 0.0016f}, 0.0005f, 1);   // blade
+            for (int i = 0; i < 4; ++i)                                                                // bitting
+                k2.roundedBox({0.0020f, -0.0280f + 0.0050f * i, 0.0002f}, {0.0036f - 0.0005f * (i & 1), -0.0250f + 0.0050f * i, 0.0016f}, 0.0003f, 1);
+            addTo(m.b, k2, translate({hx - 0.0040f, ky - 0.0330f, 0.0036f}) * rotZ(6.0f));
+        }
+        m.emit(steel);
+        // 4. leather fob on the ring (no text): stitched rounded tab leaning on the door
+        {
+            MeshBuilder tag;
+            tag.roundedBox({-0.0100f, -0.034f, -0.0016f}, {0.0100f, 0.0f, 0.0016f}, 0.0014f, 2);
+            addTo(m.b, tag, translate({hx + 0.0090f, ky - 0.026f, 0.0060f}) * rotZ(18.0f) * rotX(-8.0f));
+            m.emit(fob);
+            // stitch line around the fob edge (slightly lighter thread)
+            MeshBuilder st;
+            for (int i = 0; i < 10; ++i)
+                st.box({-0.0078f + 0.0016f * i, -0.0302f, 0.0016f}, {-0.0071f + 0.0016f * i, -0.0296f, 0.0019f});
+            for (int i = 0; i < 16; ++i) {
+                st.box({-0.0081f, -0.0290f + 0.0017f * i, 0.0016f}, {-0.0075f, -0.0283f + 0.0017f * i, 0.0019f});
+                st.box({0.0075f, -0.0290f + 0.0017f * i, 0.0016f}, {0.0081f, -0.0283f + 0.0017f * i, 0.0019f});
+            }
+            addTo(m.b, st, translate({hx + 0.0090f, ky - 0.026f, 0.0060f}) * rotZ(18.0f) * rotX(-8.0f));
+            m.emit(caseM);
+        }
+        // 5. slots in the rose screw caps and in the strike plate screws
+        for (int k = 0; k < 2; ++k) {
+            float sx = hx + (k ? 0.0185f : -0.0185f);
+            MeshBuilder sl;
+            sl.box({-0.0026f, -0.00035f, 0.0f}, {0.0026f, 0.00035f, 0.0006f});
+            addTo(m.b, sl, translate({sx, hy, 0.0082f + 0.0012f}) * rotZ(k ? 35.0f : -20.0f));
+        }
+        // 6. hinge pin heads: tiny dark seam between the knuckle and its finial
+        for (float y : {0.25f, 1.02f, 1.78f})
+            for (float d : {-1.0f, 1.0f})
+                m.b.cylinder({-lw - 0.0010f, y + d * 0.0500f - 0.0003f, -0.011f}, 0.0080f, 0.0006f, 14);
+        // 7. rubber seal in the stop bead (visible as a dark line in the side gaps)
+        {
+            const float jt = (kOpenW - 0.8070f) / 2;
+            m.b.box({-hw + jt + 0.0115f, 0.02f, -kLeafT - 0.0060f}, {-hw + jt + 0.0135f, kOpenH - jt - 0.01f, -kLeafT - 0.0010f});
+            m.b.box({hw - jt - 0.0135f, 0.02f, -kLeafT - 0.0060f}, {hw - jt - 0.0115f, kOpenH - jt - 0.01f, -kLeafT - 0.0010f});
+        }
+        m.emit(dark);
+        // 8. filled nail holes in the casing (wax putty dots, a touch proud, slightly mismatched)
+        {
+            const float xc = hw + kCaseW * 0.5f - 0.0015f;
+            for (float x : {-0.30f, 0.28f}) {
+                MeshBuilder d;
+                d.cylinder(vec3(0), 0.0011f, 0.0005f, 8);
+                addTo(m.b, d, translate({x, kOpenH + kCaseW * 0.5f, kCaseT - 0.0003f}) * rotX(90.0f));
+            }
+            for (int s = -1; s <= 1; s += 2)
+                for (float y : {0.32f, 0.95f, 1.58f}) {
+                    float jx = 0.006f * (noise2(y * 11.0f, float(s), 7321) - 0.5f);
+                    MeshBuilder d;
+                    d.cylinder(vec3(0), 0.0011f, 0.0005f, 8);
+                    addTo(m.b, d, translate({float(s) * xc + jx, y, kCaseT - 0.0003f}) * rotX(90.0f));
+                }
+            // mitre-like joint line where the head casing meets each leg
+            for (int s = -1; s <= 1; s += 2) {
+                const float xi = hw - 0.0015f, xo = hw + kCaseW - 0.0015f;
+                MeshBuilder j;
+                j.box({-0.0004f, 0.0f, 0.0f}, {0.0004f, kCaseW * 1.414f, 0.0004f});
+                addTo(m.b, j, translate({float(s) * xi, kOpenH, kCaseT - 0.0001f}) * rotZ(-45.0f * s));
+                (void)xo;
+            }
+        }
+        m.emit(putty, false, false);
+        // 9. scuffed kick marks near the bottom of the leaf (shoe rubber, very thin, matte)
+        {
+            const float zf = 0.00025f;
+            for (int i = 0; i < 5; ++i) {
+                float x = -0.18f + 0.09f * i + 0.04f * (noise2(i * 3.1f, 2.0f, 7331) - 0.5f);
+                float y = 0.06f + 0.06f * noise2(i * 1.7f, 5.0f, 7332);
+                MeshBuilder sc;
+                sc.box({-0.010f, -0.0004f, 0.0f}, {0.010f, 0.0004f, zf});
+                addTo(m.b, sc, translate({x, y, 0.0f}) * rotZ(8.0f * (noise2(i * 2.3f, 9.0f, 7333) - 0.5f) * 2.0f));
+            }
+            m.emit(putty, false, false);
+        }
+        // 10. over-door hook on the leaf top edge (bent steel strip, rounded hook tip in front)
+        {
+            const float x0 = -0.12f, y0 = kLeafTop;
+            m.b.roundedBox({x0 - 0.009f, y0 - 0.0005f, -kLeafT - 0.0015f}, {x0 + 0.009f, y0 + 0.0015f, 0.0015f}, 0.0006f, 1);
+            m.b.roundedBox({x0 - 0.009f, y0 - 0.060f, 0.0f}, {x0 + 0.009f, y0 + 0.0015f, 0.0018f}, 0.0006f, 1);
+            std::vector<vec3> hk;
+            for (int i = 0; i <= 10; ++i) {
+                float a = kPi * i / 10.0f;
+                hk.push_back({x0, y0 - 0.058f - 0.010f * std::sin(a), 0.0115f - 0.010f * std::cos(a)});
+            }
+            hk.push_back({x0, y0 - 0.050f, 0.0225f});
+            m.b.tube(hk, 0.0018f, 8, true);
+            m.emit(steel);
+        }
     }
 }

@@ -14,16 +14,21 @@ using namespace showcase;
 // White PVC: satin, faint orange peel, slightly creamy with grey dirt in the hollows.
 vec4 pvcAlbedo(float u, float v) {
     float n = fbm2(u * 6.0f, v * 6.0f, 1001, 3, 6);
-    float streak = fbm2(u * 3.0f, v * 40.0f, 1004, 3, 0);  // faint run marks from cleaning
+    float streak = fbm2(u * 3.0f, v * 12.0f, 1004, 3, 0);  // faint wipe marks from cleaning
     float fine = fbm2(u * 90.0f, v * 90.0f, 1002, 2, 90);
+    float smudge = clampf((fbm2(u * 11.0f, v * 11.0f, 1005, 3, 11) - 0.62f) * 4.0f, 0.0f, 1.0f);  // fingerprint haze
     vec3 base = srgb(239, 239, 234), warm = srgb(226, 222, 208), grey = srgb(205, 204, 198);
     float k = clampf((n - 0.45f) * 1.4f, 0.0f, 0.6f);
     float g = clampf((streak - 0.60f) * 1.2f, 0.0f, 0.22f);
     vec3 c = (base * (1.0f - k) + warm * k) * (1.0f - g) + grey * g;
     c = c * (0.985f + 0.03f * fine);
-    return vec4(c.x, c.y, c.z, 0.34f + 0.10f * n + 0.06f * fine + 0.12f * g);
+    c = c * (1.0f - 0.015f * smudge);
+    return vec4(c.x, c.y, c.z, 0.34f + 0.10f * n + 0.06f * fine + 0.12f * g - 0.08f * smudge);
 }
-float pvcHeight(float u, float v) { return 0.5f + 0.35f * (fbm2(u * 90.0f, v * 90.0f, 1003, 2, 90) - 0.5f); }
+float pvcHeight(float u, float v) {
+    // foil orange peel at two scales plus a very soft extrusion waviness
+    return 0.5f + 0.25f * (fbm2(u * 90.0f, v * 90.0f, 1003, 2, 90) - 0.5f) + 0.15f * (fbm2(u * 30.0f, v * 30.0f, 1006, 2, 30) - 0.5f);
+}
 
 // Matt plaster / paint on the niche return: hand-trowelled, a little yellowed, hairline cracks.
 vec4 plasterAlbedo(float u, float v) {
@@ -34,7 +39,9 @@ vec4 plasterAlbedo(float u, float v) {
     float cr = 1.0f - clampf(crack * 110.0f, 0.0f, 1.0f);
     vec3 c = srgb(237, 235, 227) * (0.95f + 0.07f * n + 0.03f * fine + 0.03f * trowel);
     c = c * (1.0f - 0.07f * cr * cr);
-    return vec4(c.x, c.y, c.z, 0.82f + 0.1f * fine);
+    // roller stipple of the emulsion: tiny sheen variation
+    float stip = fbm2(u * 60.0f, v * 60.0f, 1017, 2, 60);
+    return vec4(c.x, c.y, c.z, 0.80f + 0.08f * fine - 0.06f * (stip - 0.5f));
 }
 float plasterHeight(float u, float v) {
     float crack = std::fabs(fbm2(u * 6.0f, v * 6.0f, 1016, 4, 6) - 0.5f);
@@ -346,6 +353,75 @@ D3_MODEL(window_unit, "White PVC window: tilt-turn sash and a fixed light, 2.20 
         }
     }
     swap(dustB);
+
+    // ---- Small details ----------------------------------------------------------------
+    {
+        // hinge pin caps (steel) at the ends of the hinge covers, rivets of the tilt stay,
+        // locking cams on the sash edge, keeper plate screws
+        for (float y : {0.20f, 1.20f})
+            for (float dy : {-0.0415f, 0.0415f}) {
+                MeshBuilder pc;
+                pc.lathe({0, 0, 0}, {{0.0f, 0.0f}, {0.0045f, 0.0f}, {0.0045f, 0.0018f}, {0.0034f, 0.0030f}, {0.0f, 0.0034f}}, 12, false, false);
+                pc.transform(translate({A.x0 + 0.009f, y + dy, 0.0368f}) * rotX(dy > 0 ? 0.0f : 180.0f));
+                m.b.append(pc);
+            }
+        for (float x : {A.x0 + 0.068f, A.x0 + 0.172f}) m.b.sphere({x, A.y1 - 0.037f, 0.0405f}, 0.0022f, 8, 4);
+        for (float y : {0.30f, 1.18f}) m.b.tube({{A.x1 - 0.001f, y, 0.031f}, {A.x1 + 0.0035f, y, 0.031f}}, 0.0045f, 10, true);
+        for (float y : {0.30f, 0.74f, 1.18f})
+            for (float dy : {-0.012f, 0.012f}) m.b.sphere({ix0 + 0.012f, y + dy, step + 0.0020f}, 0.0018f, 8, 4);
+        swap(hwB);
+
+        // rotating cover ring of the handle rosette (a fine seam around the boss), and the
+        // trickle vent on the frame head: slotted cover, dark slot
+        const float hcx = A.x1 - 0.025f, hcy = 0.74f;
+        std::vector<vec3> ring;
+        for (int i = 0; i <= 28; ++i) {
+            float a = float(i) / 28.0f * 2.0f * kPi;
+            ring.push_back({hcx + 0.0116f * std::cos(a), hcy + 0.0116f * std::sin(a), 0.0440f});
+        }
+        m.b.tube(ring, 0.0004f, 4, false);
+        swap(seamB);
+        bar(m, -0.80f, -0.42f, FH - face + 0.010f, FH - face + 0.036f, fz1 - 0.001f, fz1 + 0.0055f, 0.0025f);
+        // energy label sticker forgotten on the glass of the fixed light (no text), one
+        // corner lifted
+        bar(m, cx1 - 0.105f, cx1 - 0.030f, cy0 + 0.030f, cy0 + 0.085f, 0.0082f, 0.0086f, 0.0003f);
+        {
+            MeshBuilder cn;
+            cn.quad({0, 0, 0}, {0.014f, 0, 0}, {0, 0.014f, 0});
+            cn.transform(translate({cx1 - 0.044f, cy0 + 0.071f, 0.0088f}) * rotX(-25.0f));
+            m.b.append(cn);
+        }
+        swap(handleB);
+        for (float x : {-0.76f, -0.71f, -0.66f, -0.61f, -0.56f, -0.51f, -0.46f})
+            bar(m, x - 0.016f, x + 0.016f, FH - face + 0.020f, FH - face + 0.026f, fz1 + 0.0050f, fz1 + 0.0058f, 0.0008f);
+        // a dead fly in the bottom right corner of the sash opening
+        {
+            const float w = 0.050f, bead = 0.018f;
+            vec3 f(A.x1 - w - bead - 0.022f, A.y0 + w + bead + 0.0035f, 0.018f);
+            MeshBuilder fl;
+            fl.sphere({0, 0, 0}, 1.0f, 8, 5);
+            fl.transform(translate(f) * rotateY(0.6f) * scale(vec3(0.0034f, 0.0016f, 0.0017f)));
+            m.b.append(fl);
+            m.b.sphere(f + vec3(-0.0035f, 0.0004f, 0.0018f), 0.0012f, 6, 4);
+            for (int k = 0; k < 3; ++k)
+                for (float sd : {-1.0f, 1.0f})
+                    m.b.tube({f + vec3(-0.0015f + 0.0015f * k, 0.0f, 0.0f), f + vec3(-0.002f + 0.002f * k, 0.0020f, sd * 0.0035f)}, 0.00025f, 3, false);
+        }
+        swap(gasketB);
+        // a few spider threads in the top right corner of the fixed light
+        {
+            vec3 c(cx1 - 0.022f, cy1 - 0.022f, 0.020f);
+            for (int k = 0; k < 4; ++k) {
+                float a = 3.3f + 0.42f * k;
+                vec3 e = c + vec3(0.06f * std::cos(a), 0.06f * std::sin(a) * 0.9f + 0.03f, 0.0f);
+                e.x = std::fmin(e.x, cx1 - 0.022f);
+                e.y = std::fmin(std::fmax(e.y, cy1 - 0.11f), cy1 - 0.022f);
+                vec3 mid = (c + e) * 0.5f + vec3(0.0f, -0.004f, 0.0f);
+                m.b.tube({c, mid, e}, 0.00015f, 3, false);
+            }
+        }
+        swap(dustB);
+    }
 
     // ---- Plaster return: concave arch in the upper right corner of the niche ------
     // Slightly hand-made: the radius wobbles by a few millimetres, the arris is rounded.

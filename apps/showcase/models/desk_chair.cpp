@@ -105,10 +105,21 @@ Weave weaveAt(float u, float v) {
 vec4 fabricAlbedo(float u, float v) {
     Weave w = weaveAt(u, v);
     float big = cfbm(u * 3.0f, v * 3.0f, 817, 2, 3, 3);
-    vec3 c = w.c * (0.97f + 0.06f * big);
-    return vec4(c.x, c.y, c.z, 0.86f + 0.10f * (1.0f - w.h));
+    float mid = cfbm(u * 18.0f, v * 18.0f, 819, 3, 18, 18);       // heather clouds ~5 mm
+    vec3 c = w.c * (0.90f + 0.14f * big + 0.16f * (mid - 0.5f));
+    // pills: small fuzz balls (~1.2 mm, 5 texels) of lighter tangled fibre
+    float pg = cvn(u * 90.0f, v * 90.0f, 823, 90, 90);
+    float pill = sm01(0.80f, 0.90f, pg) * sm01(0.45f, 0.75f, cfbm(u * 6.0f, v * 6.0f, 824, 2, 6, 6));
+    c = mixv(c, srgb(128, 130, 108), 0.55f * pill);
+    // stray lint fibres, very sparse
+    float lint = sm01(0.965f, 0.99f, cvn(u * 30.0f, v * 400.0f, 825, 30, 400));
+    c = mixv(c, srgb(160, 156, 140), 0.35f * lint);
+    return vec4(c.x, c.y, c.z, clampf(0.84f + 0.12f * (1.0f - w.h) + 0.04f * pill, 0.0f, 1.0f));
 }
-float fabricHeight(float u, float v) { return weaveAt(u, v).h; }
+float fabricHeight(float u, float v) {
+    float pill = sm01(0.80f, 0.90f, cvn(u * 90.0f, v * 90.0f, 823, 90, 90)) * sm01(0.45f, 0.75f, cfbm(u * 6.0f, v * 6.0f, 824, 2, 6, 6));
+    return std::fmax(weaveAt(u, v).h, 0.9f * pill);
+}
 
 // Moulded plastic (glass-filled nylon, PP): fine stipple grain, neutral (the material
 // colour sets the tint), sheen varying slightly.
@@ -116,8 +127,10 @@ constexpr float kPlasticTile = 0.08f;
 vec4 plasticAlbedo(float u, float v) {
     float st = cfbm(u * 260.0f, v * 260.0f, 821, 2, 260, 260);
     float mot = cfbm(u * 5.0f, v * 5.0f, 822, 3, 5, 5);
-    float c = 0.96f + 0.06f * mot;
-    return vec4(c, c, c, 0.40f + 0.10f * st + 0.05f * (mot - 0.5f));
+    float wear = sm01(0.70f, 0.86f, cfbm(u * 14.0f, v * 3.0f, 826, 3, 14, 3));   // rubbed glossy patches
+    float dust = sm01(0.55f, 0.80f, cfbm(u * 40.0f, v * 40.0f, 827, 2, 40, 40));
+    float c = 0.95f + 0.07f * mot + 0.10f * dust;
+    return vec4(c, c, c, clampf(0.42f + 0.12f * st + 0.05f * (mot - 0.5f) - 0.14f * wear + 0.12f * dust, 0.0f, 1.0f));
 }
 float plasticHeight(float u, float v) { return cfbm(u * 260.0f, v * 260.0f, 821, 2, 260, 260); }
 
@@ -143,7 +156,9 @@ struct Pillow {
     float seam = 0.05f;       // seam height above the base (y = 0)
     float crown = 0.02f;      // top centre above the seam
     float frontDrop = 0.0f;   // seam lower at +z (waterfall front)
-    float dish = 0.0f, dishZ = 0.0f;
+    float dish = 0.0f, dishZ = 0.0f, dishX = 0.0f;
+    float lean = 0.0f;        // the top sinks more on one side (worn, sat on asymmetrically)
+    float slump = 0.0f;       // low-frequency irregular settling of the filling (m)
     float roll = 0.2f;        // relative width of the rolled edge
     float bulge = 0.005f;     // side band bulging outwards
     float tuck = 0.008f;      // band tucked inwards at the base
@@ -183,7 +198,9 @@ void pillow(MeshBuilder& out, MeshBuilder* piping, const Pillow& P, const XF& xf
         float rollF = std::sqrt(std::fmax(0.0f, 1.0f - e * e));
         float sy = seamY(P, qz);
         float top = P.seam + P.crown * (1.0f - 0.25f * qx * qx);
-        if (P.dish > 0) top -= P.dish * std::exp(-(xz.x * xz.x) / (0.11f * 0.11f) - (xz.y - P.dishZ) * (xz.y - P.dishZ) / (0.12f * 0.12f));
+        if (P.dish > 0) top -= P.dish * std::exp(-((xz.x - P.dishX) * (xz.x - P.dishX)) / (0.11f * 0.11f) - (xz.y - P.dishZ) * (xz.y - P.dishZ) / (0.12f * 0.12f));
+        top -= P.lean * qx;
+        if (P.slump > 0) top -= P.slump * (cfbm(xz.x * 4.0f + 3.0f, xz.y * 4.0f, P.seed + 41, 2) - 0.5f) * 2.0f;
         // wrinkles: soft creases, strongest on the roll and near the corners
         float w = 0.0f;
         if (P.wrinkle > 0) {
@@ -192,6 +209,12 @@ void pillow(MeshBuilder& out, MeshBuilder* piping, const Pillow& P, const XF& xf
             float ang = std::atan2(qz, qx);
             float n2 = cvn(ang * 26.0f, rho * 3.0f, P.seed + 32) - 0.5f;
             w = P.wrinkle * (n1 * (0.5f + e) + 1.6f * n2 * corner * e);
+            if (P.dish > 0) {   // shallow radial creases where the filling was pushed out of the dish
+                float dx = xz.x - P.dishX, dz = xz.y - P.dishZ, rr = std::sqrt(dx * dx + dz * dz);
+                float ra = std::atan2(dz, dx);
+                float cr = cvn(ra * 5.0f, rr * 3.0f, P.seed + 33) - 0.5f;
+                w += P.wrinkle * 0.45f * cr * sm01(0.06f, 0.14f, rr) * (1.0f - sm01(0.20f, 0.28f, rr));
+            }
         }
         float y = sy + (top - sy) * rollF + w * rollF;
         return vec3(xz.x, y, xz.y);
@@ -228,7 +251,7 @@ void pillow(MeshBuilder& out, MeshBuilder* piping, const Pillow& P, const XF& xf
         float tl = std::sqrt(tg.x * tg.x + tg.y * tg.y);
         vec2 nrm = {tg.y / tl, -tg.x / tl};
         float sy = seamY(P, q.y);
-        float off = P.bulge * std::sin(kPi * std::fmin(t / 0.85f, 1.0f)) - P.tuck * sm01(0.6f, 1.0f, t);
+        float off = P.bulge * (1.0f + 0.35f * (cvn(s * 23.0f, 0.5f, P.seed + 51, 23) - 0.5f) + 0.6f * sm01(0.3f, 0.9f, q.y) * (P.frontDrop > 0 ? 1.0f : 0.0f)) * std::sin(kPi * std::fmin(t / 0.85f, 1.0f)) - P.tuck * sm01(0.6f, 1.0f, t);
         float y = sy * (1.0f - t);
         return vec3(b.x + nrm.x * off, y, b.y + nrm.y * off);
     };
@@ -254,6 +277,37 @@ void pillow(MeshBuilder& out, MeshBuilder* piping, const Pillow& P, const XF& xf
             path.push_back(xf(vec3(b.x * r, seamY(P, q.y) - 0.0004f, b.y * r)));
         }
         piping->tube(path, 0.0032f, 6, false);
+    }
+}
+
+// Topstitching: a row of short thread dashes on the side band, `drop` below the seam.
+void stitchRow(MeshBuilder& out, const Pillow& P, const XF& xf, float drop, float pitch = 0.0048f) {
+    auto at = [&](float a) {
+        vec2 q = squircle(a, P.n);
+        vec2 b = outline(P, q.x, q.y);
+        vec2 q2 = squircle(a + 1e-3f, P.n), q1 = squircle(a - 1e-3f, P.n);
+        vec2 b2 = outline(P, q2.x, q2.y), b1 = outline(P, q1.x, q1.y);
+        vec2 tg = {b2.x - b1.x, b2.y - b1.y};
+        float tl = std::sqrt(tg.x * tg.x + tg.y * tg.y);
+        vec2 nrm = {tg.y / tl, -tg.x / tl};
+        float sy = seamY(P, q.y);
+        float t = clampf(drop / std::fmax(sy, 0.01f), 0.0f, 1.0f);
+        float off = P.bulge * std::sin(kPi * std::fmin(t / 0.85f, 1.0f)) + 0.0004f;
+        return xf(vec3(b.x + nrm.x * off, sy - drop, b.y + nrm.y * off));
+    };
+    const int N = 2000;
+    float perim = 0.0f;
+    vec3 prev = at(-0.5f * kPi);
+    for (int k = 1; k <= N; ++k) {
+        vec3 p = at(-0.5f * kPi + 2.0f * kPi * float(k) / float(N));
+        perim += length(p - prev);
+        prev = p;
+    }
+    int n = int(perim / pitch);
+    float da = 2.0f * kPi / float(n);
+    for (int k = 0; k < n; ++k) {
+        float a = -0.5f * kPi + da * (float(k) + 0.2f);
+        out.tube({at(a), at(a + 0.6f * da)}, 0.00055f, 3, false);
     }
 }
 
@@ -388,11 +442,11 @@ D3_MODEL(desk_chair, "Upholstered task chair: moss wool seat and back, five-star
     };
     uint32_t fabSeat = texMat("desk_chair/fabric-seat", fabTex, vec3(0.95f, 0.95f, 0.94f), kFabricTile);
     uint32_t fabBack = texMat("desk_chair/fabric-back", fabTex, vec3(1.0f), kFabricTile);
-    uint32_t nylon = texMat("desk_chair/nylon", plaTex, srgb(34, 34, 35), kPlasticTile);
-    uint32_t wheelM = texMat("desk_chair/wheel", plaTex, srgb(46, 46, 48), kPlasticTile);
-    uint32_t paint = plain("desk_chair/steel", srgb(30, 30, 32), 0.48f);
+    uint32_t nylon = texMat("desk_chair/nylon", plaTex, srgb(54, 54, 55), kPlasticTile);
+    uint32_t wheelM = texMat("desk_chair/wheel", plaTex, srgb(60, 60, 61), kPlasticTile);
+    uint32_t paint = plain("desk_chair/steel", srgb(44, 44, 46), 0.52f);
     uint32_t chrome = plain("desk_chair/chrome", vec3(0.62f, 0.62f, 0.63f), 0.10f, 1.0f);
-    uint32_t pu = plain("desk_chair/pu", srgb(30, 30, 31), 0.62f);
+    uint32_t pu = plain("desk_chair/pu", srgb(42, 42, 42), 0.66f);
 
     // ---- seat ----
     const float seatY = 0.392f, seatZ = 0.02f;
@@ -400,13 +454,17 @@ D3_MODEL(desk_chair, "Upholstered task chair: moss wool seat and back, five-star
     seat.hx = 0.243f; seat.hz = 0.232f; seat.n = 4.2f;
     seat.taper = 0.09f; seat.taperSide = -1.0f;
     seat.seam = 0.050f; seat.crown = 0.020f; seat.frontDrop = 0.020f;
-    seat.dish = 0.006f; seat.dishZ = -0.04f;
+    seat.dish = 0.011f; seat.dishZ = -0.05f; seat.dishX = 0.012f;
+    seat.lean = 0.0015f; seat.slump = 0.0025f;
     seat.roll = 0.20f; seat.bulge = 0.006f; seat.tuck = 0.010f;
-    seat.wrinkle = 0.0030f; seat.seed = 100;
+    seat.wrinkle = 0.0034f; seat.seed = 100;
     XF seatXF = [&](vec3 p) { return vec3(p.x, p.y + seatY, p.z + seatZ); };
     MeshBuilder pipe;
     pillow(m.b, &pipe, seat, seatXF, false, false, 36, 104, 11);
     m.b.append(pipe);
+    stitchRow(m.b, seat, seatXF, 0.0075f);
+    // vertical seam where the band is sewn together at the back
+    m.b.tube({seatXF(vec3(0.0f, seat.seam - 0.004f, -seat.hz - seat.bulge * 0.8f)), seatXF(vec3(0.0f, 0.012f, -seat.hz - seat.bulge * 0.6f))}, 0.0012f, 6, true);
     m.emit(fabSeat);
     pipe = MeshBuilder();
 
@@ -429,9 +487,12 @@ D3_MODEL(desk_chair, "Upholstered task chair: moss wool seat and back, five-star
     back.taper = 0.08f; back.taperSide = 1.0f;   // +z = bottom of the back: narrower at the lumbar end
     back.seam = 0.044f; back.crown = 0.018f;
     back.roll = 0.20f; back.bulge = 0.005f; back.tuck = 0.008f;
-    back.wrinkle = 0.0020f; back.seed = 200;
+    back.wrinkle = 0.0022f; back.slump = 0.0018f;
+    back.dish = 0.004f; back.dishZ = 0.06f; back.dishX = -0.01f;   // shoulder blades pressed the lumbar zone in a little
+    back.seed = 200;
     pillow(m.b, &pipe, back, backXF, false, false, 34, 104, 10);
     m.b.append(pipe);
+    stitchRow(m.b, back, backXF, 0.0070f);
     m.emit(fabBack);
 
     // ---- plastic shells (seat pan, back cover), base, castor hoods, arm supports ----
@@ -604,4 +665,101 @@ D3_MODEL(desk_chair, "Upholstered task chair: moss wool seat and back, five-star
         pillow(m.b, nullptr, pad, padXF, false, true, 16, 48, 6);
     }
     m.emit(pu);
+
+    // ---- small hardware and signs of use ----
+    {
+        // frame on the back cover: origin, x across, y down the back, n outwards
+        auto backFrame = [&](float lx, float ly, float h) {
+            vec3 o = backXF(vec3(lx, ly, -h));
+            vec3 ex = normalize(backXF(vec3(lx + 0.01f, ly, -h)) - o);
+            vec3 ey = normalize(backXF(vec3(lx, ly, -h + 0.01f)) - o);
+            vec3 nz = normalize(cross(ex, ey));
+            if (dot(nz, backXF(vec3(lx, ly - 0.01f, -h)) - o) < 0) nz = nz * -1.0f;
+            return basis(ex, ey, nz, o);
+        };
+        // seat pan screws (seen from below) and the screws holding the cover to the spine housing
+        for (int k = 0; k < 6; ++k) {
+            float x = (k & 1 ? 1.0f : -1.0f) * 0.19f, z = seatZ + (k / 2 == 0 ? -0.16f : k / 2 == 1 ? 0.0f : 0.16f);
+            m.b.lathe({x, 0.3832f, z}, {{0.0f, 0.0f}, {0.0042f, 0.0005f}, {0.0042f, 0.0016f}, {0.0f, 0.0016f}}, 12, true, false);
+        }
+        for (int k = 0; k < 2; ++k) {
+            MeshBuilder sc;
+            sc.lathe({0, 0, 0}, {{0.0f, 0.0018f}, {0.0040f, 0.0012f}, {0.0042f, 0.0f}, {0.0f, 0.0f}}, 12, true, false);
+            sc.transform(backFrame(0.0f, -0.020f, -0.04f - 0.11f * float(k)) * translate({0, 0, -0.0008f}) * rotX(90.0f));
+            m.b.append(sc);
+        }
+        // tilt-lock lever on the left of the mechanism
+        m.b.tube({{0.095f, 0.345f, seatZ + 0.02f}, {0.14f, 0.346f, seatZ + 0.03f}, {0.175f, 0.352f, seatZ + 0.045f}}, 0.0032f, 10, true);
+        m.emit(paint);
+        // lever knob, arm-height buttons
+        m.b.sphere({0.178f, 0.353f, seatZ + 0.047f}, 0.0085f, 14, 10);
+        for (int sgn = -1; sgn <= 1; sgn += 2) {
+            float sx = float(sgn);
+            m.b.roundedBox({sx * 0.272f - 0.0055f, 0.545f, seatZ + 0.0185f}, {sx * 0.272f + 0.0055f, 0.578f, seatZ + 0.0245f}, 0.0025f, 2);
+        }
+        m.emit(pu);
+        // axle caps on the castor wheels and a blank moulded badge on the back cover
+        for (int k = 0; k < 5; ++k) {
+            float a = (-90.0f + 72.0f * float(k)) * kDegToRad;
+            vec3 at = vec3(std::cos(a), 0.0f, std::sin(a)) * tipR;
+            float sw = swivel[k] * kDegToRad;
+            vec3 fwd(std::cos(sw), 0, std::sin(sw)), ax(-std::sin(sw), 0, std::cos(sw));
+            vec3 axle = at - fwd * 0.024f + vec3(0, 0.0255f, 0);
+            for (int w = -1; w <= 1; w += 2) {
+                MeshBuilder cap;
+                cap.lathe({0, 0, 0}, {{0.0f, 0.0f}, {0.0075f, 0.0f}, {0.0080f, 0.0006f}, {0.0070f, 0.0012f}, {0.0f, 0.0014f}}, 18, false, true);
+                cap.transform(basis(fwd, ax * float(w), cross(fwd, ax * float(w)), axle + ax * (float(w) * 0.0221f)));
+                m.b.append(cap);
+            }
+        }
+        m.emit(chrome);
+        Material bd;
+        bd.name = "desk_chair/badge";
+        bd.albedo = srgb(92, 92, 90);
+        bd.roughness = 0.32f;
+        bd.metallic = 0.0f;
+        uint32_t badge = m.material(bd);
+        {
+            MeshBuilder b;
+            b.roundedBox({-0.026f, -0.008f, -0.0005f}, {0.026f, 0.008f, 0.0010f}, 0.0009f, 2);
+            b.transform(backFrame(0.0f, -0.0195f, 0.17f));
+            m.b.append(b);
+        }
+        // grey grip band on the gas-lift's top shroud stage
+        m.b.lathe({0, 0, 0}, {{0.0276f, 0.235f}, {0.0276f, 0.251f}}, 28, false, false);
+        m.emit(badge);
+
+        // a dark red hair tie slipped over the right arm upright, hanging askew
+        Material el;
+        el.name = "desk_chair/elastic";
+        el.albedo = srgb(96, 30, 38);
+        el.roughness = 0.75f;
+        uint32_t elastic = m.material(el);
+        {
+            std::vector<vec3> loop;
+            const float cxh = -0.272f, cyh = 0.505f;
+            for (int k = 0; k <= 40; ++k) {
+                float a = 2.0f * kPi * float(k) / 40.0f;
+                float x = cxh + 0.0108f * std::cos(a), z = seatZ + 0.0225f * std::sin(a);
+                float y = cyh + 0.006f * std::cos(a) - 0.010f * std::fmax(0.0f, -std::sin(a)) * 0.3f;
+                loop.push_back({x, y, z});
+            }
+            m.b.tube(loop, 0.0027f, 8, false);
+        }
+        m.emit(elastic);
+        // care tag sewn into the seat's back seam, hanging down
+        Material tg;
+        tg.name = "desk_chair/tag";
+        tg.albedo = srgb(214, 210, 198);
+        tg.roughness = 0.55f;
+        tg.transmission = 0.35f;
+        uint32_t tag = m.material(tg);
+        m.b.sheet(4, 8, [&](float s, float t) {
+            float x = 0.035f + 0.028f * s;
+            float y = seatY + 0.010f - 0.050f * t;
+            float z = seatZ - seat.hz - 0.012f - 0.006f * t * t + 0.002f * std::sin(3.0f * s);
+            return vec3(x + 0.004f * t, y, z);
+        });
+        m.emit(tag, true);
+    }
 }

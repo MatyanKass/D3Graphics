@@ -215,7 +215,7 @@ vec4 stripColour(int var, float su, float sv, float& h) {
 vec4 leafColour(int var, float x, float y, const LeafSample& s) {
     const LeafVar& P = kVar[var];
     uint32_t sd = P.seed;
-    vec3 dark = srgb(19, 45, 18), mid = srgb(33, 66, 27), vein = srgb(74, 106, 50), rib = srgb(100, 126, 62);
+    vec3 dark = srgb(22, 44, 21), mid = srgb(36, 64, 31), vein = srgb(74, 106, 50), rib = srgb(100, 126, 62);
     if (P.young > 0) {
         dark = srgb(24, 54, 22);
         mid = srgb(38, 74, 30);
@@ -363,12 +363,35 @@ vec4 coirRegion(float lu, float lv, float& h) {
     return vec4(c.x, c.y, c.z, 0.9f);
 }
 
+// Coarse agglomerated cork (coaster), carved out of the bark quadrant at lu, lv >= 0.72
+// (bark chips never sample there). cu, cv in 0..1 across the coaster disc.
+vec4 corkRegion(float cu, float cv, float& h) {
+    float w = 0.6f * fbm(cu * 9.0f, cv * 9.0f, 611, 2);
+    float g1 = vn(cu * 28.0f + w, cv * 28.0f - w, 612);          // granules ~5 texels
+    float g2 = vn(cu * 13.0f - w, cv * 13.0f + w, 613);
+    float gran = 0.6f * g1 + 0.4f * g2;
+    float pit = 1.0f - sstep(0.12f, 0.22f, gran);                // dark voids between granules
+    float tone = fbm(cu * 4.0f, cv * 4.0f, 614, 3);
+    vec3 c = mix3(srgb(112, 80, 54), srgb(156, 118, 82), sstep(0.3f, 0.8f, gran));
+    c = c * (0.88f + 0.24f * tone);
+    c = mix3(c, srgb(70, 48, 32), 0.55f * pit);
+    // a pale ring where the wet pot foot has stood (water stain, slightly smoother)
+    float r = std::hypot(cu - 0.5f, cv - 0.5f) * 2.0f;
+    float ring = sstep(0.70f, 0.76f, r) * (1.0f - sstep(0.80f, 0.86f, r)) * (0.6f + 0.4f * tone);
+    c = mix3(c, srgb(92, 66, 46), 0.5f * ring);
+    h = 0.35f + 0.5f * gran - 0.35f * pit;
+    return vec4(c.x, c.y, c.z, 0.86f + 0.08f * pit - 0.08f * ring);
+}
+
 vec4 potAtlas(float u, float v, float& h) {
     bool right = u >= 0.5f, top = v >= 0.5f;
     float lu = u * 2.0f - (right ? 1.0f : 0.0f), lv = v * 2.0f - (top ? 1.0f : 0.0f);
     if (!right && !top) return potRegion(lu, lv, h);
     if (right && !top) return soilRegion(lu, lv, h);
-    if (!right && top) return barkRegion(lu, lv, h);
+    if (!right && top) {
+        if (lu >= 0.72f && lv >= 0.72f) return corkRegion((lu - 0.72f) / 0.28f, (lv - 0.72f) / 0.28f, h);
+        return barkRegion(lu, lv, h);
+    }
     return coirRegion(lu, lv, h);
 }
 
@@ -606,6 +629,13 @@ D3_MODEL(floor_plant, "Monstera on a coir pole in a speckled stoneware planter",
     prof.push_back({0.157f, 0.295f});
     prof.push_back({0.154f, 0.270f});
     revolveHalves(m.b, prof, 28, 0.0f, 0.0f, 0.5f, kPotProfileLen);
+    for (Vertex& v : m.b.vertices) {
+        float a = std::atan2(v.pz, v.px);
+        float k = 1.0f + 0.006f * std::sin(2.0f * a + 0.7f) * sstep(0.02f, 0.3f, v.py) + 0.003f * std::sin(3.0f * a + 2.0f);
+        v.px *= k;
+        v.pz *= k;
+        v.py += 0.0015f * std::sin(a + 1.3f) * sstep(0.25f, 0.33f, v.py);  // rim not quite level
+    }
     m.emit(potM);
 
     // ---------------- soil ----------------
@@ -717,11 +747,12 @@ D3_MODEL(floor_plant, "Monstera on a coir pole in a speckled stoneware planter",
         {0, 0.52f, -48.0f, 0.34f, 64, 40, 0.44f, 18, 7, 1, 0.24f, 0.14f, 0.34f},
         {0, 0.58f, -14.0f, 0.30f, 64, 42, 0.42f, 24, 4, 0, 0.26f, 0.12f, 0.34f},
         {0, 0.64f, 40.0f, 0.32f, 66, 42, 0.46f, 18, -6, 0, 0.26f, 0.14f, 0.34f},
-        {0, 0.71f, -86.0f, 0.22f, 70, 48, 0.32f, 14, 0, 2, 0.22f, 0.12f, 0.30f},
-        {0, 0.78f, 84.0f, 0.25f, 72, 50, 0.34f, 16, 5, 1, 0.22f, 0.12f, 0.30f},
+        {0, 0.71f, -128.0f, 0.24f, 66, 44, 0.36f, 18, 0, 2, 0.22f, 0.12f, 0.30f},
+        {0, 0.78f, 132.0f, 0.26f, 68, 46, 0.38f, 20, 5, 1, 0.22f, 0.12f, 0.30f},
         {0, 0.82f, 30.0f, 0.30f, 70, 46, 0.44f, 14, -4, 1, 0.24f, 0.14f, 0.32f},
         {0, 0.86f, -6.0f, 0.36f, 72, 46, 0.48f, 12, -3, 0, 0.26f, 0.14f, 0.32f},
-        {0, 0.95f, -52.0f, 0.33f, 72, 50, 0.46f, 10, 8, 1, 0.22f, 0.14f, 0.30f},
+        {0, 0.95f, -165.0f, 0.30f, 70, 48, 0.42f, 14, 8, 1, 0.22f, 0.14f, 0.30f},
+        {0, 0.91f, 96.0f, 0.28f, 70, 46, 0.40f, 16, -4, 2, 0.24f, 0.12f, 0.32f},
         {0, 1.00f, 62.0f, 0.31f, 74, 52, 0.44f, 6, -6, 0, 0.22f, 0.14f, 0.30f},
         {0, 1.04f, 14.0f, 0.32f, 80, 64, 0.38f, -14, 0, 1, 0.16f, 0.18f, 0.20f},
     };
@@ -756,7 +787,9 @@ D3_MODEL(floor_plant, "Monstera on a coir pole in a speckled stoneware planter",
             sweep(green, pth, rr, 8, true, false, [&](float a, float l) { return stripUV(0, a, l / tot); });
         }
         // blade frame
-        float pitch = float(L.pitch) * kDegToRad, roll = float(L.roll) * kDegToRad;
+        float pitch = (float(L.pitch) + (m.rng.uniform() - 0.5f) * 10.0f) * kDegToRad;
+        float roll = (float(L.roll) + (m.rng.uniform() - 0.5f) * 12.0f) * kDegToRad;
+        float asym = (m.rng.uniform() - 0.5f) * 0.10f;  // one half hangs lower than the other
         vec3 fwd = h * std::cos(pitch) - Y * std::sin(pitch);
         vec3 ex = normalize(cross(fwd, Y));
         vec3 ez = cross(ex, fwd);
@@ -773,6 +806,8 @@ D3_MODEL(floor_plant, "Monstera on a coir pole in a speckled stoneware planter",
             z += 0.018f * (fbm(x * 3.0f + 5.0f, y * 3.0f, sd, 3) - 0.5f);
             z += 0.09f * (vn(y * 9.0f, x < 0 ? 0.0f : 7.0f, sd + 1) - 0.5f) * x * x * 4.0f;  // segments droop individually
             z += 0.06f * sstep(0.02f, -0.12f, y) * std::fabs(x);                         // basal lobes lift
+            z += asym * x * std::fabs(x) * 2.0f;                                          // lopsided droop
+            z += 0.012f * std::sin(y * 23.0f + x * 4.0f + float(li)) * sstep(0.18f, 0.5f, std::fabs(x));  // wavy margin
             return origin + exr * (x * L.L) + fwd * (y * L.L) + ezr * (z * L.L);
         };
         top.sheet(nu, nv, [&](float s, float t) { return leafPt((s - 0.5f) * 1.2f, -0.2f + t * 1.2f); });
@@ -897,7 +932,7 @@ D3_MODEL(floor_plant, "Monstera on a coir pole in a speckled stoneware planter",
         float sx = 0.008f + 0.010f * m.rng.uniform(), sz = 0.006f + 0.006f * m.rng.uniform(), sy = 0.0018f + 0.0014f * m.rng.uniform();
         MeshBuilder c;
         c.sphere({0, 0, 0}, 1.0f, 9, 5);
-        float cu = 0.15f + 0.7f * m.rng.uniform(), cv = 0.15f + 0.7f * m.rng.uniform();
+        float cu = 0.15f + 0.4f * m.rng.uniform(), cv = 0.15f + 0.4f * m.rng.uniform();  // stay clear of the cork patch
         float curl = (m.rng.uniform() < 0.5f ? 1.0f : -1.0f) * (2.0f + 4.0f * m.rng.uniform());
         uint32_t cs = 800u + uint32_t(placed) * 7u;
         for (Vertex& v : c.vertices) {
@@ -924,7 +959,205 @@ D3_MODEL(floor_plant, "Monstera on a coir pole in a speckled stoneware planter",
         ++placed;
     }
 
+    // ---------------- small details (life around the pot) ----------------
+    Material mck;
+    mck.name = "floor_plant/cork";
+    mck.albedo = vec3(1.0f);
+    mck.albedoTexture = potTex;
+    mck.normalTexture = potTex;
+    uint32_t corkM = m.material(mck);
+    Material mpl;
+    mpl.name = "floor_plant/plastic";
+    mpl.albedo = srgb(226, 224, 214);
+    mpl.roughness = 0.42f;
+    uint32_t plasticM = m.material(mpl);
+    Material mpr;
+    mpr.name = "floor_plant/perlite";
+    mpr.albedo = srgb(220, 218, 208);
+    mpr.roughness = 0.95f;
+    uint32_t perliteM = m.material(mpr);
+    Material mdl;
+    mdl.name = "floor_plant/dry_leaf";
+    mdl.albedo = srgb(136, 110, 76);  // papery tan, not orange
+    mdl.roughness = 0.82f;
+    mdl.transmission = 0.25f;
+    uint32_t dryM = m.material(mdl);
+    MeshBuilder cork, plastic, perlite, crumbs, dry;
+    // 1. cork coaster under the pot (the pot foot sits 4 mm into it), bevelled edges
+    {
+        std::vector<vec2> cp = {{0.0f, 0.0f}, {0.180f, 0.0f}, {0.184f, 0.0012f}, {0.1855f, 0.0030f}, {0.184f, 0.0048f},
+                                {0.180f, 0.0055f}, {0.0f, 0.0055f}};
+        cork.lathe({0, 0, 0}, cp, 48, false, false);
+        for (Vertex& v : cork.vertices) {
+            float a = std::atan2(v.pz, v.px);
+            float k = 1.0f + 0.004f * std::sin(3.0f * a + 1.0f);  // pressed cork, not a perfect disc
+            v.px *= k;
+            v.pz *= k;
+        }
+        for (Vertex& v : cork.vertices) {  // planar top-down map onto the cork patch
+            float cu = 0.5f + v.px / 0.38f, cv = 0.5f + v.pz / 0.38f;
+            v.u = 0.5f * (0.72f + 0.28f * clampf(cu, 0.002f, 0.998f));
+            v.v = 0.5f + 0.5f * (0.72f + 0.28f * clampf(cv, 0.002f, 0.998f));
+        }
+        cork.transform(translate({0.006f, 0, -0.004f}));
+    }
+    // 2. perlite grains in the soil (white, porous lumps)
+    for (int i = 0; i < 46; ++i) {
+        float a = m.rng.uniform() * 2 * kPi, rr = std::sqrt(m.rng.uniform()) * 0.15f;
+        float x = std::cos(a) * rr, z = std::sin(a) * rr;
+        float s = 0.0014f + 0.0016f * m.rng.uniform();
+        MeshBuilder g;
+        g.sphere({0, 0, 0}, 1.0f, 6, 4);
+        uint32_t gs = 1200u + uint32_t(i) * 5u;
+        for (Vertex& v : g.vertices) {
+            float k = 0.75f + 0.5f * vn(v.px * 3.0f + 5.0f, v.pz * 3.0f + v.py * 2.0f, gs);
+            v.px *= s * k;
+            v.py *= s * k * 0.8f;
+            v.pz *= s * k;
+        }
+        g.transform(translate({x, soilH(x, z) + s * 0.2f, z}) * rotateY(m.rng.uniform() * 6.0f));
+        perlite.append(g);
+    }
+    // 3. soil crumbs spilled on the cork and on the floor (repotting / watering)
+    for (int i = 0; i < 16; ++i) {
+        float a = (-40.0f + 110.0f * m.rng.uniform()) * kDegToRad;
+        float rr = (i < 10 ? 0.185f + 0.05f * m.rng.uniform() : 0.19f + 0.10f * m.rng.uniform());
+        if (i < 6) rr = 0.150f + 0.025f * m.rng.uniform();  // on the cork, around the foot
+        float x = std::sin(a) * rr, z = std::cos(a) * rr;
+        float y = rr < 0.183f ? 0.0055f : 0.0f;
+        float s = 0.0022f + 0.0030f * m.rng.uniform();
+        MeshBuilder c;
+        c.sphere({0, 0, 0}, 1.0f, 6, 4);
+        uint32_t cs = 1500u + uint32_t(i) * 3u;
+        for (Vertex& v : c.vertices) {
+            float k = 0.7f + 0.6f * vn(v.px * 2.5f + 9.0f, v.pz * 2.5f + v.py * 2.0f, cs);
+            v.px *= s * k;
+            v.py = (v.py * 0.6f + 0.25f) * s * k;
+            v.pz *= s * k;
+            v.u = 0.75f + v.px * 2.0f;
+            v.v = 0.25f + v.pz * 2.0f;
+        }
+        c.transform(translate({x, y, z}));
+        crumbs.append(c);
+    }
+    // 4. plant label stake (blank white plastic, weathered), pushed in at a slant
+    {
+        MeshBuilder lb;
+        lb.roundedBox({-0.0075f, -0.035f, -0.0006f}, {0.0075f, 0.068f, 0.0006f}, 0.0005f, 2);
+        lb.transform(translate({0.085f, soilY, 0.095f}) * rotateY(0.6f) * rotX(-12.0f));
+        plastic.append(lb);
+    }
+    // 5. two fertiliser spikes, tops showing
+    for (int i = 0; i < 2; ++i) {
+        float x = i ? -0.11f : 0.04f, z = i ? -0.02f : -0.12f;
+        MeshBuilder sp;
+        sp.roundedBox({-0.0035f, -0.04f, -0.0035f}, {0.0035f, 0.024f, 0.0035f}, 0.0012f);
+        sp.transform(translate({x, soilH(x, z), z}) * rotZ(i ? 8.0f : -6.0f) * rotX(i ? 5.0f : -9.0f));
+        plastic.append(sp);
+    }
+    // 6. soft plastic plant clip holding the climbing stem to the pole
+    {
+        float cy = 0.655f;
+        vec3 pc = poleAt(cy), sc = stemPoint(0, cy);
+        vec3 ax = normalize(sc - pc), bx = normalize(cross(vec3(0, 1, 0), ax));
+        vec3 mid = (pc + sc) * 0.5f;
+        float half = length(sc - pc) * 0.5f + 0.012f;
+        std::vector<vec3> pth;
+        for (int i = 0; i <= 24; ++i) {
+            float a = 2 * kPi * float(i) / 24.0f;
+            pth.push_back(mid + ax * (std::cos(a) * half) + bx * (std::sin(a) * (poleR + 0.0022f)));
+        }
+        std::vector<float> rr(pth.size(), 0.0018f);
+        sweep(plastic, pth, rr, 6, false, false);
+        MeshBuilder tmp;  // latch
+        tmp.roundedBox({-0.004f, -0.0035f, -0.0025f}, {0.004f, 0.0035f, 0.0025f}, 0.001f);
+        vec3 lp = mid - ax * half;
+        tmp.transform(translate(lp) * rotateY(std::atan2(ax.x, ax.z)));
+        plastic.append(tmp);
+    }
+    // 7. pruned petiole stub on the old stem, callused brown cut
+    {
+        vec3 p0 = stemPoint(0, 0.43f);
+        vec3 out = normalize(vec3(p0.x - poleAt(0.43f).x, 0.0f, p0.z - poleAt(0.43f).z));
+        std::vector<vec3> pth = {p0, p0 + out * 0.012f + vec3(0, 0.008f, 0), p0 + out * 0.022f + vec3(0, 0.017f, 0)};
+        sweep(green, pth, {0.0058f, 0.0052f, 0.0049f}, 10, false, false, [&](float a, float l) { return stripUV(0, a, 0.05f + l); });
+        MeshBuilder cap;
+        cap.sphere({0, 0, 0}, 0.0049f, 10, 4);
+        for (Vertex& v : cap.vertices) v.py *= 0.35f;
+        vec3 d = normalize(pth[2] - pth[1]);
+        cap.transform(translate(pth[2]) * rotateY(std::atan2(d.x, d.z)) * rotX(90.0f - std::asin(clampf(d.y, -1.0f, 1.0f)) / kDegToRad));
+        for (Vertex& v : cap.vertices) {
+            vec2 uv = stripUV(2, 0.5f, 0.9f);
+            v.u = uv.x;
+            v.v = uv.y;
+        }
+        brown.append(cap);
+    }
+    // 8. a fallen juvenile leaf on the floor, dried, curled at the edges
+    {
+        const float L = 0.13f, Wd = 0.10f;
+        auto leafPt = [&](float s, float t) {
+            // heart-shaped juvenile blade: t along the midrib, s across
+            float w = Wd * 0.5f * std::sin(kPi * std::pow(t, 0.75f)) * (1.0f + 0.25f * (1.0f - t));
+            float x = (s * 2 - 1) * w;
+            float z = t * L - 0.018f * (1.0f - std::fabs(s * 2 - 1)) * (t < 0.12f ? 1.0f : 0.0f);
+            float curl = 0.007f * (s * 2 - 1) * (s * 2 - 1) + 0.006f * t * t + 0.002f * std::sin(t * 9.0f + s * 4.0f);
+            return vec3(x, 0.0015f + curl, z);
+        };
+        dry.sheet(10, 14, leafPt);
+        std::vector<vec3> pet = {{0, 0.0016f, 0.0f}, {0.004f, 0.003f, -0.04f}, {0.012f, 0.0016f, -0.085f}};
+        sweep(dry, pet, {0.0026f, 0.0022f, 0.0019f}, 6, false, true);
+        // raised dry veins: midrib and curved side veins, slightly darker (root material)
+        MeshBuilder veins;
+        const vec3 up(0, 0.0005f, 0);
+        std::vector<vec3> mid;
+        std::vector<float> mr;
+        for (int i = 1; i <= 10; ++i) {
+            float t = 0.08f + 0.88f * float(i - 1) / 9.0f;
+            mid.push_back(leafPt(0.5f, t) + up);
+            mr.push_back(0.0013f * (1.0f - 0.7f * t));
+        }
+        sweep(veins, mid, mr, 4, false, true);
+        for (int k = 0; k < 5; ++k) {
+            float t0 = 0.18f + 0.15f * float(k);
+            for (float sd : {-1.0f, 1.0f}) {
+                std::vector<vec3> vp;
+                std::vector<float> vr;
+                for (int i = 0; i <= 5; ++i) {
+                    float a = float(i) / 5.0f;
+                    vp.push_back(leafPt(0.5f + sd * 0.42f * a, t0 + 0.12f * a * a) + up);
+                    vr.push_back(0.0006f * (1.0f - 0.6f * a));
+                }
+                sweep(veins, vp, vr, 3, false, true);
+            }
+        }
+        veins.transform(translate({0.27f, 0, 0.17f}) * rotateY(2.3f));
+        brown.append(veins);
+        dry.transform(translate({0.27f, 0, 0.17f}) * rotateY(2.3f));
+    }
+    // 9. an offcut of twine dropped on the cork
+    {
+        std::vector<vec3> pth;
+        std::vector<float> rr;
+        for (int i = 0; i <= 12; ++i) {
+            float t = float(i) / 12.0f;
+            pth.push_back(vec3(0.13f + 0.05f * t, 0.0068f, 0.10f + 0.03f * std::sin(t * 5.0f) - 0.02f * t));
+            rr.push_back(0.0012f);
+        }
+        sweep(twine, pth, rr, 5, true, true);
+    }
+
     // ---------------- emit ----------------
+    m.b = std::move(cork);
+    m.emit(corkM);
+    m.b = std::move(plastic);
+    m.emit(plasticM);
+    m.b = std::move(perlite);
+    m.emit(perliteM);
+    m.b = std::move(crumbs);
+    m.emit(soilM);
+    m.b = std::move(dry);
+    m.emit(dryM, true);
     m.b = std::move(top);
     m.emit(leafTop);
     m.b = std::move(under);

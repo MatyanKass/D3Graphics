@@ -13,7 +13,7 @@ using namespace showcase;
 
 constexpr float kL = 1.0f;       // half length (x)
 constexpr float kW = 0.70f;      // half width (z)
-constexpr float kBody = 0.008f;  // pile body thickness (strands go on top)
+constexpr float kBody = 0.011f;  // pile body thickness (strands go on top)
 constexpr float kKilimH = 0.0042f;
 constexpr float kKilim = 0.026f;  // flat-woven strip at the short ends
 constexpr float kEdgeR = 0.0045f; // rolled long edge (overcast selvedge)
@@ -45,24 +45,27 @@ float ridge(float x, float z, vec2 a, vec2 b, float h, float w, float bend) {
 float lift(float x, float z) {
     float l = 0.0f;
     // a ridge pushed in from the window-side long edge (chair traffic)
-    l += ridge(x, z, {0.32f, 0.74f}, {0.60f, 0.08f}, 0.0055f, 0.07f, 0.05f);
+    l += ridge(x, z, {0.32f, 0.74f}, {0.60f, 0.08f}, 0.0095f, 0.075f, 0.06f);
     // a smaller one near the door side
-    l += ridge(x, z, {-0.50f, -0.74f}, {-0.30f, -0.26f}, 0.0035f, 0.05f, -0.03f);
+    l += ridge(x, z, {-0.50f, -0.74f}, {-0.30f, -0.26f}, 0.0060f, 0.055f, -0.03f);
     // the corner by the bed curls up a little
     float dc = std::sqrt((x + kL) * (x + kL) + (z - kW) * (z - kW));
     float c = std::fmax(0.0f, 1.0f - dc / 0.24f);
-    l += 0.0065f * c * c;
+    l += 0.0120f * c * c;
+    // long edges: hand-knotted rugs wave a little where the selvedge is pulled tighter
+    float ez = sstep(kW - 0.10f, kW, std::fabs(z));
+    l += ez * 0.0030f * std::fmax(0.0f, std::sin(x * 7.3f + (z > 0 ? 1.1f : 4.0f)) + 0.25f * std::sin(x * 17.0f));
     // very soft undulation of a rug that is not perfectly flat
-    l += 0.0012f * sstep(0.56f, 0.82f, fbm2(x * 2.2f + 3.0f, z * 2.2f + 7.0f, 731, 3));
+    l += 0.0022f * sstep(0.56f, 0.82f, fbm2(x * 2.2f + 3.0f, z * 2.2f + 7.0f, 731, 3));
     return l;
 }
 // ---- Pattern (in rug metres X along length, Z across) ----
 struct Pat {
     float dark = 0, terra = 0, wear = 0;
 };
-float lineM(float dist, float hw) { return 1.0f - sstep(hw - 0.0036f, hw + 0.0036f, std::fabs(dist)); }
+float lineM(float dist, float hw) { return 1.0f - sstep(hw - 0.0052f, hw + 0.0058f, std::fabs(dist)); }
 float wob(float t, float k, uint32_t s) { return (fbm2(t * 5.0f, k * 3.7f, s, 3) - 0.5f) * 0.012f; }
-float widthJ(float t, float k, uint32_t s) { return 0.0064f + 0.0034f * (noise2(t * 9.0f, k * 5.1f, s) - 0.5f) * 2.0f; }
+float widthJ(float t, float k, uint32_t s) { return 0.0062f + 0.0030f * (noise2(t * 9.0f, k * 5.1f, s) - 0.5f) * 2.0f + 0.0016f * (noise2(t * 41.0f, k * 7.3f, s + 1) - 0.5f) * 2.0f; }
 
 Pat pattern(float X, float Z) {
     Pat p;
@@ -183,7 +186,7 @@ vec4 rugAlbedo(float u, float v) {
     float X = u * 2.0f * kL - kL, Z = v * 2.0f * kW - kW;
     float ax = std::fabs(X), az = std::fabs(Z);
     // Natural wool: slightly varying cream, abrash bands across the length
-    vec3 cream = srgb(222, 205, 174);
+    vec3 cream = srgb(226, 205, 168);
     float abr = noise2(X * 3.1f, 0.5f, 41) - 0.5f + 0.5f * (noise2(X * 9.0f, 1.5f, 42) - 0.5f);
     vec3 c = cream * vec3(1.0f + 0.05f * abr, 1.0f + 0.035f * abr, 1.0f + 0.01f * abr);
     float fleck = fbm2(X * 70.0f, Z * 70.0f, 43, 3);
@@ -209,8 +212,10 @@ vec4 rugAlbedo(float u, float v) {
 
     // Selvedge (overcast long edges): dark wrapped wool; kilim strips: flat cream weave
     float selv = sstep(kW - kSelv - 0.0015f, kW - kSelv + 0.0015f, az);
-    vec3 sc = srgb(70, 62, 56) * (0.85f + 0.3f * fbm2(X * 40.0f, Z * 200.0f, 48, 2));
-    c = c * (1.0f - selv) + sc * selv;
+    vec3 sc = srgb(96, 86, 76) * (0.80f + 0.4f * fbm2(X * 40.0f, Z * 200.0f, 48, 2));
+    // wrapped edge yarn is not solid black: cream warp peeks through, colour varies along it
+    sc = sc * (0.85f + 0.3f * fbm2(X * 3.0f, Z, 49, 2));
+    c = c * (1.0f - 0.85f * selv) + sc * (0.85f * selv);
 
     // Wear (greyer, slightly darker, flatter fibres) and dust at the edges
     float g = (c.x + c.y + c.z) / 3.0f;
@@ -219,6 +224,35 @@ vec4 rugAlbedo(float u, float v) {
     rough -= 0.05f * w;
     float edge = std::fmin(kL - ax, kW - az);
     c = c * (0.93f + 0.07f * sstep(0.0f, 0.06f, edge));
+    // crushed / brushed pile: irregular patches where the fibres lean the other way read
+    // lighter or darker (shading like a brushed velvet), with soft domain-warped borders
+    float wx = X + 0.12f * fbm2(X * 2.0f, Z * 2.0f, 53, 2), wz = Z + 0.12f * fbm2(X * 2.0f + 7.0f, Z * 2.0f, 54, 2);
+    float shade = sstep(0.42f, 0.62f, fbm2(wx * 2.4f, wz * 2.4f, 55, 3));
+    c = c * (0.91f + 0.16f * shade);
+    rough += 0.03f * (0.5f - shade);
+    // foot traffic: a soft greyish soiling across the walking line (towards the door, -Z)
+    float traffic = std::exp(-((Z + 0.25f) * (Z + 0.25f)) / 0.08f) * (0.6f + 0.6f * fbm2(X * 3.0f, Z * 5.0f, 56, 3));
+    float gg = (c.x + c.y + c.z) / 3.0f;
+    c = c * (1.0f - 0.10f * traffic) + vec3(gg * 0.8f, gg * 0.78f, gg * 0.74f) * (0.10f * traffic);
+    rough -= 0.04f * traffic;  // matted fibres are a touch glossier
+    // an old, well-washed tea stain: faint ring darker at its rim
+    {
+        float dx = X - 0.42f, dz = Z - 0.18f;
+        float rr = std::sqrt(dx * dx * 1.3f + dz * dz) + 0.025f * fbm2(X * 18.0f, Z * 18.0f, 57, 2);
+        float body = 1.0f - sstep(0.06f, 0.085f, rr);
+        float rim = std::exp(-((rr - 0.08f) * (rr - 0.08f)) / 0.00008f);
+        float stain = 0.05f * body + 0.08f * rim;
+        c = c * vec3(1.0f - stain * 0.8f, 1.0f - stain, 1.0f - stain * 1.4f);
+    }
+    // fine dust settled into the pile near the long edges and corners (grey, rough)
+    float dust = (1.0f - sstep(0.0f, 0.10f, edge)) * fbm2(X * 30.0f, Z * 30.0f, 58, 2);
+    c = c * (1.0f - 0.10f * dust) + vec3(0.36f, 0.35f, 0.33f) * (0.10f * dust);
+    rough += 0.03f * dust;
+    // individual knots: a faint per-knot value shift (6 mm, ~3 texels) gives the hand-made grain
+    {
+        int ix = int(std::floor(X / 0.006f)), iz = int(std::floor(Z / 0.006f));
+        c = c * (0.965f + 0.07f * hash01(ix, iz, 79));
+    }
     return vec4(c.x, c.y, c.z, clampf(rough, 0.0f, 1.0f));
 }
 
@@ -319,7 +353,7 @@ D3_MODEL(rug, "Hand-knotted berber-style wool rug with fringes", 2.14f, 0.02f, 1
     pileMat.albedo = vec3(1.0f);  // strand tips: the shader darkens towards the roots
     uint32_t pileM = m.material(pileMat);
 
-    const float cordR = 0.0013f;
+    const float cordR = 0.0017f;
     Material cord;
     cord.name = "rug/cord";
     cord.albedo = vec3(1.0f);
@@ -352,6 +386,10 @@ D3_MODEL(rug, "Hand-knotted berber-style wool rug with fringes", 2.14f, 0.02f, 1
         float drop = std::fmin(a.drop + b.drop, kBody * 0.9f);
         float side = std::fmax(a.side, b.side);
         float y = lerpf(yt - drop, yb + 0.0004f, side);
+        // hand-made outline: not a perfect rectangle (slightly wavy sides, one end wider)
+        z *= 1.0f + 0.004f * (x / kL);
+        z += (std::fabs(z) / kW) * 0.0035f * (noise2(x * 2.6f, z > 0 ? 3.0f : 9.0f, 733) - 0.5f) * 2.0f;
+        x += (std::fabs(x) / kL) * 0.003f * (noise2(z * 3.1f, x > 0 ? 5.0f : 11.0f, 734) - 0.5f) * 2.0f;
         return vec3(x, y, z);
     };
     {
@@ -400,10 +438,10 @@ D3_MODEL(rug, "Hand-knotted berber-style wool rug with fringes", 2.14f, 0.02f, 1
         p.material = pileM;
         p.uvU = vec3(0.5f / kL, 0.0f, 0.5f);
         p.uvV = vec3(0.0f, 0.5f / kW, 0.5f);
-        p.height = 0.0100f;
+        p.height = 0.0125f;
         p.strandWidth = 0.0010f;
         p.density = 80000.0f;
-        p.lean = 0.25f;
+        p.lean = 0.32f;
         m.pile(p);
     }
 
@@ -421,7 +459,7 @@ D3_MODEL(rug, "Hand-knotted berber-style wool rug with fringes", 2.14f, 0.02f, 1
             prof.push_back({xo - r + r * std::sin(a), h - r + r * std::cos(a)});
         }
         prof.push_back({xo, 0.0003f});
-        const int nu = int(prof.size()) - 1, nv = 50;
+        const int nu = int(prof.size()) - 1, nv = 120;
         const float z0 = -kW + 0.0035f;
         for (int end = 0; end < 2; ++end) {
             float sgn = end ? 1.0f : -1.0f;
@@ -435,8 +473,11 @@ D3_MODEL(rug, "Hand-knotted berber-style wool rug with fringes", 2.14f, 0.02f, 1
                 float z = end ? -z0 + 2.0f * z0 * t : z0 - 2.0f * z0 * t;
                 x *= sgn;
                 // a slightly irregular weave edge
-                float wv = 0.0006f * (noise2(z * 40.0f, float(end), 71) - 0.5f) * (f > 0.0f || i > 0 ? 1.0f : 0.0f);
-                return vec3(x + sgn * wv, y + lift(x, z), z);
+                float wv = (0.0006f * (noise2(z * 40.0f, float(end), 71) - 0.5f) + 0.0030f * (noise2(z * 5.0f, float(end) + 7.0f, 75) - 0.5f) * float(i >= nu / 2)) * (f > 0.0f || i > 0 ? 1.0f : 0.0f);
+                // the flat weave follows the rug's waves and buckles softly on its own
+                float rip = 0.0026f * std::fmax(0.0f, std::sin(z * 9.0f + 2.3f * float(end)) + 0.3f * std::sin(z * 23.0f + float(end))) +
+                            0.0008f * (noise2(z * 6.0f, 3.0f + float(end), 74) - 0.5f);
+                return vec3(x + sgn * wv, y + lift(x, z) + rip * (y > 0.001f ? 1.0f : 0.7f), z);
             });
             for (auto& vtx : kb.vertices) {
                 float arc = vtx.u;
@@ -470,37 +511,37 @@ D3_MODEL(rug, "Hand-knotted berber-style wool rug with fringes", 2.14f, 0.02f, 1
 
     // ---------------- fringes: knotted warp groups lying on the floor ----------------
     {
-        const int groups = 57;
+        const int groups = 62;
         for (int end = 0; end < 2; ++end) {
             float sgn = end ? 1.0f : -1.0f;
             float comb = m.rng.range(-0.12f, 0.12f);  // the fringe is combed a bit to one side
             for (int g = 0; g < groups; ++g) {
                 float z = -kW + 0.016f + (2.0f * kW - 0.032f) * (float(g) + 0.5f) / groups + m.rng.range(-0.003f, 0.003f);
                 float x0 = sgn * kL;
-                float kx = sgn * (kL + m.rng.range(0.0045f, 0.0075f));
+                float kx = sgn * (kL + m.rng.range(0.0030f, 0.0055f));
                 float ky = std::fmax(0.0029f, lift(x0, z) + 0.0029f);
                 MeshBuilder knot;
                 knot.sphere({0, 0, 0}, 1.0f, 6, 4);
                 float ks = m.rng.range(0.85f, 1.15f);
-                knot.transform(translate({kx, ky, z}) * rotateY(m.rng.range(-0.5f, 0.5f)) * scale(vec3(0.0060f, 0.0026f, 0.0040f) * ks));
+                knot.transform(translate({kx, ky, z}) * rotateY(m.rng.range(-0.5f, 0.5f)) * scale(vec3(0.0055f, 0.0028f, 0.0050f) * ks));
                 for (auto& vtx : knot.vertices) { vtx.u *= 0.01f; vtx.v *= 0.01f; }
                 m.b.append(knot);
                 // three threads per knot, falling to the floor and wandering a little
                 float baseAng = comb + m.rng.range(-0.15f, 0.15f);
                 float glen = m.rng.range(0.056f, 0.074f);
-                for (int t = 0; t < 3; ++t) {
+                for (int t = 0; t < 4; ++t) {
                     float len = glen * m.rng.range(0.9f, 1.08f);
-                    float ang = baseAng + (float(t) - 1.0f) * m.rng.range(0.06f, 0.16f);
-                    float yl = cordR + 0.0002f + 0.0009f * float((t + g) % 3);
+                    float ang = baseAng + (float(t) - 1.5f) * m.rng.range(0.04f, 0.12f);
+                    float yl = cordR + 0.0001f + 0.0012f * float((t * 3 + g) % 4 == 0);
                     float sd = float(g * 7 + t * 3 + end * 131);
                     std::vector<vec3> pts;
-                    const int np = 6;
-                    float px = kx, pz = z + (float(t) - 1.0f) * 0.0016f;
+                    const int np = 5;
+                    float px = kx, pz = z + (float(t) - 1.5f) * 0.0013f;
                     for (int i = 0; i < np; ++i) {
                         float s = float(i) / (np - 1);
                         if (i > 0) {
                             float step = len / (np - 1);
-                            float a = ang + 1.1f * (noise2(sd * 0.37f + s * 1.8f, sd * 0.11f, 64) - 0.5f) * s;
+                            float a = ang + 1.6f * (noise2(sd * 0.37f + s * 1.8f, sd * 0.11f, 64) - 0.5f) * s;
                             px += sgn * std::cos(a) * step;
                             pz += std::sin(a) * step;
                         }
@@ -512,9 +553,163 @@ D3_MODEL(rug, "Hand-knotted berber-style wool rug with fringes", 2.14f, 0.02f, 1
                     float off = m.rng.uniform();
                     for (auto& vtx : tb.vertices) vtx.v += off * 0.5f;
                     m.b.append(tb);
+                    // frayed tip: the plies come apart into a thin, splayed wisp
+                    {
+                        vec3 e = pts[size_t(np - 1)], d = pts[size_t(np - 1)] - pts[size_t(np - 2)];
+                        float dl = length(d);
+                        d = d * (1.0f / std::fmax(dl, 1e-6f));
+                        float sp = m.rng.range(-0.6f, 0.6f);
+                        vec3 side(-d.z, 0.0f, d.x);
+                        float fl = m.rng.range(0.006f, 0.014f);
+                        std::vector<vec3> w = {e - d * 0.002f, e + (d + side * sp * 0.5f) * (fl * 0.5f) + vec3(0, 0.0004f, 0),
+                                               e + (d + side * sp) * fl + vec3(0, -0.0006f, 0)};
+                        w[2].y = std::fmax(w[2].y, 0.0006f);
+                        MeshBuilder fb;
+                        fb.tube(w, cordR * 0.45f, 3, false);
+                        m.b.append(fb);
+                    }
                 }
             }
         }
         m.emit(fringeM);
+    }
+    // ---------------- life on the rug: stray fibres, lint, things put down ----------------
+    auto onTop = [&](float x, float z) { return lift(x, z) + kBody + 0.0085f; };
+    {
+        // loose tufts pulled up from the pile and stray yarn bits lying on it
+        for (int k = 0; k < 14; ++k) {
+            float x = m.rng.range(-0.85f, 0.85f), z = m.rng.range(-0.6f, 0.6f);
+            float a = m.rng.range(0.0f, 6.28f), len = m.rng.range(0.012f, 0.035f);
+            std::vector<vec3> w;
+            for (int i = 0; i < 4; ++i) {
+                float t = float(i) / 3.0f;
+                float aa = a + 1.2f * t * t;
+                float xx = x + std::cos(aa) * len * t, zz = z + std::sin(aa) * len * t;
+                w.push_back({xx, onTop(xx, zz) + 0.0015f * std::sin(kPi * t), zz});
+            }
+            MeshBuilder tb;
+            tb.tube(w, 0.0006f, 3, true);
+            m.b.append(tb);
+        }
+        // the edge ends of the overcast selvedge: a pulled loop sticking out of one long side
+        {
+            float x0 = 0.42f, z0 = kW + 0.001f;
+            std::vector<vec3> w;
+            for (int i = 0; i <= 6; ++i) {
+                float t = float(i) / 6.0f;
+                w.push_back({x0 + 0.010f * t, 0.004f + 0.006f * std::sin(kPi * t), z0 + 0.008f * std::sin(kPi * t)});
+            }
+            MeshBuilder tb;
+            tb.tube(w, 0.0012f, 4, true);
+            m.b.append(tb);
+        }
+        m.emit(fringeM);
+    }
+    {
+        // lint / fluff balls in the pile near the edges (grey dust and fibre)
+        Material lint;
+        lint.name = "rug/lint";
+        lint.albedo = srgb(168, 162, 156);
+        lint.roughness = 0.98f;
+        uint32_t lintM = m.material(lint);
+        for (int k = 0; k < 9; ++k) {
+            float x = (k % 2 ? 1.0f : -1.0f) * m.rng.range(0.6f, 0.95f), z = m.rng.range(-0.66f, 0.66f);
+            if (k > 5) { x = m.rng.range(-0.9f, 0.9f); z = (k % 2 ? 1.0f : -1.0f) * m.rng.range(0.58f, 0.66f); }
+            MeshBuilder sb;
+            sb.sphere({0, 0, 0}, 1.0f, 8, 5);
+            float r = m.rng.range(0.0015f, 0.0035f);
+            for (auto& v : sb.vertices) {
+                float n = 0.75f + 0.5f * noise3(v.px * 3.0f, v.py * 3.0f, v.pz * 3.0f, uint32_t(90 + k));
+                v.px *= n; v.py *= n * 0.7f; v.pz *= n;
+            }
+            sb.transform(translate({x, onTop(x, z) - 0.002f, z}) * scale(vec3(r)));
+            m.b.append(sb);
+        }
+        m.emit(lintM);
+    }
+    {
+        // a coin dropped near the pouf side (worn, bevelled rim)
+        Material coin;
+        coin.name = "rug/coin";
+        coin.albedo = vec3(0.90f, 0.72f, 0.50f) * 0.85f;
+        coin.metallic = 1.0f;
+        coin.roughness = 0.38f;
+        uint32_t coinM = m.material(coin);
+        std::vector<vec2> pr = {{0.0f, 0.0f}, {0.0098f, 0.0f}, {0.0108f, 0.0004f}, {0.0110f, 0.0010f}, {0.0108f, 0.0016f},
+                                {0.0098f, 0.0019f}, {0.0094f, 0.0016f}, {0.0060f, 0.0015f}, {0.0040f, 0.0016f}, {0.0f, 0.0016f}};
+        m.b.lathe({0, 0, 0}, pr, 28, false, false);
+        float x = 0.78f, z = -0.38f;
+        // half sunk in the pile, tilted on the strands
+        m.b.transform(translate({x, onTop(x, z) - 0.0035f, z}) * rotX(9.0f) * rotZ(-5.0f));
+        m.emit(coinM);
+    }
+    {
+        // a small note folded in four, dropped and half opened
+        Material paper;
+        paper.name = "rug/paper";
+        paper.albedo = srgb(226, 222, 210);
+        paper.roughness = 0.85f;
+        uint32_t paperM = m.material(paper);
+        const float pw = 0.105f, ph = 0.074f;
+        float x0 = -0.30f, z0 = 0.30f;
+        m.b.sheet(16, 12, [&](float s, float t) {
+            float px = (s - 0.5f) * pw, pz = (t - 0.5f) * ph;
+            // centre fold rises (tent), the half-open quarter fold curls up a little
+            float y = 0.0060f * (1.0f - std::fabs(s - 0.5f) * 2.0f) + 0.0035f * std::pow(std::fabs(t - 0.5f) * 2.0f, 2.0f) * s;
+            float c = std::cos(0.45f), sn = std::sin(0.45f);
+            float wx = x0 + px * c - pz * sn, wz = z0 + px * sn + pz * c;
+            return vec3(wx, onTop(wx, wz) - 0.002f + y, wz);
+        });
+        m.emit(paperM, true);
+    }
+    {
+        // a dry leaf fallen from the window plant
+        Material leaf;
+        leaf.name = "rug/leaf";
+        leaf.albedo = srgb(140, 104, 58);
+        leaf.roughness = 0.7f;
+        uint32_t leafM = m.material(leaf);
+        float x0 = 0.55f, z0 = 0.48f, L = 0.062f;
+        m.b.sheet(14, 6, [&](float s, float t) {
+            float w = 0.024f * std::sin(kPi * std::pow(s, 0.8f)) * (1.0f - 0.25f * s);
+            float a = (t - 0.5f) * 2.0f;
+            float px = (s - 0.5f) * L, pz = a * w;
+            // dried: edges curl up, tip twists, midrib sags
+            float y = 0.007f * a * a + 0.004f * s * s * a + 0.002f * std::sin(kPi * s);
+            float c = std::cos(-0.9f), sn = std::sin(-0.9f);
+            float wx = x0 + px * c - pz * sn, wz = z0 + px * sn + pz * c;
+            return vec3(wx, onTop(wx, wz) - 0.0025f + y, wz);
+        });
+        // stalk
+        {
+            float c = std::cos(-0.9f), sn = std::sin(-0.9f);
+            std::vector<vec3> st;
+            for (int i = 0; i < 3; ++i) {
+                float px = -0.5f * L - 0.007f * float(i), pz = 0.0015f * float(i * i);
+                float wx = x0 + px * c - pz * sn, wz = z0 + px * sn + pz * c;
+                st.push_back({wx, onTop(wx, wz) - 0.0010f + 0.0012f * float(i), wz});
+            }
+            m.b.tube(st, 0.0008f, 4, true);
+        }
+        m.emit(leafM, true);
+    }
+    {
+        // a fabric hair tie lying where it was pulled off
+        Material ht;
+        ht.name = "rug/hairtie";
+        ht.albedo = srgb(52, 58, 82);
+        ht.roughness = 0.75f;
+        uint32_t htM = m.material(ht);
+        float x0 = -0.62f, z0 = -0.18f;
+        std::vector<vec3> w;
+        for (int i = 0; i <= 36; ++i) {
+            float a = 2.0f * kPi * float(i) / 36.0f;
+            float R = 0.0135f * (1.0f + 0.12f * std::sin(2.0f * a + 0.7f));
+            float x = x0 + R * std::cos(a) * 1.15f, z = z0 + R * std::sin(a);
+            w.push_back({x, onTop(x, z) - 0.0012f + 0.0018f * std::max(0.0f, std::sin(a * 2.0f)), z});
+        }
+        w.back() = w.front();
+        m.b.tube(w, 0.0024f, 8, false);
+        m.emit(htM);
     }
 }

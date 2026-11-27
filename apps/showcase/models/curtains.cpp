@@ -58,7 +58,7 @@ constexpr float kSheerTop = 2.474f, kSheerHem = 0.90f;
 // Drapes
 constexpr int kFronts = 5;                     // forward folds; clip rings between them
 constexpr float kDrapeLead = 1.130f, kDrapeSpan = 0.190f;
-constexpr float kDrapeTop = 2.452f, kDrapeFloor = 0.010f;
+constexpr float kDrapeTop = 2.452f, kDrapeFloor = 0.004f;
 constexpr float kDrapeFlat = 1.10f;            // flat fabric width of one drape, m
 constexpr float kLinenTile = 0.40f;
 
@@ -85,14 +85,25 @@ SheerSample sheerSample(float u, float v) {
     float cord = std::fmax(1.0f - smooth(0.0f, 0.0035f, std::fabs(top - 0.018f)), 1.0f - smooth(0.0f, 0.0035f, std::fabs(top - 0.058f)));
     // hem: 7 cm double fold, the weighted cord in its bottom 6 mm
     float bot = (1.0f - v) * 1.574f;             // metres from the hem
-    float hem = 1.0f - smooth(0.068f, 0.073f, bot);
+    // hand-pressed hem: the fold line wanders by a few mm along the width
+    float hemW = 0.070f + 0.006f * (pfbm(u * 14.0f, 0.5f, 14, 2, 311, 3) - 0.5f) * 2.0f;
+    float hem = 1.0f - smooth(hemW - 0.003f, hemW + 0.002f, bot);
+    // stitch line 5 mm above the fold, dashes ~4 mm
+    float stitch = (1.0f - smooth(0.0f, 0.004f, std::fabs(bot - (hemW - 0.008f)))) * smooth(0.35f, 0.55f, pnoise(u * 250.0f, 0.3f, 250, 1, 312));
     float hemCord = 1.0f - smooth(0.004f, 0.007f, bot);
     op = op + (1.0f - op) * 0.55f * sideHem;
-    op = op + (1.0f - op) * 0.52f * hem;
+    op = op + (1.0f - op) * 0.68f * hem;
     op = op + (1.0f - op) * 0.80f * hemCord;
     op = op * (1.0f - tape) + (0.88f + 0.06f * cord) * tape;
-    h += 0.15f * hem + 0.2f * tape * cord;
-    vec3 c = srgb(236, 232, 220) * (0.97f + 0.05f * cloud + 0.02f * slub);
+    // warp-density bands from the loom: soft vertical stripes 1-3 cm wide
+    float bands = pfbm(u * 70.0f, v * 2.0f, 70, 2, 313, 2);
+    op += 0.06f * (bands - 0.5f);
+    op = op + (1.0f - op) * 0.35f * stitch;
+    h += 0.15f * hem + 0.2f * tape * cord + 0.15f * stitch;
+    vec3 c = srgb(236, 232, 220) * (0.97f + 0.05f * cloud + 0.02f * slub + 0.02f * (bands - 0.5f));
+    // the hem greys a little from the sill and the radiator draft (dust lodges in the fold)
+    float grime = (1.0f - smooth(0.0f, 0.12f, bot)) * (0.5f + 0.5f * cloud);
+    c = c * (1.0f - 0.07f * grime) * (1.0f + 0.03f * hem);
     c = c * (1.0f - tape) + srgb(240, 238, 230) * tape * (1.0f - 0.06f * cord);
     return {c, 0.88f - 0.04f * slub, clampf(op, 0.0f, 1.0f), clampf(h, 0.0f, 1.0f)};
 }
@@ -122,7 +133,11 @@ LinenSample linenSample(float u, float v) {
     float crease = 0.65f * cr1 * cr1 + 0.35f * cr2 * cr2;
     c = c * (0.97f + 0.05f * crease);
     float h = 0.5f + 0.10f * (weftY - 0.5f) + 0.10f * (warpY - 0.5f) + 0.12f * slubH + 0.1f * slubV + 0.35f * (crease - 0.5f);
-    return {c, 0.86f + 0.08f * fine - 0.05f * slubH, clampf(h, 0.0f, 1.0f)};
+    // pilling: small fibre balls (2-4 mm, >= 5 texels), slightly lighter and raised
+    float pill = smooth(0.80f, 0.90f, pnoise(u * 140.0f, v * 140.0f, 140, 140, 412)) * smooth(0.45f, 0.7f, mott);
+    c = c * (1.0f + 0.06f * pill);
+    h += 0.12f * pill;
+    return {c, 0.86f + 0.08f * fine - 0.05f * slubH + 0.04f * pill, clampf(h, 0.0f, 1.0f)};
 }
 
 // ---- Geometry helpers ---------------------------------------------------------------
@@ -235,6 +250,13 @@ vec3 drapePoint(float s, float d, float side, uint32_t seed) {
     if (front) y -= 0.006f * bulge * (1.0f - smooth(0.0f, 0.03f, d));
     // the hem lifts a few millimetres where it bends round a crest
     y += 0.004f * flare * bulge * (front ? 1.0f : 0.3f) * smooth(0.9f, 1.0f, d);
+    // the hem just kisses the floor: the last few centimetres break forward on the crests
+    // and the back folds tuck in, so the fabric reads as resting, not hovering
+    float brk = smooth(0.955f, 1.0f, d);
+    z += brk * (front ? 0.014f * bulge : -0.004f * bulge);
+    // gravity: the whole stack swings a little out of plumb, the leading edge drifts
+    // towards the wall as it falls (the header holds it forward)
+    z -= 0.010f * ramp * (1.0f - s) * d;
     return vec3(side * x, y, z);
 }
 
@@ -375,6 +397,45 @@ D3_MODEL(curtains, "Double brass curtain rod, ivory voile sheers, natural linen 
             m.b.sphere({x, cy1 + 0.0005f, kFrontZ}, 0.0020f, 6, 4);
         }
     }
+    // ---- Small brass details ----
+    for (int i = 0; i < 3; ++i) {
+        float x = (i - 1) * kBracketX;
+        // two slotted screw heads in each rosette (slot direction differs per screw)
+        for (int k = 0; k < 2; ++k) {
+            float dy = k ? 0.0185f : -0.0185f;
+            MeshBuilder sh;
+            sh.lathe({0, 0, 0}, {{0.0f, 0.0f}, {0.0032f, 0.0f}, {0.0031f, 0.0007f}, {0.0022f, 0.0016f}, {0.0f, 0.0019f}}, 10, false, false);
+            sh.transform(translate({x, armY + dy, kWallZ + 0.0035f}) * rotX(90.0f));
+            m.b.append(sh);
+        }
+    }
+    for (int e = 0; e < 2; ++e) {
+        float sx = e ? 1.0f : -1.0f;
+        // stop rings on the front rod outside the outer brackets (keep the clip rings in)
+        ringX(m.b, {sx * (kBracketX + 0.028f), kRodY, kFrontZ}, kFrontR + 0.0020f, 0.0022f, 16, 5);
+        // tie-back hook on the wall at the outer edge, about 1.05 m up
+        float hx = sx * (kFrontHalf - 0.05f);
+        MeshBuilder hk;
+        hk.lathe({0, 0, 0}, {{0.0f, 0.0f}, {0.0110f, 0.0f}, {0.0112f, 0.0015f}, {0.0080f, 0.0040f}, {0.0040f, 0.0055f}, {0.0f, 0.0058f}}, 16);
+        hk.transform(translate({hx, 1.05f, kWallZ}) * rotX(90.0f));
+        m.b.append(hk);
+        std::vector<vec3> arm;
+        for (int i = 0; i <= 10; ++i) {
+            float a = float(i) / 10.0f * 2.6f;
+            arm.push_back({hx, 1.05f + 0.018f * (1.0f - std::cos(a)) * 0.6f, kWallZ + 0.005f + 0.026f * std::sin(std::fmin(a, 1.5707f)) + 0.004f * std::fmax(0.0f, a - 1.5707f)});
+        }
+        m.b.tube(arm, 0.0022f, 6, true);
+        // D ring of the tie-back strap
+        ringZ(m.b, {hx, 1.032f, kWallZ + 0.030f}, 0.0085f, 0.0014f, 12, 4);
+    }
+    // the draw rod (baton) hanging from the leading clip ring of the right drape
+    {
+        vec3 top = drapePoint(0.0f, 0.0f, 1.0f, drapeSeed[1]);
+        float x = top.x - 0.012f;
+        m.b.tube({{x, kRodY - 0.030f, kFrontZ + 0.012f}, {x + 0.006f, kRodY - 0.80f, kFrontZ + 0.030f}}, 0.0042f, 10, true);
+        m.b.sphere({x, kRodY - 0.030f, kFrontZ + 0.012f}, 0.0052f, 8, 6);
+        m.b.sphere({x + 0.006f, kRodY - 0.80f, kFrontZ + 0.030f}, 0.0060f, 8, 6);
+    }
     m.emit(brassM);
 
     // ---- Sheers ----
@@ -443,5 +504,44 @@ D3_MODEL(curtains, "Double brass curtain rod, ivory voile sheers, natural linen 
         m.b.tube(outer, 0.0020f, 5, true);
         m.b.tube(hem, 0.0024f, 5, true);
     }
+    // tie-back straps hanging loose from the wall hooks (linen, double-folded, stitched)
+    for (int e = 0; e < 2; ++e) {
+        float sx = e ? 1.0f : -1.0f;
+        float hx = sx * (kFrontHalf - 0.05f);
+        std::vector<vec3> st;
+        for (int i = 0; i <= 14; ++i) {
+            float t = float(i) / 14.0f;
+            st.push_back({hx + sx * 0.010f * std::sin(t * 3.0f), 1.025f - 0.23f * t + 0.03f * t * t, kWallZ + 0.030f + 0.012f * std::sin(t * kPi)});
+        }
+        MeshBuilder s2;
+        s2.tube(st, 0.0060f, 8, true);
+        s2.transform(translate({hx, 0, kWallZ + 0.03f}) * scale(vec3(3.4f, 1.0f, 0.45f)) * translate({-hx, 0, -kWallZ - 0.03f}));
+        m.b.append(s2);
+    }
+    // a hem stitch line 3 cm above the floor hem of each drape and a loose thread end
+    for (int pnl = 0; pnl < 2; ++pnl) {
+        float side = pnl ? 1.0f : -1.0f;
+        std::vector<vec3> sl;
+        const float d = 1.0f - 0.034f / (kDrapeTop - kDrapeFloor);
+        for (int i = 0; i <= dnu / 2; ++i) sl.push_back(drapePoint(float(i) / (dnu / 2), d, side, drapeSeed[pnl]) + vec3(0.0f, 0.0f, 0.0013f));
+        m.b.tube(sl, 0.0006f, 4, true);
+        vec3 c = drapePoint(0.02f, 1.0f, side, drapeSeed[pnl]);
+        m.b.tube({c + vec3(0, 0.003f, 0.002f), c + vec3(0.004f * side, -0.002f, 0.010f), c + vec3(0.010f * side, -0.0015f, 0.024f)}, 0.0004f, 4, true);
+    }
     m.emit(linenM, true);
+
+    // care label sewn into the back of the left drape's bottom hem (plain, no text), and
+    // the hem weights' little sewn-in pockets on the sheers
+    {
+        vec3 c = drapePoint(0.96f, 1.0f, -1.0f, drapeSeed[0]);
+        m.b.roundedBox({c.x - 0.012f, c.y + 0.004f, c.z - 0.006f}, {c.x + 0.012f, c.y + 0.050f, c.z - 0.0045f}, 0.0006f, 1);
+        for (int pnl = 0; pnl < 2; ++pnl) {
+            float side = pnl ? 1.0f : -1.0f;
+            for (float s : {0.0f, 1.0f}) {
+                vec3 q = sheerPoint(s, 1.0f, side, sheerSeed[pnl]);
+                m.b.roundedBox({q.x - 0.007f, q.y + 0.003f, q.z - 0.0016f}, {q.x + 0.007f, q.y + 0.015f, q.z + 0.0016f}, 0.0014f, 2);
+            }
+        }
+    }
+    m.emit(cordM);
 }

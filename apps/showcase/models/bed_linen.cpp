@@ -75,12 +75,17 @@ vec4 linenTex(float u, float v) {
     float weave = vn(u * 256.0f, v * 256.0f, 256, 256, 33);
     float mott = fbmT(u * 3.0f, v * 3.0f, 3, 3, 34, 3);
     float cr = linenCrumple(u, v);
-    float c = 0.90f + 0.05f * sl + 0.03f * (weave - 0.5f) + 0.05f * (mott - 0.5f) - 0.03f * cr;
-    float rough = 0.90f + 0.04f * (weave - 0.5f) - 0.03f * sl;
+    // lint / pilling specks (light fuzz balls, 1-2 mm) and slightly greyer creases
+    float pill = sstep(0.82f, 0.93f, vn(u * 96.0f, v * 96.0f, 96, 96, 37));
+    float plain = vn(u * 128.0f, v * 128.0f, 128, 128, 38);  // irregular thread density
+    float c = 0.89f + 0.05f * sl + 0.03f * (weave - 0.5f) + 0.05f * (mott - 0.5f) - 0.05f * cr
+            + 0.03f * pill + 0.03f * (plain - 0.5f);
+    float rough = 0.90f + 0.04f * (weave - 0.5f) - 0.04f * sl + 0.04f * pill - 0.03f * cr;
     return vec4(c, c * 0.995f, c * 0.985f, rough);
 }
 float linenHeight(float u, float v) {
-    return 0.45f * linenCrumple(u, v) + 0.25f * linenSlubs(u, v) + 0.12f * vn(u * 256.0f, v * 256.0f, 256, 256, 33);
+    return 0.45f * linenCrumple(u, v) + 0.25f * linenSlubs(u, v) + 0.12f * vn(u * 256.0f, v * 256.0f, 256, 256, 33)
+         + 0.08f * sstep(0.82f, 0.93f, vn(u * 96.0f, v * 96.0f, 96, 96, 37));
 }
 
 // Waffle knit, tile 0.20 m: 1 cm cells with sunk pockets, cell walls wander a little
@@ -100,8 +105,12 @@ vec4 waffleTex(float u, float v) {
     float h = waffleH(u, v);
     float fuzz = vn(u * 220.0f, v * 220.0f, 220, 220, 54);
     float tone = fbmT(u * 2.0f, v * 2.0f, 2, 2, 55, 3);
-    float c = (0.70f + 0.30f * h) * (0.95f + 0.08f * (tone - 0.5f)) + 0.04f * (fuzz - 0.5f);
-    return vec4(c, c * 0.99f, c * 0.98f, 0.95f);
+    // heathered yarn: plies of slightly different dye lots twisted together
+    float ply = vn(u * 120.0f, v * 40.0f, 120, 40, 56);
+    float pill = sstep(0.80f, 0.92f, vn(u * 80.0f, v * 80.0f, 80, 80, 57));
+    float c = (0.66f + 0.34f * h) * (0.95f + 0.08f * (tone - 0.5f)) + 0.04f * (fuzz - 0.5f);
+    float r = c * (0.97f + 0.06f * ply) + 0.03f * pill, g = c * (0.99f - 0.04f * (ply - 0.5f)), b = c * 0.97f;
+    return vec4(r, g, b, 0.93f + 0.05f * h);
 }
 
 // ---------------------------------------------------------------------------------
@@ -182,15 +191,15 @@ Drape drape(float Z, float e, float em) {
 // Gravity folds of the hanging part: deeper further down, layered periods. Signed
 // (outward positive); only outward while the cloth passes the side rail.
 float hangFold(float x, float t) {
-    float A = 0.050f * sstep(0.0f, 0.30f, t) * (0.25f + 0.95f * n1(x * 2.1f + 11.0f, 64));
+    float A = 0.034f * sstep(0.0f, 0.34f, t) * (0.20f + 1.0f * n1(x * 1.7f + 11.0f, 64));
     // domain-warped phase: fold spacing wanders between ~12 and ~28 cm
-    float ph = x * 3.4f + 2.4f * fbm2(x * 1.3f, 0.3f, 61, 3, 0) + 0.30f * t;
+    float ph = x * 2.6f + 3.0f * fbm2(x * 1.1f, 0.3f, 61, 3, 0) + 0.45f * t * (n1(x * 3.0f, 65) - 0.3f);
     float g = 0.8f * std::sin(2.0f * kPi * ph) + 0.2f * std::sin(2.0f * kPi * (ph * 1.9f + 0.8f * n1(x * 2.6f, 62)));
-    g = g > 0 ? std::pow(g, 0.8f) : -std::pow(-g, 1.25f);  // full rounded ridges, narrower valleys
+    g = g > 0 ? std::pow(g, 0.95f) : -std::pow(-g, 1.1f);  // full rounded ridges, narrower valleys
     return std::fmax(A * g + 0.012f * sstep(0.0f, 0.3f, t), -0.055f * sstep(0.27f, 0.36f, t));
 }
 // folds take up length, so the hem rides up where the cloth swings out or in
-float hangLift(float disp) { return 0.35f * std::fabs(disp); }
+float hangLift(float disp) { return 0.22f * std::fabs(disp); }
 
 // ---- duvet: 1.40 x 2.00 m, laid from the foot, turned back along a slanted line ----
 constexpr float dL = 2.00f, dW = 1.40f, dX0 = -0.972f, dZ0 = -0.512f;
@@ -405,11 +414,11 @@ struct Pillow {
     float droop = 0.0f;  // front corners hang down
 };
 vec3 pillowLocal(const Pillow& P, float s, float t, float side) {
-    float xe = P.D * 0.5f * (1.0f - 0.07f * (1.0f - t * t));
-    float ze = P.W * 0.5f * (1.0f - 0.05f * (1.0f - s * s));
-    float g = std::pow(std::fmax(1.0f - s * s, 0.0f), 0.62f) * std::pow(std::fmax(1.0f - t * t, 0.0f), 0.55f);
+    float xe = P.D * 0.5f * (1.0f - 0.10f * (1.0f - t * t) + 0.02f * (n1(t * 3.0f, P.seed + 3) - 0.5f));
+    float ze = P.W * 0.5f * (1.0f - 0.08f * (1.0f - s * s) + 0.02f * (n1(s * 3.0f, P.seed + 4) - 0.5f));
+    float g = std::pow(std::fmax(1.0f - s * s, 0.0f), 0.45f) * std::pow(std::fmax(1.0f - t * t, 0.0f), 0.40f);
     float lump = fbm2(s * 1.6f + 2.0f, t * 1.6f, P.seed, 3, 0);
-    float y = P.H * 0.5f * g * (0.86f + 0.24f * lump);
+    float y = P.H * 0.5f * g * (0.86f + 0.24f * lump) * (1.0f + 0.10f * t * (P.seed & 1 ? 1.0f : -1.0f));  // filling shifted to one end
     // case fabric puckers towards the seams
     float edge = std::pow(1.0f - g, 1.3f);
     float rn = fbm2(s * 4.0f + 7.0f, t * 5.5f, P.seed + 7, 3, 0);
@@ -523,7 +532,7 @@ D3_MODEL(bed_linen, "Linen bedding: fitted sheet, two pillows, turned-back duvet
     uint32_t pilBF = linen("bed_linen/pillow_sage_flange", srgb(150, 160, 138), 0.35f);
     Material thr;
     thr.name = "bed_linen/throw";
-    thr.albedo = srgb(176, 98, 70);
+    thr.albedo = srgb(158, 104, 84);
     thr.albedoTexture = wafT;
     thr.normalTexture = wafT;
     thr.uvScaleU = thr.uvScaleV = 1.0f / 0.20f;
@@ -615,11 +624,11 @@ D3_MODEL(bed_linen, "Linen bedding: fitted sheet, two pillows, turned-back duvet
     {
         Pillow P;
         P.seed = 201;
-        P.H = 0.20f;
+        P.H = 0.215f;
         buildPillow(aFace, aFl, P);
-        const float tilt = 64.0f;
-        placePillow(aFace, 0.55f, tilt, 1.5f);
-        placePillow(aFl, 0.55f, tilt, 1.5f);
+        const float tilt = 54.0f;
+        placePillow(aFace, 0.32f, tilt, 1.5f);
+        placePillow(aFl, 0.32f, tilt, 1.5f);
         float maxX = -1e9f, minY = 1e9f;
         for (auto& v : aFace.vertices) { maxX = std::fmax(maxX, v.px); minY = std::fmin(minY, v.py); }
         vec3 d(kHead + 0.014f - maxX, kPillowFloor - 0.014f - minY, -0.03f);
@@ -671,4 +680,172 @@ D3_MODEL(bed_linen, "Linen bedding: fitted sheet, two pillows, turned-back duvet
     m.b = aFl; m.emit(pilAF, true);
     m.b = bFace; m.emit(pilBM);
     m.b = bFl; m.emit(pilBF, true);
+
+    // ---- stage 2: small details and signs of use --------------------------------------
+    Material labD;
+    labD.name = "bed_linen/label";
+    labD.albedo = srgb(238, 235, 226);
+    labD.roughness = 0.45f;
+    uint32_t labelM = m.material(labD);
+    Material cab;
+    cab.name = "bed_linen/cable";
+    cab.albedo = srgb(232, 232, 228);
+    cab.roughness = 0.35f;
+    uint32_t cableM = m.material(cab);
+    Material tie;
+    tie.name = "bed_linen/hair_tie";
+    tie.albedo = srgb(52, 40, 36);
+    tie.roughness = 0.7f;
+    uint32_t tieM = m.material(tie);
+    Material pin;
+    pin.name = "bed_linen/bobby_pin";
+    pin.albedo = vec3(0.10f, 0.09f, 0.09f);
+    pin.metallic = 1.0f;
+    pin.roughness = 0.4f;
+    uint32_t pinM = m.material(pin);
+    const vec3 core(0.0f, 0.40f, 0.0f);
+    // point on the fitted sheet lifted off it along the surface normal
+    auto onSheet = [&](float X, float Z, float off) {
+        vec3 p = sheetPoint(X, Z);
+        vec3 a = sheetPoint(X + 0.004f, Z) - sheetPoint(X - 0.004f, Z);
+        vec3 b = sheetPoint(X, Z + 0.004f) - sheetPoint(X, Z - 0.004f);
+        vec3 n = cross(a, b);
+        float l = length(n);
+        if (l < 1e-9f) n = normalize(p - core);
+        else n = n / l;
+        if (dot(n, p - core) < 0) n = -n;
+        return p + n * off;
+    };
+    // (1) corner seams of the fitted sheet (doubled seam allowance, runs down each corner)
+    {
+        const Slab& S = kSheet;
+        float sx0 = S.hx - S.rp, sz0 = S.hz - S.rp;
+        for (int sx = -1; sx <= 1; sx += 2)
+            for (int sz = -1; sz <= 1; sz += 2) {
+                std::vector<vec3> path;
+                float d1 = S.L1() + S.L2() + S.L3() + S.L4() * 0.5f;
+                for (float d = S.L1() - 0.004f; d <= d1; d += 0.006f) {
+                    float j = 0.0015f * std::sin(d * 90.0f);
+                    path.push_back(onSheet(sx * (sx0 + d + j), sz * (sz0 + d - j), 0.0009f));
+                }
+                m.b.tube(path, 0.0013f, 4, false);
+            }
+        m.emit(sheetM);
+    }
+    // (2) phone charging cable on the sheet beside the pillows, over the room-side edge
+    {
+        const Slab& S = kSheet;
+        float sz0 = S.hz - S.rp;
+        std::vector<vec3> path;
+        float zEnd = sz0 + S.L1() + S.L2() + S.L3() * 0.62f;
+        int n = 64;
+        for (int i = 0; i <= n; ++i) {
+            float k = float(i) / float(n);
+            float Z = 0.33f + (zEnd - 0.33f) * k;
+            float X = 0.47f - 0.10f * k + 0.035f * std::sin(k * 7.0f + 0.4f) * (1.0f - k) + 0.02f * sstep(0.7f, 1.0f, k);
+            path.push_back(onSheet(X, Z, 0.0019f));
+        }
+        m.b.tube(path, 0.0019f, 6, true);
+        // phone end: overmould + connector shell pointing back towards the pillow
+        vec3 p0 = path[0], d0 = normalize(path[0] - path[3]);
+        vec3 side = normalize(cross(vec3(0, 1, 0), d0));
+        auto boxAlong = [&](vec3 c, vec3 dir, vec3 sd, float len, float w, float h, float r) {
+            MeshBuilder t;
+            t.roundedBox({-len * 0.5f, -h * 0.5f, -w * 0.5f}, {len * 0.5f, h * 0.5f, w * 0.5f}, r, 2);
+            vec3 up = cross(dir, sd);
+            for (auto& v : t.vertices) {
+                vec3 q = c + dir * v.px + up * v.py + sd * v.pz;
+                vec3 nn = dir * v.nx + up * v.ny + sd * v.nz;
+                v.px = q.x; v.py = q.y; v.pz = q.z; v.nx = nn.x; v.ny = nn.y; v.nz = nn.z;
+            }
+            m.b.append(t);
+        };
+        boxAlong(p0 + d0 * 0.014f + vec3(0, 0.002f, 0), d0, side, 0.026f, 0.011f, 0.006f, 0.0025f);
+        // strain relief sleeve where it hangs at the end
+        vec3 pe = path.back(), de = normalize(path.back() - path[path.size() - 4]);
+        std::vector<vec3> sleeve = {pe - de * 0.012f, pe + de * 0.004f};
+        m.b.tube(sleeve, 0.0028f, 8, true);
+        m.emit(cableM);
+        // metal connector tip on the phone end
+        boxAlong(p0 + d0 * 0.031f + vec3(0, 0.002f, 0), d0, side, 0.009f, 0.0084f, 0.0026f, 0.001f);
+        boxAlong(pe + de * 0.010f, de, normalize(cross(vec3(0, 1, 0), de) + vec3(1e-4f, 0, 0)), 0.009f, 0.0084f, 0.0026f, 0.001f);
+        // (3) a bobby pin left on the duvet
+        {
+            float bx = -0.22f, bz = 0.16f, ang = 0.7f;
+            vec3 dir(std::cos(ang), 0, std::sin(ang)), sd(-std::sin(ang), 0, std::cos(ang));
+            auto top = [&](float x, float z) {
+                return kSup + duvetTopE(x, z);
+            };
+            std::vector<vec3> pA, pB;
+            for (int i = 0; i <= 16; ++i) {
+                float k = float(i) / 16.0f, L = 0.052f * k;
+                vec3 q = vec3(bx, 0, bz) + dir * L + sd * 0.0016f;
+                pA.push_back({q.x, top(q.x, q.z) + 0.0009f, q.z});
+                vec3 r = vec3(bx, 0, bz) + dir * (L * 0.96f) - sd * (0.0016f + 0.0008f * std::sin(k * 22.0f) * k);
+                pB.push_back({r.x, top(r.x, r.z) + 0.0009f + 0.0006f * k, r.z});
+            }
+            std::vector<vec3> bend;
+            for (int i = 0; i <= 6; ++i) {
+                float a = kPi * 0.5f + kPi * float(i) / 6.0f;
+                vec3 q = vec3(bx, 0, bz) + sd * (0.0016f * std::sin(a)) + dir * (0.0016f * std::cos(a));
+                bend.push_back({q.x, top(q.x, q.z) + 0.0009f, q.z});
+            }
+            m.b.tube(pA, 0.0006f, 5, true);
+            m.b.tube(pB, 0.0006f, 5, true);
+            m.b.tube(bend, 0.0006f, 5, false);
+        }
+        m.emit(pinM);
+    }
+    // (4) a hair tie dropped on the duvet, slightly twisted
+    {
+        float cx = -0.30f, cz = 0.23f;
+        std::vector<vec3> ring;
+        for (int i = 0; i <= 40; ++i) {
+            float a = 2.0f * kPi * float(i % 40) / 40.0f;
+            float r = 0.016f * (1.0f + 0.12f * std::sin(2.0f * a + 0.6f));
+            float x = cx + r * std::cos(a), z = cz + r * 0.85f * std::sin(a);
+            float y = kSup + duvetTopE(x, z) + 0.0024f + 0.0012f * std::sin(a * 1.0f + 1.0f);
+            ring.push_back({x, y, z});
+        }
+        m.b.tube(ring, 0.0025f, 8, false);
+        m.emit(tieM);
+    }
+    // (5) duvet care label sewn into the room-side hem, (6) woven label on the throw corner,
+    // (7) pillow tag at the white pillow's corner seam
+    {
+        auto midD = [&](float a, float b) { return (duvetPoint(a, b, 1.0f) + duvetPoint(a, b, -1.0f)) * 0.5f; };
+        vec3 h = midD(0.72f, dW);
+        MeshBuilder t;
+        t.roundedBox({-0.017f, -0.07f, 0.0f}, {0.017f, 0.0f, 0.0006f}, 0.0003f, 1);
+        for (auto& v : t.vertices) { float k = -v.py / 0.07f; v.pz += 0.0007f + 0.0025f * k * k; v.px += 0.002f * k * k; }
+        t.transform(translate(h + vec3(0, 0.002f, -0.0015f)) * rotateY(0.15f));
+        m.b.append(t);
+        // throw label: folded loop sewn into the top-layer hem near the wall-side corner
+        vec3 tp = throwPoint(tZ0 + 0.09f, tLen - 0.012f);
+        m.b.roundedBox({tp.x + 0.002f, tp.y + 0.0004f, tp.z - 0.012f}, {tp.x + 0.040f, tp.y + 0.0022f, tp.z + 0.012f}, 0.0007f, 2);
+        // pillow tag: hangs off the room-side flange corner of the white pillow
+        size_t best = 0;
+        float bs = -1e9f;
+        for (size_t k = 0; k < aFl.vertices.size(); ++k) {
+            auto& v = aFl.vertices[k];
+            float sc = v.pz * 1.0f + v.py * 0.6f - v.px * 0.3f;
+            if (sc > bs) { bs = sc; best = k; }
+        }
+        auto& cv = aFl.vertices[best];
+        MeshBuilder g;
+        g.roundedBox({-0.012f, -0.055f, 0.0f}, {0.012f, 0.0f, 0.0006f}, 0.0003f, 1);
+        for (auto& v : g.vertices) { float k = -v.py / 0.055f; v.pz += 0.006f * k * k; }
+        g.transform(translate({cv.px - 0.01f, cv.py, cv.pz + 0.002f}) * rotateY(-0.3f));
+        m.b.append(g);
+        m.emit(labelM);
+        // (8) a loose thread curling off the duvet hem near the label
+        std::vector<vec3> th;
+        vec3 h2 = midD(0.80f, dW);
+        for (int i = 0; i <= 14; ++i) {
+            float k = float(i) / 14.0f;
+            th.push_back(h2 + vec3(0.006f * std::sin(k * 9.0f), -0.045f * k, 0.004f + 0.004f * std::cos(k * 9.0f)));
+        }
+        m.b.tube(th, 0.00045f, 4, true);
+        m.emit(duvetM);
+    }
 }

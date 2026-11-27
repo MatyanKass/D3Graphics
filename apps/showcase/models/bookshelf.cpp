@@ -73,26 +73,48 @@ OakS oakS(float u, float v) {
     float ew = 0.22f + 0.12f * hr;
     float early = sstep(0.0f, 0.08f, f) * (1.0f - sstep(ew, ew + 0.18f, f));
     early = std::fmax(early * (0.7f + 0.3f * hr), 0.25f * sstep(0.6f, 1.0f, f));
-    float pn = vn(x * 55.0f, y * 560.0f, 0, 0, 3191);
-    float pore = sstep(0.72f, 0.92f, pn) * (0.2f + 0.8f * early);
+    float pn = 0.7f * vn(x * 30.0f, y * 520.0f, 0, 0, 3191) + 0.3f * vn(x * 80.0f, y * 700.0f, 0, 0, 3199);
+    float pore = sstep(0.62f, 0.85f, pn) * (0.2f + 0.8f * early);
     float glue = std::fmin(y - y0, y1 - y);
     float tone = 0.6f * vn(x * 3.0f, y * 4.0f, 0, 0, 3192) + 0.4f * vn(x * 9.0f, y * 24.0f, 0, 0, 3193);
     return {early, pore, glue, tone, s};
 }
+// Medullary rays: short lenticular flecks across the grain, stronger where the board is
+// close to quarter-sawn (small dist); a few mm long, never thinner than ~3 texels.
+float oakRay(float u, float v) {
+    float x = u * kOakU, y = v * kOakV;
+    float cell = vn(x * 40.0f, y * 260.0f, 0, 0, 3201);
+    float len = vn(x * 9.0f, y * 90.0f, 0, 0, 3202);
+    return sstep(0.80f, 0.93f, cell) * sstep(0.45f, 0.8f, len);
+}
 vec4 oakAlbedo(float u, float v) {
     OakS o = oakS(u, v);
-    vec3 light = srgb(206, 168, 120), dark = srgb(160, 116, 74), poreC = srgb(118, 82, 50);
-    float k = clampf(0.6f * o.early + 0.35f * (o.tone - 0.5f) + 0.12f, 0.0f, 1.0f);
-    vec3 c = mix3(light, dark, k) * (1.0f + 0.16f * (h01(o.stave, 9, 3194) - 0.5f));
-    c = mix3(c, poreC, o.pore * 0.5f);
-    c = c * (1.0f - 0.08f * sstep(0.001f, 0.0f, o.glue));
-    float rough = 0.42f + 0.08f * o.early + 0.14f * o.pore + 0.05f * (o.tone - 0.5f);
-    return vec4(c.x, c.y, c.z, rough);
+    float x = u * kOakU, y = v * kOakV;
+    // per-stave hue: some boards warmer/redder, some greyer (albedo ~0.30-0.48 linear)
+    float hs = h01(o.stave, 9, 3194), hh = h01(o.stave, 11, 3195);
+    vec3 light = mix3(srgb(190, 150, 104), srgb(182, 148, 110), hh);
+    vec3 dark = mix3(srgb(142, 98, 60), srgb(132, 98, 66), hh), poreC = srgb(96, 64, 38);
+    float k = clampf(0.65f * o.early + 0.4f * (o.tone - 0.5f) + 0.10f, 0.0f, 1.0f);
+    vec3 c = mix3(light, dark, k) * (1.0f + 0.20f * (hs - 0.5f));
+    // pores read as fine dark streaks along the grain, densest in earlywood
+    c = mix3(c, poreC, o.pore * 0.65f);
+    float ray = oakRay(u, v);
+    c = mix3(c, srgb(206, 172, 128), 0.35f * ray * (1.0f - o.early));
+    // mineral streak / sap stain, rare and large
+    float streak = sstep(0.78f, 0.95f, vn(x * 1.3f, y * 14.0f, 0, 0, 3196));
+    c = c * (1.0f - 0.12f * streak);
+    // slight UV darkening/ambering variation at metre scale
+    c = c * (0.94f + 0.12f * vn(x * 0.7f, y * 1.5f, 0, 0, 3197));
+    c = c * (1.0f - 0.10f * sstep(0.001f, 0.0f, o.glue));
+    // satin oil finish: pores and earlywood duller, rays and smudged patches glossier
+    float smudge = vn(x * 6.0f, y * 8.0f, 0, 0, 3198);
+    float rough = 0.40f + 0.10f * o.early + 0.18f * o.pore - 0.06f * ray + 0.10f * (smudge - 0.5f);
+    return vec4(c.x, c.y, c.z, clampf(rough, 0.25f, 0.8f));
 }
 float oakHeight(float u, float v) {
     OakS o = oakS(u, v);
     // shallow pores: deep ones turn into bright specks on the bevels at grazing light
-    return 0.6f - 0.14f * o.pore - 0.10f * o.early - 0.2f * sstep(0.0008f, 0.0f, o.glue);
+    return 0.6f - 0.16f * o.pore - 0.08f * o.early + 0.04f * oakRay(u, v) - 0.2f * sstep(0.0008f, 0.0f, o.glue);
 }
 
 // ---------------------------------------------------------------------------
@@ -136,6 +158,19 @@ vec3 printImage(float px, float py) {
     return c * (1.0f + 0.05f * grain);
 }
 
+// Plain weave height in 0..1 at texel coords; period 6 texels, smooth (cos) profiles
+// with per-thread width jitter so it never reads as a perfect grid.
+float clothWeave(float tx, float ty) {
+    const float P = 6.0f, TAU = 6.2831853f;
+    float ix = std::floor(tx / P), iy = std::floor(ty / P);
+    float jx = 0.25f * (vn(ix * 0.37f, ty / 40.0f, 0, 0, 761) - 0.5f);
+    float jy = 0.25f * (vn(tx / 40.0f, iy * 0.37f, 0, 0, 762) - 0.5f);
+    float warp = 0.5f + 0.5f * std::cos(TAU * (tx / P + jx));
+    float weft = 0.5f + 0.5f * std::cos(TAU * (ty / P + jy));
+    bool over = (int(ix) + int(iy)) & 1;
+    float h = over ? 0.6f * warp + 0.4f * weft : 0.4f * warp + 0.6f * weft;
+    return clampf(h, 0.0f, 1.0f);
+}
 vec4 miscAlbedo(float u, float v) {
     float tx = u * 1024.0f, ty = v * 1024.0f;
     if (u < kIslandU) {
@@ -171,21 +206,26 @@ vec4 miscAlbedo(float u, float v) {
         float fib = vn(tx / 2.0f, ty / 16.0f, 0, 64, 742);
         float big = 0.8f * vn(tx / 150.0f, ty / 256.0f, 0, 4, 744) + 0.2f * vn(tx / 40.0f, ty / 64.0f, 0, 16, 745);
         if (u < kPrintU0) {
-            float c = (0.88f + 0.05f * (fine - 0.5f) + 0.04f * (fib - 0.5f)) * (0.93f + 0.12f * (big - 0.5f));
-            return vec4(c, c, c, 0.80f + 0.08f * (fine - 0.5f));
+            // buckram: plain weave of ~0.6 mm threads (6 texels per repeat) under starch,
+            // threads vary in thickness (slubs), worn high spots slightly lighter and glossier
+            float wv = clothWeave(tx, ty);
+            float wear = sstep(0.6f, 0.9f, vn(tx / 30.0f, ty / 50.0f, 0, 32, 748));
+            float c = (0.85f + 0.045f * (wv - 0.5f) + 0.05f * (fine - 0.5f) + 0.02f * (fib - 0.5f)) * (0.93f + 0.14f * (big - 0.5f));
+            c *= 1.0f + 0.06f * wear;
+            return vec4(c, c, c, 0.82f + 0.04f * (0.5f - wv) - 0.08f * wear);
         }
         float smudge = vn(tx / 24.0f, ty / 32.0f, 0, 32, 746);
         float c = (0.90f + 0.02f * (fine - 0.5f)) * (0.95f + 0.08f * (big - 0.5f));
         return vec4(c, c, c, 0.50f + 0.14f * (smudge - 0.5f) + 0.04f * (fine - 0.5f));
     }
     // linen: slubby warp and weft threads, a few nubs
-    float w1 = vn(tx / 3.2f, ty / 64.0f, 0, 16, 751);
-    float w2 = vn(tx / 64.0f, ty / 4.0f, 0, 256, 752);
+    float w1 = vn(tx / 3.4f, ty / 22.0f, 0, 16, 751);
+    float w2 = vn(tx / 22.0f, ty / 3.4f, 0, 256, 752);
     float f1 = vn(tx / 2.6f, ty / 2.6f * 0.25f, 0, 0, 753);
     float nub = sstep(0.82f, 0.96f, vn(tx / 6.0f, ty / 8.0f, 0, 128, 754));
-    float t = 0.4f * w1 + 0.4f * w2 + 0.2f * f1;
+    float t = 0.30f * w1 + 0.30f * w2 + 0.15f * f1 + 0.10f * nub + 0.15f * clothWeave(tx * 0.75f, ty * 0.75f);
     float big = vn(tx / 120.0f, ty / 128.0f, 0, 8, 755);
-    float c = (0.84f + 0.16f * (t - 0.5f) + 0.05f * nub) * (0.95f + 0.1f * (big - 0.5f));
+    float c = (0.84f + 0.08f * (t - 0.5f) + 0.04f * nub) * (0.95f + 0.1f * (big - 0.5f));
     return vec4(c, c * 0.99f, c * 0.97f, 0.88f + 0.06f * (0.5f - t));
 }
 float miscHeight(float u, float v) {
@@ -197,13 +237,14 @@ float miscHeight(float u, float v) {
     if (u < kLinenU0) {
         // only gentle, low-frequency relief: fine normal noise turns into blotches under TAA
         float slow = vn(tx / 48.0f, ty / 64.0f, 0, 16, 747);
-        return 0.5f + (u < kPrintU0 ? 0.25f : 0.12f) * (slow - 0.5f);
+        if (u < kPrintU0) return 0.5f + 0.18f * (slow - 0.5f) + 0.12f * (clothWeave(tx, ty) - 0.5f);
+        return 0.5f + 0.12f * (slow - 0.5f);
     }
     // relief only from the coarser slubs (fine normal noise blotches under TAA)
-    float w1 = vn(tx / 7.0f, ty / 64.0f, 0, 16, 756);
-    float w2 = vn(tx / 64.0f, ty / 8.0f, 0, 128, 757);
+    float w1 = vn(tx / 7.0f, ty / 28.0f, 0, 16, 756);
+    float w2 = vn(tx / 28.0f, ty / 7.0f, 0, 128, 757);
     float nub = sstep(0.82f, 0.96f, vn(tx / 6.0f, ty / 8.0f, 0, 128, 754));
-    return clampf(0.5f + 0.16f * (w1 - 0.5f) + 0.16f * (w2 - 0.5f) + 0.05f * nub, 0.0f, 1.0f);
+    return clampf(0.5f + 0.12f * (clothWeave(tx * 0.75f, ty * 0.75f) - 0.5f) + 0.10f * (w1 - 0.5f) + 0.10f * (w2 - 0.5f) + 0.05f * nub, 0.0f, 1.0f);
 }
 
 // ---------------------------------------------------------------------------
@@ -666,12 +707,12 @@ Book makeBook(d3::Rng& r, float maxH, int size, int& lastCover) {
 
 // ---------------------------------------------------------------------------
 // Carcass dimensions
-constexpr float kW = 0.80f, kH = 1.85f, kDp = 0.32f, kSide = 0.022f, kShelfT = 0.022f;
+constexpr float kW = 0.80f, kH = 1.85f, kDp = 0.32f, kSide = 0.022f, kShelfT = 0.026f;
 constexpr float kXin = kW * 0.5f - kSide;                 // inner face of the sides
 constexpr float kShelfFront = 0.150f, kShelfBack = -0.150f;
 constexpr float kTop[5] = {0.090f, 0.472f, 0.824f, 1.166f, 1.498f};   // top faces of the shelves
-constexpr float kClear[5] = {0.360f, 0.330f, 0.320f, 0.310f, 0.330f};
-constexpr float kSag[5] = {0.0f, 0.0017f, 0.0014f, 0.0007f, 0.0010f};
+constexpr float kClear[5] = {0.356f, 0.326f, 0.316f, 0.306f, 0.326f};
+constexpr float kSag[5] = {0.0f, 0.0026f, 0.0022f, 0.0010f, 0.0016f};
 constexpr float kSagL = 2.0f * kXin + 0.016f;
 
 float shelfY(int sh, float x) {
@@ -697,14 +738,23 @@ struct Shelf {
                 if (b.T < 0.009f) break;
             }
             float xa = dir > 0 ? x : x - b.T, xb = xa + b.T;
+            // spines are never in a line: most sit 4-20 mm back, a few were pushed in
+            // deep, one now and then sticks out where it was last put back
+            float pr = r.uniform();
             float zFront = kShelfFront - 0.004f - r.range(0.0f, 0.016f);
+            if (pr < 0.10f) zFront = kShelfFront + r.range(0.004f, 0.016f);
+            else if (pr < 0.22f) zFront -= r.range(0.018f, 0.034f);
             if (zFront - b.D < kShelfBack + 0.004f) zFront = kShelfBack + 0.004f + b.D;
             float y = restY(sh, xa, xb);
             float mid = 0.5f * (xa + xb);
             if (mid > raiseFrom && mid < raiseTo) y += 0.0018f;
-            buildBook(B, b, translate({mid, y, zFront - b.D * 0.5f}));
+            // a little yaw and a hair of tilt (a book never stands quite plumb); the
+            // gap to the next book grows with the tilt so neighbours do not cut in
+            float yaw = r.range(-1.4f, 1.4f), tilt = r.range(-0.5f, 0.5f);
+            float slack = std::fabs(tilt) * kDegToRad * b.H * 0.5f;
+            buildBook(B, b, translate({mid, y, zFront - b.D * 0.5f}) * rotateY(yaw * kDegToRad) * rotZ(tilt));
             lastH = b.H;
-            x += dir * (b.T + r.range(0.0003f, 0.0012f));
+            x += dir * (b.T + slack + r.range(0.0004f, 0.0016f) + (r.uniform() < 0.12f ? r.range(0.002f, 0.006f) : 0.0f));
         }
         return x;
     }
@@ -726,7 +776,7 @@ struct Shelf {
         }
     }
     // Horizontal stack, spines to the front, centred at cx.
-    void stack(int sh, float cx, int count, int size, float maxLen) {
+    float stack(int sh, float cx, int count, int size, float maxLen) {
         std::vector<Book> bs;
         for (int i = 0; i < count; ++i) {
             Book b = makeBook(r, maxLen, size, lastCover);
@@ -745,6 +795,7 @@ struct Shelf {
             buildBook(B, b, xf);
             y += b.T + 0.0003f;
         }
+        return y;
     }
 };
 
@@ -801,9 +852,9 @@ D3_MODEL(bookshelf, "Open oak bookcase with books, boxes, a trailing plant, a fr
         o.uvScaleU = o.uvScaleV = 1.0f;
         mat[size_t(slot)] = m.material(o);
     };
-    oakMat(S_OAK, "bookshelf/oak", vec3(1.0f));
+    oakMat(S_OAK, "bookshelf/oak", vec3(0.96f, 0.96f, 1.02f));
     oakMat(S_OAK_END, "bookshelf/oak-end", vec3(0.80f, 0.74f, 0.70f));
-    plain(S_STEEL, "bookshelf/steel-black", srgb(34, 34, 36), 0.42f);
+    plain(S_STEEL, "bookshelf/steel-black", srgb(46, 45, 44), 0.50f);
     plain(S_BRASS, "bookshelf/brass", vec3(1.0f, 0.78f, 0.40f) * 0.82f, 0.32f, 1.0f);
     misc(S_PAPER, "bookshelf/paper", srgb(240, 236, 226));
     misc(S_PAPER_OLD, "bookshelf/paper-old", srgb(228, 214, 184));
@@ -836,8 +887,8 @@ D3_MODEL(bookshelf, "Open oak bookcase with books, boxes, a trailing plant, a fr
         std::vector<Corner> outline = {{{0.160f, 0.0f}, 0.003f}, {{0.160f, kH}, 0.006f}, {{-0.160f, kH}, 0.006f},
                                        {{-0.160f, 0.080f}, 0.003f}, {{-0.140f, 0.080f}, 0.004f}, {{-0.140f, 0.0f}, 0.003f}};
         std::vector<vec2> poly = filletPoly(outline, 4);
-        bevelSlab(oak, oakE, poly, {-kW / 2, 0, 0}, {0, 0, 1}, {0, 1, 0}, {1, 0, 0}, kSide, 0.0025f, 3, {0.04f, 0.165f});
-        bevelSlab(oak, oakE, poly, {kXin, 0, 0}, {0, 0, 1}, {0, 1, 0}, {1, 0, 0}, kSide, 0.0025f, 3, {0.02f, 0.33f}, true);
+        bevelSlab(oak, oakE, poly, {-kW / 2, 0.0018f, 0}, {0, 0, 1}, {0, 1, 0}, {1, 0, 0}, kSide, 0.0025f, 3, {0.04f, 0.165f});
+        bevelSlab(oak, oakE, poly, {kXin, 0.0018f, 0}, {0, 0, 1}, {0, 1, 0}, {1, 0, 0}, kSide, 0.0025f, 3, {0.02f, 0.33f}, true);
         // shelves (housed 6 mm into the sides), the loaded ones sag a little
         const float xe = kXin + 0.006f;
         for (int s = 0; s < 5; ++s) {
@@ -868,6 +919,28 @@ D3_MODEL(bookshelf, "Open oak bookcase with books, boxes, a trailing plant, a fr
         }
     }
 
+    // anti-tip wall bracket: a small steel angle screwed under the top board at the
+    // back, its upstand meeting the wall plane (with two screw heads)
+    {
+        MeshBuilder t;
+        const float bxc = 0.21f, yb = kH - kShelfT;
+        t.roundedBox({bxc - 0.018f, yb - 0.0025f, -0.160f}, {bxc + 0.018f, yb, -0.118f}, 0.0006f, 1);
+        t.roundedBox({bxc - 0.018f, yb - 0.040f, -0.1625f}, {bxc + 0.018f, yb, -0.160f}, 0.0006f, 1);
+        appendXf(B[S_STEEL], t, mat4::identity());
+        for (int k = 0; k < 2; ++k) {
+            t.lathe({0, 0, 0}, {{0.0f, 0.0f}, {0.0038f, 0.0f}, {0.0030f, 0.0012f}, {0.0f, 0.0015f}}, 12, false, true);
+            appendXf(B[S_STEEL], t, translate({bxc + (k ? 0.009f : -0.009f), yb - 0.0025f, -0.132f}) * rotX(180.0f));
+        }
+    }
+    // felt-padded glides under the side panels (the case stands on four points, not
+    // its whole edge, so a dark hairline of floor shows under each side)
+    for (int sx = -1; sx <= 1; sx += 2)
+        for (int sz = 0; sz < 2; ++sz) {
+            MeshBuilder t;
+            t.lathe({0, 0, 0}, {{0.0f, 0.0f}, {0.0085f, 0.0f}, {0.0092f, 0.0008f}, {0.0092f, 0.0018f}, {0.0f, 0.0018f}}, 14, true, false);
+            appendXf(B[S_STEEL], t, translate({float(sx) * (kW / 2 - kSide / 2), 0.0f, sz ? 0.140f : -0.125f}));
+        }
+
     d3::Rng& rng = m.rng;
     Shelf sh{B, rng};
     float lastH = 0.0f;
@@ -877,8 +950,11 @@ D3_MODEL(bookshelf, "Open oak bookcase with books, boxes, a trailing plant, a fr
         float z0 = kShelfFront - 0.010f - D;
         regionBox(B[size_t(slot)], {cx - W / 2 + 0.003f, y, z0 + 0.003f}, {cx + W / 2 - 0.003f, y + H - 0.006f, z0 + D - 0.003f}, 0.003f, 2, kLinenU0, o01,
                   mat4::identity());
+        // the lid never goes back square: a degree of twist and a couple of mm off
+        float lyaw = label ? 0.9f : -1.3f, lox = label ? 0.0015f : -0.002f;
+        mat4 lidXf = translate({cx + lox, 0, z0 + D * 0.5f}) * rotateY(lyaw * kDegToRad) * translate({-cx, 0, -(z0 + D * 0.5f)});
         regionBox(B[size_t(slot)], {cx - W / 2, y + H - 0.046f, z0}, {cx + W / 2, y + H, z0 + D}, 0.0045f, 2, kLinenU0,
-                  vec2{1.0f - o01.x, o01.y + 0.3f}, mat4::identity());
+                  vec2{1.0f - o01.x, o01.y + 0.3f}, lidXf);
         float zf = z0 + D - 0.003f;
         // leather pull: flat loop with brass rivets
         float py = y + (H - 0.046f) * 0.55f;
@@ -907,7 +983,7 @@ D3_MODEL(bookshelf, "Open oak bookcase with books, boxes, a trailing plant, a fr
         }
     };
     storageBox(-0.200f, kTop[0], 0.340f, 0.250f, 0.270f, S_LINEN_A, true, {0.2f, 0.1f});
-    sh.stack(0, 0.158f, 3, 2, 0.300f);
+    const float stackTop0 = sh.stack(0, 0.158f, 3, 2, 0.300f);
     sh.row(0, kXin - 0.0008f, 0.318f, 2, lastH);
 
     // ---- shelf 1: a long row held by a steel bookend, a small slate linen box ----
@@ -928,7 +1004,7 @@ D3_MODEL(bookshelf, "Open oak bookcase with books, boxes, a trailing plant, a fr
 
     // ---- shelf 2: two rows and a horizontal stack between them ----
     sh.row(2, -kXin + 0.0008f, -0.032f, 0, lastH);
-    sh.stack(2, 0.088f, 4, 0, 0.215f);
+    const float stackTop2 = sh.stack(2, 0.088f, 4, 0, 0.215f);
     sh.row(2, kXin - 0.0008f, 0.205f, 0, lastH);
 
     // ---- shelf 3: trailing plant, framed print, a row with a leaning book ----
@@ -936,11 +1012,12 @@ D3_MODEL(bookshelf, "Open oak bookcase with books, boxes, a trailing plant, a fr
         float xEnd = sh.row(3, kXin - 0.0008f, 0.07f, 0, lastH);
         sh.lean(3, xEnd + 0.0008f, lastH, 16.0f, +1, 1);
     }
+    float stackTop4 = 0.0f;
     // ---- shelf 4 (eye level): smaller books leaning, the vase, a stack ----
     {
         float xEnd = sh.row(4, -kXin + 0.0008f, -0.11f, 1, lastH);
         sh.lean(4, xEnd - 0.0008f, lastH, 21.0f, -1, 1);
-        sh.stack(4, 0.262f, 3, 1, 0.200f);
+        stackTop4 = sh.stack(4, 0.262f, 3, 1, 0.200f);
     }
 
     // ---- terracotta pot with a trailing heart-leaf plant (shelf 3, left) ----
@@ -1071,6 +1148,150 @@ D3_MODEL(bookshelf, "Open oak bookcase with books, boxes, a trailing plant, a fr
                     {0.0132f, 0.2250f}},
                 44, false, false);
         B[S_VASE].append(t);
+    }
+
+
+    // ---- small details: things a person used and put down ----
+    {
+        MeshBuilder t;
+        // oak plugs over the shelf screws on the outer faces of the sides (end grain,
+        // a hair proud, faintly domed)
+        for (int sx = -1; sx <= 1; sx += 2)
+            for (int s = 1; s < 5; ++s)
+                for (float zp : {0.105f, -0.105f}) {
+                    t.lathe({0, 0, 0}, {{0.0f, 0.0f}, {0.0050f, 0.0f}, {0.0050f, 0.0003f}, {0.0040f, 0.0006f}, {0.0f, 0.0007f}}, 14, false, true);
+                    appendXf(oakE, t, translate({float(sx) * (kW / 2 + 0.0001f), kTop[s] - kShelfT * 0.5f, zp + 0.003f * float(s & 1)}) *
+                                          rotZ(float(-sx) * 90.0f));
+                }
+        // bookend: two countersunk screws through the base plate
+        for (float zz : {-0.010f, 0.080f}) {
+            t.lathe({0, 0, 0}, {{0.0f, 0.0f}, {0.0026f, 0.0f}, {0.0022f, 0.0005f}, {0.0f, 0.0006f}}, 10, false, true);
+            appendXf(B[S_STEEL], t, translate({0.090f, shelfY(1, 0.09f) + 0.0018f, zz}));
+        }
+        // coaster: cork-coloured hardboard disc with a bevel, on shelf 4 left of the vase
+        {
+            const vec3 C{0.072f, shelfY(4, 0.072f), 0.104f};
+            t.lathe(C, {{0.0f, 0.0f}, {0.044f, 0.0f}, {0.0452f, 0.0012f}, {0.0445f, 0.0042f}, {0.0432f, 0.0048f}, {0.0f, 0.0048f}}, 36, true, false);
+            B[S_BOARD].append(t);
+            t = MeshBuilder();
+            // three coins dropped on it, one leaning on another
+            const float cr[3] = {0.0118f, 0.0128f, 0.0105f};
+            const vec3 cp[3] = {{-0.010f, 0.0, 0.006f}, {0.012f, 0.0f, -0.004f}, {0.004f, 0.0f, 0.016f}};
+            for (int k = 0; k < 3; ++k) {
+                t.lathe({0, 0, 0}, {{0.0f, 0.0f}, {cr[k] - 0.0004f, 0.0f}, {cr[k], 0.0004f}, {cr[k], 0.0015f}, {cr[k] - 0.0004f, 0.0019f},
+                                    {cr[k] - 0.0012f, 0.0016f}, {0.0f, 0.0017f}}, 24, true, false);
+                float tl = k == 2 ? 9.0f : 0.0f;
+                appendXf(B[S_BRASS], t, translate(C + cp[k] + vec3(0, 0.0048f + (k == 2 ? 0.0016f : 0.0f), 0)) * rotX(tl) * rotateY(0.7f * float(k)));
+            }
+        }
+        // a key on a split ring, put down next to the coaster
+        {
+            const vec3 K{0.008f, shelfY(4, 0.008f), 0.130f};
+            mat4 kx = translate(K) * rotateY(0.6f);
+            std::vector<vec3> ring;
+            for (int i = 0; i <= 26; ++i) {
+                float a = float(i) / 24.0f * 2.0f * kPi;
+                ring.push_back({0.011f * std::cos(a), 0.0011f + 0.0004f * float(i) / 26.0f, 0.011f * std::sin(a)});
+            }
+            t.tube(ring, 0.0007f, 6, true);
+            appendXf(B[S_STEEL], t, kx * translate({-0.011f, 0, 0}));
+            t.roundedBox({0.0f, 0.0f, -0.009f}, {0.018f, 0.0022f, 0.009f}, 0.0009f, 2);   // bow
+            t.roundedBox({0.017f, 0.0003f, -0.0035f}, {0.050f, 0.0019f, 0.0035f}, 0.0006f, 1);  // blade
+            for (int k = 0; k < 4; ++k)
+                t.roundedBox({0.024f + 0.006f * float(k), 0.0003f, -0.0058f - 0.0012f * float(k & 1)}, {0.0285f + 0.006f * float(k), 0.0019f, -0.0032f},
+                             0.0004f, 1);
+            appendXf(B[S_BRASS], t, kx);
+            // a small hole in the bow is suggested by the ring passing through it
+        }
+        // hair tie dropped on the top of the eye-level stack
+        if (stackTop4 > 0.0f) {
+            std::vector<vec3> c;
+            for (int i = 0; i <= 30; ++i) {
+                float a = float(i) / 30.0f * 2.0f * kPi;
+                float rr = 0.016f + 0.002f * std::sin(a * 3.0f + 0.4f);
+                c.push_back({rr * std::cos(a) * 1.15f, 0.0019f + 0.0008f * std::sin(a * 2.0f) + 0.0004f, rr * std::sin(a)});
+            }
+            t.tube(c, 0.0019f, 8, true);
+            appendXf(B[S_CLOTH0 + 6], t, translate({0.255f, stackTop4, 0.060f}) * rotateY(0.4f));
+        }
+        // pencil and its shavings on the floor-level stack
+        {
+            const vec3 Pp{0.150f, stackTop0, 0.070f};
+            mat4 px = translate(Pp + vec3(0, 0.0036f, 0)) * rotateY(0.35f) * rotZ(-90.0f);
+            t.lathe({0, -0.075f, 0}, {{0.0f, 0.0f}, {0.0036f, 0.0f}, {0.0036f, 0.128f}}, 6, true, false);  // hex body
+            appendXf(B[S_PRINT0 + 6], t, px);
+            t.lathe({0, 0.053f, 0}, {{0.0036f, 0.0f}, {0.0012f, 0.017f}, {0.0f, 0.0195f}}, 12, false, false);  // sharpened cone
+            appendXf(B[S_PRINT0], t, px);
+            t.lathe({0, -0.075f, 0}, {{0.0f, -0.012f}, {0.0036f, -0.011f}, {0.0038f, -0.008f}, {0.0038f, 0.001f}}, 12, true, false);  // ferrule
+            appendXf(B[S_BRASS], t, px);
+            t.lathe({0, -0.087f, 0}, {{0.0f, -0.007f}, {0.0030f, -0.0065f}, {0.0034f, -0.004f}, {0.0034f, 0.0f}}, 12, true, false);  // eraser
+            appendXf(B[S_PRINT0 + 1], t, px);
+            // two curled shavings next to it
+            for (int k = 0; k < 2; ++k) {
+                float rr = 0.0055f - 0.0012f * float(k);
+                t.sheet(8, 2, [&](float s, float v) {
+                    float a = s * 1.6f * kPi;
+                    float rad = rr * (1.0f - 0.35f * s);
+                    return vec3(rad * std::cos(a), 0.0005f + v * 0.0028f * (1.0f - 0.5f * s), rad * std::sin(a));
+                });
+                appendXf(B[S_PRINT0], t, translate(Pp + vec3(-0.050f + 0.014f * float(k), 0, 0.040f - 0.010f * float(k))) * rotateY(1.3f * float(k)));
+            }
+        }
+        // a folded note on the shelf-2 stack, one corner lifted
+        {
+            t.sheet(6, 4, [&](float s, float v) {
+                float x = (s - 0.5f) * 0.105f, z = (v - 0.5f) * 0.074f;
+                float fold = 0.0012f * std::exp(-x * x / 0.00004f);
+                float lift = 0.006f * std::pow(std::fmax(0.0f, s + v - 1.4f) / 0.6f, 2.0f);
+                return vec3(x, 0.0006f + fold + lift, z);
+            });
+            appendXf(B[S_PAPER], t, translate({0.090f, stackTop2, 0.055f}) * rotateY(-0.25f));
+        }
+        // a fallen heart leaf and soil crumbs in front of the pot (shelf 3)
+        {
+            MeshBuilder lf;
+            leafBlade(lf, {-0.185f, kTop[3] + 0.0012f, 0.105f}, normalize(vec3(0.6f, 0.0f, 0.8f)), {0, 1, 0}, 0.050f, 0.06f, -0.04f);
+            B[S_LEAF].append(lf);
+            for (int k = 0; k < 7; ++k) {
+                float r0 = 0.0012f + 0.0012f * rng.uniform();
+                t.sphere({-0.215f + rng.range(-0.02f, 0.02f), kTop[3] + r0 * 0.5f, 0.100f + rng.range(-0.012f, 0.022f)}, r0, 6, 4);
+                B[S_SOIL].append(t);
+                t = MeshBuilder();
+            }
+        }
+        // the slate box carries a paper tag on a cotton string tied to its pull
+        {
+            const float cx = 0.280f, zf = kShelfFront - 0.013f;
+            float py = kTop[1] + (0.170f - 0.046f) * 0.55f;
+            std::vector<vec3> str = {{cx + 0.012f, py - 0.0005f, zf + 0.0075f}, {cx + 0.014f, py - 0.012f, zf + 0.0080f},
+                                     {cx + 0.019f, py - 0.026f, zf + 0.0060f}, {cx + 0.022f, py - 0.034f, zf + 0.0050f}};
+            t.tube(smoothPath(str, 4), 0.0005f, 5, false);
+            B[S_PRINT7].append(t);
+            t = MeshBuilder();
+            t.roundedBox({-0.012f, -0.032f, 0.0f}, {0.012f, 0.0f, 0.0004f}, 0.0002f, 1);
+            appendXf(B[S_PRINT0], t, translate({cx + 0.022f, py - 0.032f, zf + 0.0048f}) * rotZ(8.0f) * rotX(-6.0f));
+        }
+        // a ribbon bookmark tail hanging from the stack on shelf 2
+        {
+            t.sheet(2, 8, [&](float s, float v) {
+                return vec3(-0.0015f + 0.003f * s, -v * 0.055f, 0.002f * std::sin(v * 2.2f) + 0.004f * v * v);
+            });
+            appendXf(B[S_CLOTH0 + 2], t, translate({0.070f, stackTop2 - 0.004f, kShelfFront - 0.004f}));
+        }
+        // phone charging cable: plug on shelf 4, cable dropping behind the books
+        {
+            std::vector<vec3> c = {{0.150f, kTop[4] + 0.0022f, 0.100f}, {0.160f, kTop[4] + 0.0022f, 0.070f}, {0.140f, kTop[4] + 0.0025f, 0.030f},
+                                   {0.170f, kTop[4] + 0.0022f, -0.020f}, {0.165f, kTop[4] + 0.0022f, -0.090f}, {0.168f, kTop[4] - 0.004f, -0.138f},
+                                   {0.170f, kTop[4] - 0.08f, -0.147f}};
+            t.tube(smoothPath(c, 6), 0.0019f, 7, false);
+            t.roundedBox({0.1458f, kTop[4], 0.100f}, {0.1542f, kTop[4] + 0.0045f, 0.125f}, 0.0015f, 2);  // plug housing
+            t.roundedBox({0.1475f, kTop[4] + 0.0008f, 0.100f - 0.002f}, {0.1525f, kTop[4] + 0.0037f, 0.101f}, 0.0006f, 1);  // strain relief
+            B[S_PRINT7].append(t);
+            t = MeshBuilder();
+            t.roundedBox({0.1475f, kTop[4] + 0.0008f, 0.125f}, {0.1525f, kTop[4] + 0.0037f, 0.133f}, 0.0005f, 1);  // connector shell
+            B[S_STEEL].append(t);
+            t = MeshBuilder();
+        }
     }
 
     // ---- emit ----

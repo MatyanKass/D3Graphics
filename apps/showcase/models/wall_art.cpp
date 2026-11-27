@@ -76,8 +76,16 @@ void oak(float u, float v, vec3& c, float& rough, float& h) {
     vec3 base = mix3(srgb(204, 170, 128), srgb(186, 148, 104), tone);
     c = mix3(base, srgb(166, 124, 82), 0.45f * early + 0.15f * late);
     c = mix3(c, srgb(118, 86, 56), 0.55f * pore);
-    rough = 0.42f + 0.12f * pore + 0.04f * (tone - 0.5f);
-    h = 0.5f - 0.35f * pore - 0.08f * early + 0.04f * (tone - 0.5f);
+    // medullary ray flecks (quartersawn oak): short lighter satin ribbons across the grain
+    float ray = sstep(0.78f, 0.90f, vn(u * 24.0f, v * 160.0f + warp * 4.0f, 15, 24, 0));
+    c = mix3(c, srgb(214, 186, 146), 0.35f * ray);
+    // mineral streak / board-to-board colour drift along the bar
+    float drift = fbm(u * 1.0f, v * 0.7f, 16, 2, 1, 0);
+    c = c * (0.93f + 0.14f * drift);
+    // faint lacquer wear: low-frequency gloss variation (handling)
+    float wear = fbm(u * 5.0f, v * 4.0f, 17, 2, 5, 0);
+    rough = 0.40f + 0.12f * pore - 0.06f * ray + 0.08f * (wear - 0.5f) + 0.04f * (tone - 0.5f);
+    h = 0.5f - 0.35f * pore - 0.08f * early + 0.04f * ray + 0.04f * (tone - 0.5f);
 }
 
 // ---- print atlas --------------------------------------------------------------------
@@ -462,7 +470,7 @@ D3_MODEL(wall_art, "Gallery of three framed prints above the bed (oak and black 
     uint32_t oakM = m.material(mo);
     Material mbk = mo;
     mbk.name = "wall_art/black_ash";
-    mbk.albedo = vec3(0.075f, 0.072f, 0.070f);
+    mbk.albedo = vec3(0.085f, 0.084f, 0.086f);  // ebonised ash: the grain still reads through the stain
     uint32_t blackM = m.material(mbk);
     Material mp;
     mp.name = "wall_art/print";
@@ -481,7 +489,34 @@ D3_MODEL(wall_art, "Gallery of three framed prints above the bed (oak and black 
         {0.46f, -0.002f, 0.30f, 0.40f, 0.018f, 0.024f, 0.20f, 0.004f, kSideW, kSideH, 0.006f, 2, true},
     };
     const Rect artR[3] = {kCentreR, kLeftR, kRightR};
-    MeshBuilder oakB, blackB, matB, coreB, printB;
+    Material mmet;
+    mmet.name = "wall_art/brass";
+    mmet.albedo = vec3(0.86f, 0.68f, 0.34f);
+    mmet.metallic = 1.0f;
+    mmet.roughness = 0.35f;
+    uint32_t metalM = m.material(mmet);
+    Material mgr;
+    mgr.name = "wall_art/graphite";
+    mgr.albedo = vec3(0.07f, 0.07f, 0.075f);
+    mgr.roughness = 0.45f;
+    uint32_t graphM = m.material(mgr);
+    Material mfl;
+    mfl.name = "wall_art/filler";
+    mfl.albedo = vec3(0.80f, 0.79f, 0.76f);
+    mfl.roughness = 0.97f;
+    uint32_t fillM = m.material(mfl);
+    Material mtp;
+    mtp.name = "wall_art/tape";
+    mtp.albedo = srgb(214, 204, 178);  // washi-like masking tape, muted
+    mtp.roughness = 0.75f;
+    mtp.transmission = 0.2f;
+    uint32_t tapeM = m.material(mtp);
+    MeshBuilder oakB, blackB, matB, coreB, printB, metalB, graphB, fillB, tapeB, glassB;
+    Material mgl;
+    mgl.name = "wall_art/glass";
+    mgl.albedo = vec3(0.97f, 0.985f, 0.975f);
+    mgl.roughness = 0.03f;
+    uint32_t glassM = m.material(mgl);
     for (const FrameDef& fd : frames) {
         const float lip = 0.006f, reb = 0.0065f;
         float rO = fd.black ? 0.0022f : 0.0028f, rI = fd.black ? 0.0012f : 0.0015f;
@@ -491,7 +526,20 @@ D3_MODEL(wall_art, "Gallery of three framed prints above the bed (oak and black 
         // top, bottom, left, right bars; per-bar grain offsets
         struct BarDef { vec3 t, nOut; float ha, hp; };
         BarDef bars[4] = {{X, Y, fd.W / 2, fd.H / 2}, {X * -1.0f, Y * -1.0f, fd.W / 2, fd.H / 2}, {Y * -1.0f, X * -1.0f, fd.H / 2, fd.W / 2}, {Y, X, fd.H / 2, fd.W / 2}};
-        for (const BarDef& bd : bars) addBar(fb, prof, bd.t, bd.nOut, bd.ha, bd.hp, m.rng.uniform() * kOakTile, 0.02f + m.rng.uniform() * 0.18f);
+        for (const BarDef& bd : bars) {
+            // each bar sits a hair proud or shy of its neighbours at the mitres (real joinery)
+            MeshBuilder one;
+            addBar(one, prof, bd.t, bd.nOut, bd.ha, bd.hp, m.rng.uniform() * kOakTile, 0.02f + m.rng.uniform() * 0.18f);
+            one.transform(translate({0, 0, (m.rng.uniform() - 0.5f) * 0.0005f}));
+            fb.append(one);
+        }
+        // clear felt bumpers on the back at the bottom corners (what keeps it off the wall)
+        for (float sx : {-1.0f, 1.0f}) {
+            MeshBuilder bmp;
+            bmp.cylinder({0, 0, 0}, 0.0055f, 0.0023f, 10);
+            bmp.transform(translate({sx * (fd.W / 2 - 0.025f), -fd.H / 2 + 0.02f, -0.0021f}) * rotX(90.0f));
+            fb.append(bmp);
+        }
 
         // stack inside the rebate: glass, mat, print
         float sightW = fd.W - 2 * fd.F, sightH = fd.H - 2 * fd.F;
@@ -523,21 +571,121 @@ D3_MODEL(wall_art, "Gallery of three framed prints above the bed (oak and black 
         // print: image + paper margin, mapped onto its atlas region
         const Rect& r = artR[fd.art];
         float px0 = wx0 - kPaperMargin, px1 = wx1 + kPaperMargin, py0 = wy0 - kPaperMargin, py1 = wy1 + kPaperMargin;
-        flatQuad(pr, px0, py0, px1, py1, zP, [&](float x, float y) {
-            return vec2(r.u0 + (x - px0) / (px1 - px0) * (r.u1 - r.u0), r.v0 + (y - py0) / (py1 - py0) * (r.v1 - r.v0));
-        });
+        // the paper is not dead flat: a slight cockle behind the glass (only ever sinks back)
+        {
+            uint32_t cs = 500u + uint32_t(fd.art) * 13u;
+            MeshBuilder sh;
+            sh.sheet(14, 18, [&](float s, float t) {
+                float x = lerpf(px0, px1, s), y = lerpf(py0, py1, t);
+                float w = fbm(s * 2.5f, t * 3.0f, cs, 2);
+                return vec3(x, y, zP - 0.0007f * w);
+            });
+            for (Vertex& v : sh.vertices) {
+                v.u = r.u0 + (v.px - px0) / (px1 - px0) * (r.u1 - r.u0);
+                v.v = r.v0 + (v.py - py0) / (py1 - py0) * (r.v1 - r.v0);
+            }
+            pr.append(sh);
+        }
         // backing board behind everything (seen only through the rebate gap)
         flatQuad(pr, mx0, my0, mx1, my1, 0.0015f, [&](float, float) { return vec2(muc, mvc); });
 
         // hang: lean about the bottom back edge, tilt in the wall plane, position
         float leanDeg = std::atan2(fd.lean, fd.H) / kDegToRad;
         mat4 xf = translate({fd.cx, fd.cy, 0.002f}) * rotZ(fd.tiltDeg) * translate({0, -fd.H / 2, 0}) * rotX(leanDeg) * translate({0, fd.H / 2, 0});
-        for (MeshBuilder* mb : {&fb, &mat, &core, &pr}) mb->transform(xf);
+        // the real pane: glossy dielectric sheet resting under the lip
+        MeshBuilder gl;
+        flatQuad(gl, mx0, my0, mx1, my1, zG, [&](float x, float y) { return vec2(x, y); });
+        for (MeshBuilder* mb : {&fb, &mat, &core, &pr, &gl}) mb->transform(xf);
+        glassB.append(gl);
+        // a small postcard tucked under the lip of the right frame (bottom right corner)
+        if (fd.art == 2) {
+            const float cw = 0.062f, ch = 0.088f, bdr = 0.0035f;
+            float zc = zG + 0.0003f;
+            const Rect& rc = kLeftR;  // a different crop: the botanical sprig
+            MeshBuilder cb, cp;
+            flatQuad(cb, -cw / 2, -ch / 2, cw / 2, ch / 2, zc, [&](float, float) { return vec2(muc, mvc); });
+            flatQuad(cp, -cw / 2 + bdr, -ch / 2 + bdr * 3.5f, cw / 2 - bdr, ch / 2 - bdr, zc + 0.00006f, [&](float x, float y) {
+                float s = (x + cw / 2) / cw, t = (y + ch / 2) / ch;
+                return vec2(lerpf(rc.u0, rc.u1, 0.22f + 0.56f * s), lerpf(rc.v0, rc.v1, 0.12f + 0.76f * t));
+            });
+            mat4 cx = xf * translate({sightW / 2 - cw / 2 + 0.010f, -sightH / 2 + ch / 2 - 0.014f, 0}) * rotZ(-7.0f);
+            cb.transform(cx);
+            cp.transform(cx);
+            coreB.append(cb);
+            printB.append(cp);
+        }
+        // pencil signature scribble on the mat under the centre print's window (no text)
+        if (fd.art == 0) {
+            std::vector<vec3> sg;
+            for (int i = 0; i <= 40; ++i) {
+                float t = float(i) / 40.0f;
+                float x = wx1 - 0.055f + 0.045f * t + 0.0025f * std::sin(t * 31.0f);
+                float y = wy0 - 0.013f + 0.0035f * std::sin(t * 23.0f + 0.5f) * (1.0f - 0.6f * t) + 0.002f * t;
+                sg.push_back({x, y, zM + 0.00012f});
+            }
+            MeshBuilder s1;
+            s1.tube(sg, 0.00022f, 4, false);
+            // short underline flick
+            s1.tube({{wx1 - 0.050f, wy0 - 0.0185f, zM + 0.00012f}, {wx1 - 0.030f, wy0 - 0.0190f, zM + 0.00012f}, {wx1 - 0.012f, wy0 - 0.0178f, zM + 0.00012f}},
+                    0.00018f, 4, false);
+            s1.transform(xf);
+            graphB.append(s1);
+        }
+        // picture hook in the wall and the hanging wire behind the frame
+        {
+            float hy = fd.cy + fd.H / 2 - 0.045f;
+            MeshBuilder hk;
+            hk.roundedBox({-0.006f, -0.011f, 0.0f}, {0.006f, 0.011f, 0.0012f}, 0.0005f);   // plate
+            hk.transform(translate({fd.cx, hy, 0.0f}));
+            metalB.append(hk);
+            MeshBuilder nh;
+            nh.cylinder({0, 0, 0}, 0.0019f, 0.0009f, 10);
+            nh.transform(translate({fd.cx, hy + 0.007f, 0.0012f}) * rotX(90.0f));
+            metalB.append(nh);
+            vec3 hookTip(fd.cx, hy - 0.006f, 0.004f);
+            for (float sx : {-1.0f, 1.0f}) {
+                vec3 eye = (xf * vec4(sx * (fd.W / 2 - fd.F - 0.01f), fd.H / 2 - 0.12f, 0.0005f, 1.0f)).xyz();
+                metalB.tube({eye, (eye + hookTip) * 0.5f + vec3(0, 0, 0.0004f), hookTip}, 0.0006f, 5, true);
+            }
+        }
         (fd.black ? blackB : oakB).append(fb);
         matB.append(mat);
         coreB.append(core);
         printB.append(pr);
     }
+    // ---- traces of hanging on the wall itself ----
+    {
+        const float zw = 0.0002f;
+        // pencil level line and centre tick above the centre frame's top left corner
+        graphB.tube({{-0.262f, 0.3545f, zw}, {-0.240f, 0.3552f, zw}, {-0.228f, 0.3549f, zw}}, 0.00028f, 4, false);
+        graphB.tube({{0.0004f, 0.357f, zw}, {0.0f, 0.366f, zw}}, 0.00026f, 4, false);
+        // small pencil cross beside a filled old nail hole above the left frame
+        graphB.tube({{-0.356f, 0.236f, zw}, {-0.350f, 0.242f, zw}}, 0.00024f, 4, false);
+        graphB.tube({{-0.356f, 0.242f, zw}, {-0.350f, 0.236f, zw}}, 0.00024f, 4, false);
+        MeshBuilder fl;
+        fl.sphere({0, 0, 0}, 1.0f, 10, 5);
+        for (d3::gfx::Vertex& v : fl.vertices) {
+            v.px *= 0.0032f;
+            v.py *= 0.0026f;
+            v.pz = std::max(0.0f, v.pz) * 0.00035f;
+        }
+        fl.transform(translate({-0.372f, 0.231f, 0.0f}));
+        fillB.append(fl);
+        // a forgotten scrap of painter's tape near the right frame, one corner lifting
+        tapeB.sheet(4, 4, [](float s, float t) {
+            float lift = std::max(0.0f, s + t - 1.3f);
+            return vec3(-0.011f + 0.022f * s, -0.008f + 0.016f * t, 0.00025f + 0.004f * lift * lift);
+        });
+        tapeB.transform(translate({0.645f, 0.212f, 0.0f}) * rotZ(9.0f));
+    }
+    m.b = std::move(metalB);
+    m.emit(metalM);
+    m.b = std::move(graphB);
+    m.emit(graphM);
+    m.b = std::move(fillB);
+    m.emit(fillM);
+    m.b = std::move(tapeB);
+    m.emit(tapeM, true);
     m.b = std::move(oakB);
     m.emit(oakM);
     m.b = std::move(blackB);
@@ -547,4 +695,6 @@ D3_MODEL(wall_art, "Gallery of three framed prints above the bed (oak and black 
     m.emit(printM);
     m.b = std::move(coreB);
     m.emit(coreM);
+    m.b = std::move(glassB);
+    m.emit(glassM, false, false, DrawKind::Glass);
 }
