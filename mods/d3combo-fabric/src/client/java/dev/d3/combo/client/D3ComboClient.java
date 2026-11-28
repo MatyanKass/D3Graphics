@@ -46,6 +46,7 @@ public final class D3ComboClient implements ClientModInitializer {
 	}
 
 	private void tick(Minecraft mc) {
+		dev.d3.combo.client.physics.DebrisParticle.endTick();
 		ClientLevel level = mc.level;
 		Ripples ripples = WaterState.RIPPLES;
 		if (level == null || mc.player == null) {

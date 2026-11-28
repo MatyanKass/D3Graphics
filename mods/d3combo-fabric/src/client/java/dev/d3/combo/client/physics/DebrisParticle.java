@@ -29,8 +29,19 @@ import org.joml.Vector3f;
  * Nothing here touches the server or any collision other entities see.
  */
 public final class DebrisParticle extends SingleQuadParticle {
-	/** Pieces alive right now; the spawner uses it to stay inside its budget. */
+	/**
+	 * Pieces alive, for the spawner's budget. Recounted every tick from the pieces that
+	 * actually ticked (the particle engine can drop particles without telling them, on a
+	 * world change for instance, so a plain increment/decrement would drift).
+	 */
 	public static int alive;
+	private static int ticked;
+
+	/** End of a client tick: the pieces that ticked are the pieces that exist. */
+	public static void endTick() {
+		alive = ticked;
+		ticked = 0;
+	}
 
 	private static final float GRAVITY = 0.036f;       // blocks / tick^2 (14.4 m/s^2: reads right at block scale)
 	private static final float RESTITUTION = 0.32f;
@@ -106,16 +117,11 @@ public final class DebrisParticle extends SingleQuadParticle {
 	}
 
 	@Override
-	public void remove() {
-		if (!this.removed) alive--;
-		super.remove();
-	}
-
-	@Override
 	public void tick() {
 		this.xo = this.x; this.yo = this.y; this.zo = this.z;
 		oRot.set(rot);
 		if (this.age++ >= this.lifetime) { this.remove(); return; }
+		ticked++;
 		if (settleTicks > 0) {             // easing onto a face after coming to rest
 			rot.slerp(settle, 1.0f / settleTicks);
 			settleTicks--;
@@ -152,6 +158,13 @@ public final class DebrisParticle extends SingleQuadParticle {
 			QF.rotationAxis(spin, spinAxis);
 			rot.premul(QF).normalize();
 		}
+	}
+
+	@Override
+	protected int getLightCoords(float pt) {
+		// light at the centre of the piece, not at its underside (which may sit in the floor block)
+		BlockPos p = BlockPos.containing(this.x, this.y + half, this.z);
+		return this.level.hasChunkAt(p) ? net.minecraft.util.LightCoordsUtil.getLightCoords(this.level, p) : 15728640;
 	}
 
 	private boolean supported() {
