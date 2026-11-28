@@ -8,12 +8,21 @@ states or the server changes, so it works on any server.
 * ring ripples from everything that touches water near you: swimming and wading mobs
   and players, boats, things falling in, rain.
 
-How it works: the mod marks water vertices when chunks are meshed (alpha 253), extends
+**Debris (D3Physics for Minecraft).** A broken block falls apart into solid pieces
+instead of flat dust squares: up to 27 small cubes, each keeping the part of the block's
+texture it was cut from. They are pushed away from the hit, fall, bounce off the world,
+roll, tip over onto a face, lie for a few seconds and fade out. Each piece is a particle
+(six quads, one box sweep per tick while it moves, nothing once it sleeps), the number
+alive is capped (`debrisBudget`), and far or busy scenes get 8 pieces per block or the
+vanilla dust. Code: `client/physics/`.
+
+How the water works: the mod marks water vertices when chunks are meshed (alpha 253), extends
 the terrain uniform block with the time and up to 24 ripples, and replaces the vanilla
 `core/terrain` shaders with versions that move and light marked vertices. The ripple
 maths lives in `dev.d3.combo.Ripples` and is mirrored in `include/d3water.glsl`.
 
-Settings: `config/d3combo.properties` (`enabled`, `swell` in blocks, `shading`).
+Settings: `config/d3combo.properties` (`enabled`, `swell` in blocks, `shading`, `debris`,
+`debrisBudget`, `debrisSeconds`).
 
 Build: JDK 25, `./gradlew build` (runs the numeric checks), jar in `build/libs`.
 

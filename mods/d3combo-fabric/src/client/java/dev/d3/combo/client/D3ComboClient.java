@@ -121,12 +121,18 @@ public final class D3ComboClient implements ClientModInitializer {
 			WaterState.enabled = Boolean.parseBoolean(p.getProperty("enabled", "true"));
 			WaterState.swell = clamp(parse(p.getProperty("swell"), 0.045f), 0.0f, 0.2f);
 			WaterState.shading = clamp(parse(p.getProperty("shading"), 1.0f), 0.01f, 2.0f);
+			dev.d3.combo.client.physics.Debris.enabled = Boolean.parseBoolean(p.getProperty("debris", "true"));
+			dev.d3.combo.client.physics.Debris.budget = (int) clamp(parse(p.getProperty("debrisBudget"), 420f), 16f, 4000f);
+			dev.d3.combo.client.physics.Debris.lifeSeconds = clamp(parse(p.getProperty("debrisSeconds"), 4.5f), 0.5f, 60f);
 			if (!Files.exists(file)) {
 				p.setProperty("enabled", "true");
 				p.setProperty("swell", "0.045");
 				p.setProperty("shading", "1.0");
+				p.setProperty("debris", "true");
+				p.setProperty("debrisBudget", "420");
+				p.setProperty("debrisSeconds", "4.5");
 				try (var out = Files.newBufferedWriter(file)) {
-					p.store(out, "D3 Combo. swell: wave height in blocks (0..0.2); shading: strength of light on waves (0.01..2)");
+					p.store(out, "D3 Combo. swell: wave height in blocks (0..0.2); shading: strength of light on waves (0.01..2); debris: broken blocks fall apart into pieces; debrisBudget: most pieces alive at once; debrisSeconds: how long they lie before fading");
 				}
 			}
 		} catch (IOException | RuntimeException e) {

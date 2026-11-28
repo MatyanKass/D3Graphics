@@ -3,6 +3,7 @@
 	"package": "dev.d3.combo.client.mixin",
 	"compatibilityLevel": "JAVA_25",
 	"client": [
+		"ClientLevelMixin",
 		"DynamicGpuDataMixin",
 		"FluidRendererMixin",
 		"GlobalSettingsUniformMixin",
