@@ -4,6 +4,12 @@ plugins {
 
 loom {
 	splitEnvironmentSourceSets()
+	runs {
+		client {
+			// headless check: ./gradlew runClient -Pd3comboSmoke=/some/dir  (see SmokeTest)
+			if (project.hasProperty('d3comboSmoke')) vmArg "-Dd3combo.smoke=${project.property('d3comboSmoke')}"
+		}
+	}
 	mods {
 		"d3combo" {
 			sourceSet sourceSets.main

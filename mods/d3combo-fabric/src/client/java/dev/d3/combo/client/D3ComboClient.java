@@ -42,6 +42,7 @@ public final class D3ComboClient implements ClientModInitializer {
 	public void onInitializeClient() {
 		loadConfig();
 		ClientTickEvents.END_CLIENT_TICK.register(this::tick);
+		if (SmokeTest.active()) ClientTickEvents.END_CLIENT_TICK.register(SmokeTest::tick);
 	}
 
 	private void tick(Minecraft mc) {
