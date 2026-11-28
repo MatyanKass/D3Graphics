@@ -1,0 +1,22 @@
+{
+	"schemaVersion": 1,
+	"id": "d3combo",
+	"version": "${version}",
+	"name": "D3 Combo",
+	"description": "D3 for Minecraft: moving water with waves and ripples from everything that touches it, in vanilla graphics and (through a data bridge) in shader packs that support D3 Combo. Visual only, client side; collisions and the server are untouched.",
+	"authors": ["MatyanKass"],
+	"license": "Apache-2.0",
+	"environment": "client",
+	"entrypoints": {
+		"client": ["dev.d3.combo.client.D3ComboClient"]
+	},
+	"mixins": [
+		{ "config": "d3combo.client.mixins.json", "environment": "client" }
+	],
+	"depends": {
+		"fabricloader": ">=0.20.1",
+		"minecraft": "~26.3",
+		"java": ">=25",
+		"fabric-api": "*"
+	}
+}

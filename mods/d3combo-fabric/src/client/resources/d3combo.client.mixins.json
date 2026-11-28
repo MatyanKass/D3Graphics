@@ -1,0 +1,12 @@
+{
+	"required": true,
+	"package": "dev.d3.combo.client.mixin",
+	"compatibilityLevel": "JAVA_25",
+	"client": [
+		"DynamicGpuDataMixin",
+		"FluidRendererMixin",
+		"GlobalSettingsUniformMixin",
+		"TerrainTransformMixin"
+	],
+	"injectors": { "defaultRequire": 1 }
+}
