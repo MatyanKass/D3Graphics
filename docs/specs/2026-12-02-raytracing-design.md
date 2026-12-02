@@ -133,4 +133,37 @@ where caps are cleared) to show the fallback, d3_tests green.
 
 ## 9. Results
 
-(filled in after measurement)
+Measured 2026-12-03 on the GTX 1660 (driver 621.40), headless, default void-room camera,
+High preset (render scale 0.8), pipeline backend (the only one this GPU has). GPU time from
+timestamps, median over 200-400 frames after 30 warm-up frames (`--bench`).
+
+| Output | RT | GPU total | AS builds | RT shadows | RT glass/water |
+|---|---|---|---|---|---|
+| 1280x720 | off | 2.2 ms | - | - | - |
+| 1280x720 | on, shadows on | 4.1 ms | 0.16 | 0.36 | 2.3 |
+| 1280x720 | on, shadows off | 3.2 ms | 0.16 | - | 2.1 |
+| 1920x1080 | off | 3.0 ms | - | - | - |
+| 1920x1080 | on, dispersion 0 | 7.8 ms | 0.16 | 1.97 | 2.9 |
+| 1920x1080 | on, dispersion 1 (default) | 10.6 ms | 0.16 | 1.97 | 5.7 |
+| 1920x1080 | on, dispersion 2 | 13.9 ms | 0.16 | 1.97 | 9.2 |
+| 1920x1080 | on, dispersion 1, 4 interfaces | 9.7 ms | 0.16 | 1.97 | 4.7 |
+
+Budget check at 1080p: shadows 2.0 ms (at the 2 ms budget), glass/water 2.9 ms without
+dispersion (within 3 ms), 5.7 ms with the default hero-wavelength dispersion (over: the second
+path diverges inside every warp). Headless timings vary +-20 % run to run (the queue idles
+between frames). Renders: `docs/renders/rt-off.png`, `rt-on.png`, `rt-*-closeup.png`; 0
+validation errors with RT on and off.
+
+Deviations from sections 3-5, decided during implementation:
+- The water BLAS is the free surface only. The sides and bottom of a `WaterBody` are its
+  container's faces, and water faces lying on them z-fought with the glass (alternating
+  water->air TIR and water->glass refraction per pixel). Whether a point is in the water is
+  decided from the height field wherever a glass face is crossed (`rtInsideWater`); glass
+  uses a 4-deep material stack.
+- The glass/water pass is dispatched over the screen box of the transmissive objects only.
+- Dispersion mode 1 uses the green path as a control variate: `L_G + 3 e_c (L_c - L_G)[c]`,
+  same mean as one channel at weight 3, but noise only on the colour fringes (the plain
+  weight-3 channel left strong chroma noise through the 10 % TAA blend).
+- The reflected branch at the first interface sees opaque geometry only (other glass is
+  skipped).
+- The ray query backend compiles and is selectable but could not be run on this PC.
