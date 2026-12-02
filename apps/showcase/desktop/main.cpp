@@ -100,7 +100,7 @@ Options parse(int argc, char** argv) {
         else if (a == "--rt-dispersion") o.rtDispersion = std::atoi(next());
         else if (a == "--rt-bounces") o.rtBounces = std::atoi(next());
         else if (a == "--validation") o.validation = true;
-        else if (a == "--bench") o.bench = std::atoi(next());
+        else if (a == "--bench") o.bench = std::clamp(std::atoi(next()), 0, 100000);  // warmup + N must not overflow
     }
     return o;
 }
