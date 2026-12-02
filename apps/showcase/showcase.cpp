@@ -121,8 +121,8 @@ const TrEntry kTr[] = {
     {"rtShadows", "Ray traced sun shadows", "Тени от Солнца лучами"},
     {"rtDispersion", "Dispersion (colour fringes)", "Дисперсия (цветные каймы)"},
     {"rtDispOff", "Off", "Выкл"},
-    {"rtDisp1", "1 wavelength / frame", "1 длина волны / кадр"},
-    {"rtDisp3", "3 paths", "3 пути"},
+    {"rtDisp1", "Fast (differential)", "Быстрая (дифференциальная)"},
+    {"rtDisp3", "3 paths (reference)", "3 пути (эталон)"},
     {"rtBounces", "Glass/water interfaces per ray", "Границ стекла/воды на луч"},
     {"rtBackend", "Ray tracing method", "Способ трассировки"},
 };

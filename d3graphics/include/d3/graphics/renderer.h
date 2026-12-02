@@ -74,7 +74,7 @@ struct RenderSettings {
     // optionally the sun shadows too.
     bool rayTracing = false;
     bool rtShadows = true;        // RT sun shadows instead of the shadow map (PCSS)
-    int rtDispersion = 1;         // 0 off, 1 one wavelength per pixel per frame (TAA averages), 2 three paths
+    int rtDispersion = 1;         // 0 off, 1 differential (first-order R/B from the green path, no extra rays), 2 three paths
     int rtMaxBounces = 8;         // interfaces followed along the transmitted path
     int rtBackend = 0;            // 0 auto, 1 ray query (compute), 2 ray tracing pipeline, 3 none
 };

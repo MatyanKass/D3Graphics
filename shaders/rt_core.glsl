@@ -143,6 +143,16 @@ float iorAt(vec2 ndV, int ch) {
     return A + B / (l * l);
 }
 
+// Cauchy slope dn/ds, s = 1 / lambda^2 (um^-2): n(s) = A + B s. 0 without dispersion.
+float iorSlope(vec2 ndV) {
+    if (ndV.y <= 0.0) return 0.0;
+    const float lF = 0.4861, lC = 0.6563;
+    return (ndV.x - 1.0) / ndV.y / (1.0 / (lF * lF) - 1.0 / (lC * lC));
+}
+// s of the R and B samples relative to G (650 / 450 nm against 550 nm).
+const float kDsR = 1.0 / (0.65 * 0.65) - 1.0 / (0.55 * 0.55);
+const float kDsB = 1.0 / (0.45 * 0.45) - 1.0 / (0.55 * 0.55);
+
 // Is P inside the water body (local box under the height field)?
 bool rtInsideWater(vec3 P) {
     if (F.rt.w < 0.0) return false;
@@ -167,6 +177,10 @@ struct HitInfo {
     uint material;
     uint kind;
     uint flags;
+    // For the shading-normal derivative (differential dispersion): world triangle edges,
+    // world edges of the unnormalised interpolated normal, its length (0: Ns is Ng).
+    vec3 e1, e2, dn1, dn2;
+    float nLen;
 };
 
 void rtVertex(bool water, uint i, out vec3 p, out vec3 n, out vec2 uv) {
@@ -207,7 +221,13 @@ HitInfo rtDecode(Hit h) {
     mat3 nm = mat3(di.normalMat);
     vec3 ng = nm * cross(p1 - p0, p2 - p0);
     hi.Ng = length(ng) > 1e-20 ? normalize(ng) : vec3(0, 1, 0);
-    hi.Ns = dot(nl, nl) > 1e-12 ? normalize(nm * nl) : hi.Ng;
+    vec3 nw = nm * nl;
+    hi.nLen = dot(nl, nl) > 1e-12 ? length(nw) : 0.0;
+    hi.Ns = hi.nLen > 0.0 ? nw / hi.nLen : hi.Ng;
+    hi.e1 = mat3(di.model) * (p1 - p0);
+    hi.e2 = mat3(di.model) * (p2 - p0);
+    hi.dn1 = nm * (n1 - n0);
+    hi.dn2 = nm * (n2 - n0);
     // Front/back comes from the geometric normal against the ray, not from the winding:
     // orient the geometric normal like the authored (outward) vertex normals.
     if (dot(hi.Ng, hi.Ns) < 0.0) hi.Ng = -hi.Ng;
@@ -273,21 +293,27 @@ vec3 rtShade(HitInfo hi, vec3 d, ivec2 px) {
 
 // Lit radiance of an opaque point: the raster frame where the point is what the camera
 // sees there (keeps GI, SSAO, PCSS, lamp...), RT shading elsewhere.
+// The raster frame at the screen position of P, if what the camera sees there is at
+// distance [a (1 - lo), a (1 + hi)] (a = distance of P from the camera). Absolute units.
+bool rtScreenFetch(vec3 P, float lo, float hi, out vec3 L) {
+    L = vec3(0.0);
+    vec4 c = F.viewProj * vec4(P, 1.0);
+    if (c.w <= 1e-4) return false;
+    vec2 uv = c.xy / c.w * 0.5 + 0.5;
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0)))) return false;
+    ivec2 sz = textureSize(uRtDepth, 0);
+    ivec2 q = clamp(ivec2(uv * vec2(sz)), ivec2(0), sz - 1);
+    float dz = texelFetch(uRtDepth, q, 0).r;
+    float a = distance(P, F.camPos.xyz);
+    float b = dz > 0.0 ? distance(rtWorldFromDepth(q, dz), F.camPos.xyz) : 1e30;  // sky: infinitely far
+    if (b < a * (1.0 - lo) || b > a * (1.0 + hi)) return false;
+    L = texelFetch(uRtScene, q, 0).rgb / max(E.exposure, 1e-12);
+    return true;
+}
+
 vec3 rtEndpoint(HitInfo hi, vec3 d, ivec2 px) {
-    vec4 c = F.viewProj * vec4(hi.P, 1.0);
-    if (c.w > 1e-4) {
-        vec2 uv = c.xy / c.w * 0.5 + 0.5;
-        if (all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)))) {
-            ivec2 sz = textureSize(uRtDepth, 0);
-            ivec2 q = clamp(ivec2(uv * vec2(sz)), ivec2(0), sz - 1);
-            float dz = texelFetch(uRtDepth, q, 0).r;
-            if (dz > 0.0) {
-                float a = distance(hi.P, F.camPos.xyz);
-                float b = distance(rtWorldFromDepth(q, dz), F.camPos.xyz);
-                if (abs(a - b) <= 0.01 * a) return texelFetch(uRtScene, q, 0).rgb / max(E.exposure, 1e-12);
-            }
-        }
-    }
+    vec3 L;
+    if (rtScreenFetch(hi.P, 0.01, 0.01, L)) return L;
     return rtShade(hi, d, px);
 }
 
@@ -307,30 +333,70 @@ struct PathOut {
 
 const int RT_STACK = 4;
 
+// ---- Differential dispersion ----------------------------------------------------------------
+// Dispersion is a small perturbation of the green path (dn ~ 0.005), so first-order ray
+// differentials with respect to s = 1/lambda^2 (Igehy 1999, in wavelength instead of screen
+// position) say where the R and B paths go without tracing them: dO, dD are the derivatives
+// of the ray origin and direction. Curvature of the interpolated normal is included.
+
+// Moves the origin derivative to the hit point on the plane (normal Ng) at ray distance t.
+vec3 rtDiffTransfer(vec3 dO, vec3 dD, float t, vec3 d, vec3 Ng) {
+    vec3 X = dO + t * dD;
+    float dn = dot(Ng, d);
+    dn = abs(dn) < 1e-3 ? (dn < 0.0 ? -1e-3 : 1e-3) : dn;
+    return X - d * (dot(Ng, X) / dn);
+}
+// Derivative of the (outward) shading normal for a point moving by dP on the triangle.
+vec3 rtDiffNormal(HitInfo hi, vec3 dP) {
+    if (hi.nLen <= 0.0) return vec3(0.0);
+    float a = dot(hi.e1, hi.e1), b = dot(hi.e1, hi.e2), c = dot(hi.e2, hi.e2);
+    float det = a * c - b * b;
+    if (det <= 1e-6 * a * c) return vec3(0.0);
+    float u = dot(hi.e1, dP), v = dot(hi.e2, dP);
+    vec3 dNu = ((c * u - b * v) * hi.dn1 + (a * v - b * u) * hi.dn2) / det;
+    return (dNu - hi.Ns * dot(hi.Ns, dNu)) / hi.nLen;
+}
+
 // Follows the transmitted branch from the first transmissive hit `first` of the ray (o, d)
 // through up to F.rt.z interfaces. ch = colour channel for dispersion (-1: n_d everywhere).
-void rtPath(vec3 o, vec3 d, Hit first, int ch, bool wantRefl, ivec2 px, inout PathOut po) {
+// diff (with ch = 1): carry the wavelength derivatives and take R and B from the end points
+// they imply (differential dispersion, no extra rays).
+// The loop only walks interfaces; the reflected ray and the shading of the end point are done
+// once after it, so every thread of a warp reaches them at the same instruction (inside the
+// loop they ran once per distinct exit iteration, which dominated the cost).
+const int RT_END_ENV = 0, RT_END_SKY = 1, RT_END_OPAQUE = 2;
+void rtPath(vec3 o, vec3 d, Hit first, int ch, bool wantRefl, bool diff, ivec2 px, inout PathOut po) {
     vec3 T = vec3(1.0);
+    vec3 dO = vec3(0.0), dD = vec3(0.0);
     bool inWater = rtInsideWater(o);
     uint stack[RT_STACK];  // glass materials we are inside (innermost last)
     int sp = 0;
     Hit h = first;
     int maxB = int(F.rt.z + 0.5);
+    int end = RT_END_ENV;
+    HitInfo hi;
+    vec3 reflO = vec3(0.0), reflD = vec3(0.0), reflW = vec3(0.0);
     for (int b = 0; b < 32; ++b) {
-        if (b >= maxB) { po.trans += T * rtEnv(o, d); return; }
-        if (b > 0 && !rtTraceClosest(o, d, 0.0, 1e4, RT_MASK_ALL, h)) { po.trans += T * rtSky(d); return; }
+        if (b >= maxB) break;  // out of interfaces: environment estimate (rtEnv) below
+        if (b > 0 && !rtTraceClosest(o, d, 0.0, 1e4, RT_MASK_ALL, h)) { end = RT_END_SKY; break; }
         // Beer-Lambert in the medium the segment ran through
         vec3 absorb = inWater ? Wt.absorb.rgb : (sp > 0 ? kGlassAbsorb : vec3(0.0));
         T *= exp(-absorb * h.t);
-        HitInfo hi = rtDecode(h);
-        if (hi.kind == RT_KIND_OPAQUE) { po.trans += T * rtEndpoint(hi, d, px); return; }
+        hi = rtDecode(h);
+        if (hi.kind == RT_KIND_OPAQUE) {
+            if (diff) dO = rtDiffTransfer(dO, dD, h.t, d, hi.Ng);
+            end = RT_END_OPAQUE;
+            break;
+        }
         bool front = dot(hi.Ng, d) < 0.0;
         vec3 Ngf = front ? hi.Ng : -hi.Ng;  // faces the incoming ray
         vec3 Nf = front ? hi.Ns : -hi.Ns;
-        if (dot(Nf, d) >= -1e-4) Nf = Ngf;
+        bool useNs = dot(Nf, d) < -1e-4;
+        if (!useNs) Nf = Ngf;
         float cosI = clamp(-dot(Nf, d), 0.0, 1.0);
         float eps = 3e-5 + 1e-6 * length(hi.P);
         bool water = hi.kind == RT_KIND_WATER;
+        vec3 dP = diff ? rtDiffTransfer(dO, dD, h.t, d, Ngf) : vec3(0.0);
         if (!water && (hi.flags & 1u) != 0u) {  // Material::thinGlass, mirrored into the draw flags
             // Thin sheet (window pane): a slab, both faces, no bending, no dispersion.
             float n = materialIor(hi.material).x;
@@ -340,9 +406,10 @@ void rtPath(vec3 o, vec3 d, Hit first, int ch, bool wantRefl, ivec2 px, inout Pa
             vec3 den = vec3(1.0) - R1 * R1 * A * A;
             vec3 Rs = R1 + (1.0 - R1) * (1.0 - R1) * R1 * A * A / den;
             vec3 Ts = (1.0 - R1) * (1.0 - R1) * A / den;
-            if (b == 0 && wantRefl) po.refl += T * Rs * rtTraceOpaque(hi.P + Ngf * eps, reflect(d, Nf), px);
+            if (b == 0 && wantRefl) { reflW = T * Rs; reflO = hi.P + Ngf * eps; reflD = reflect(d, Nf); }
             T *= Ts;
             o = hi.P - Ngf * eps;
+            dO = dP;
             continue;
         }
         // Media on both sides: glass from the stack, water from the geometry (so a water
@@ -362,16 +429,30 @@ void rtPath(vec3 o, vec3 d, Hit first, int ch, bool wantRefl, ivec2 px, inout Pa
         float n1 = iorAt(iorHere, ch), n2 = iorAt(iorNext, ch);
         float cosT;
         float R = rtFresnel(cosI, n1 / n2, cosT);
-        if (b == 0 && wantRefl && R < 1.0) po.refl += T * R * rtTraceOpaque(hi.P + Ngf * eps, reflect(d, Nf), px);
+        if (b == 0 && wantRefl && R < 1.0) { reflW = T * R; reflO = hi.P + Ngf * eps; reflD = reflect(d, Nf); }
+        // Derivatives of the facing shading normal and of a = dot(N, d) (dN = 0 when Nf is Ngf).
+        vec3 dN = diff && useNs ? (front ? 1.0 : -1.0) * rtDiffNormal(hi, dP) : vec3(0.0);
+        float a = -cosI;
+        float da = dot(dN, d) + dot(Nf, dD);
         if (R >= 1.0) {  // total internal reflection: stay in this medium
             d = reflect(d, Nf);
             o = hi.P + Ngf * eps;
+            if (diff) { dD -= 2.0 * (da * Nf + a * dN); dO = dP; }
             continue;
         }
         T *= 1.0 - R;
-        vec3 nd = refract(d, Nf, n1 / n2);
-        if (dot(nd, Ngf) >= 0.0 || dot(nd, nd) < 0.5) nd = d;  // shading normal far from geometry
+        float eta = n1 / n2;
+        vec3 nd = refract(d, Nf, eta);
+        bool bent = dot(nd, Ngf) < 0.0 && dot(nd, nd) >= 0.5;
+        if (diff && bent) {
+            // d' = eta d - (eta a + c) N with c = cosT; differentiate in eta, d and N.
+            float deta = (iorSlope(iorHere) * n2 - n1 * iorSlope(iorNext)) / (n2 * n2);
+            float dc = (-eta * deta * (1.0 - a * a) + eta * eta * a * da) / max(cosT, 0.05);
+            dD = deta * d + eta * dD - (deta * a + eta * da + dc) * Nf - (eta * a + cosT) * dN;
+        }
+        if (!bent) nd = d;  // shading normal far from geometry
         d = normalize(nd);
+        dO = dP;
         o = hi.P - Ngf * eps;
         if (!water) {
             if (front) {
@@ -384,7 +465,34 @@ void rtPath(vec3 o, vec3 d, Hit first, int ch, bool wantRefl, ivec2 px, inout Pa
         }
         inWater = nextInWater;
     }
-    po.trans += T * rtEnv(o, d);
+
+    // Reflected branch at the first interface (opaque scene or sky).
+    if (wantRefl && any(greaterThan(reflW, vec3(0.0)))) po.refl += reflW * rtTraceOpaque(reflO, reflD, px);
+
+    // End point of the transmitted branch.
+    vec3 L;
+    if (end == RT_END_SKY) {
+        L = rtSky(d);
+        // Linearisation limit: a spread over ~3 deg means a near-grazing exit; no fringes there.
+        float sB = length(kDsB * dD);
+        if (diff && sB > 0.0 && sB < 0.05) L = vec3(rtSky(normalize(d + kDsR * dD)).r, L.g, rtSky(normalize(d + kDsB * dD)).b);
+    } else if (end == RT_END_OPAQUE) {
+        if (rtScreenFetch(hi.P, 0.01, 0.01, L)) {
+            if (diff && length(kDsB * dO) < 0.02 * distance(hi.P, F.camPos.xyz)) {  // also false on NaN
+                // R and B end points on the surface's tangent plane (dO holds dP/ds there): the
+                // raster frame at them if the camera sees that point or something behind it.
+                vec3 Lr, Lb;
+                if (!rtScreenFetch(hi.P + kDsR * dO, 0.01, 1e30, Lr)) Lr = L;
+                if (!rtScreenFetch(hi.P + kDsB * dO, 0.01, 1e30, Lb)) Lb = L;
+                L = vec3(Lr.r, L.g, Lb.b);
+            }
+        } else {
+            L = rtShade(hi, d, px);  // off screen or hidden from the camera: shaded here, no fringes
+        }
+    } else {
+        L = rtEnv(o, d);  // out of interfaces
+    }
+    po.trans += T * L;
 }
 
 // ---- Pass entry points ----------------------------------------------------------------------------
@@ -430,34 +538,25 @@ void rtTransMain(ivec2 px) {
     int mode = int(F.rt.y + 0.5);
     vec3 L;
     if (mode == 1) {
-        // Hero wavelength: one colour channel per pixel per frame, weight 3; TAA integrates.
-        // The green path is the control variate: out = L_G + 3 e_c (L_c[c] - L_G[c]), whose
-        // mean over c is exactly (L_R[r], L_G[g], L_B[b]); noise only where dispersion
-        // really separates the colours (the fringes), none elsewhere.
+        // Differential dispersion: the green path carries d/d(1/lambda^2) and fetches the R and
+        // B end points it implies. Noise-free and no extra rays (see rtDiffTransfer).
         PathOut g = PathOut(vec3(0.0), vec3(0.0), false);
-        rtPath(o, d, h, 1, true, px, g);
+        rtPath(o, d, h, 1, true, true, px, g);
         L = g.refl + g.trans;
-        int ch = min(int(rtRand(px, 7u) * 3.0), 2);
-        if (g.dispersed && ch != 1) {
-            PathOut c = PathOut(vec3(0.0), vec3(0.0), false);
-            rtPath(o, d, h, ch, false, px, c);
-            float diff = 3.0 * (c.trans[ch] - g.trans[ch]);
-            L[ch] = max(L[ch] + diff, 0.0);
-        }
     } else if (mode >= 2) {
         // Three paths (R, G, B); the extra two only where dispersion bent the path.
         PathOut g = PathOut(vec3(0.0), vec3(0.0), false);
-        rtPath(o, d, h, 1, true, px, g);
+        rtPath(o, d, h, 1, true, false, px, g);
         L = g.refl + g.trans;
         if (g.dispersed) {
             PathOut r = PathOut(vec3(0.0), vec3(0.0), false), bl = PathOut(vec3(0.0), vec3(0.0), false);
-            rtPath(o, d, h, 0, false, px, r);
-            rtPath(o, d, h, 2, false, px, bl);
+            rtPath(o, d, h, 0, false, false, px, r);
+            rtPath(o, d, h, 2, false, false, px, bl);
             L = g.refl + vec3(r.trans.r, g.trans.g, bl.trans.b);
         }
     } else {
         PathOut po = PathOut(vec3(0.0), vec3(0.0), false);
-        rtPath(o, d, h, -1, true, px, po);
+        rtPath(o, d, h, -1, true, false, px, po);
         L = po.refl + po.trans;
     }
     imageStore(uRtOut, px, vec4(min(L * E.exposure, vec3(60000.0)), 1.0));
