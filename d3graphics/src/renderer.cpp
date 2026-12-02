@@ -1491,9 +1491,11 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         for (size_t i = 0; i < draws.size(); ++i) {
             const DrawItem& d = draws[i];
             uint32_t kind = d.kind == DrawKind::Opaque ? 0u : (d.kind == DrawKind::Glass ? 1u : 2u);
-            // Thin sheet: MaterialGPU::extra.w bit 0 (read in the shader), or a glass draw
-            // that is one quad (window pane).
-            uint32_t flags = (kind != 0 && d.indexCount == 6 ? 1u : 0u) | (d.twoSided ? 2u : 0u);
+            // Thin sheet: Material::thinGlass is the only source (no geometry guessing: a
+            // one-quad solid must not turn into a slab). Mirrored here so the shader can
+            // test the draw flags without a material fetch.
+            const bool thin = kind != 0 && d.material < scene_->materials.size() && scene_->materials[d.material].thinGlass;
+            uint32_t flags = (thin ? 1u : 0u) | (d.twoSided ? 2u : 0u);
             di[i] = RtDrawInfo{d.model, transposed(inverse(d.model)), d.firstIndex, d.vertexOffset, d.material, kind | (flags << 8)};
             if (i < drawBlas_.size() && drawBlas_[i] >= 0 && ni < rtMaxInstances_) {
                 uint32_t mask = kind != 0 ? kRtMaskTransmissive : (d.castsShadow ? kRtMaskOpaqueShadow : kRtMaskOpaqueNoShadow);

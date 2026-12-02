@@ -331,7 +331,7 @@ void rtPath(vec3 o, vec3 d, Hit first, int ch, bool wantRefl, ivec2 px, inout Pa
         float cosI = clamp(-dot(Nf, d), 0.0, 1.0);
         float eps = 3e-5 + 1e-6 * length(hi.P);
         bool water = hi.kind == RT_KIND_WATER;
-        if (!water && ((hi.flags & 1u) != 0u || materialThin(hi.material))) {
+        if (!water && (hi.flags & 1u) != 0u) {  // Material::thinGlass, mirrored into the draw flags
             // Thin sheet (window pane): a slab, both faces, no bending, no dispersion.
             float n = materialIor(hi.material).x;
             float cosT;
