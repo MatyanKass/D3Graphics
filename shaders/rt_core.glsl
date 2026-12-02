@@ -383,12 +383,18 @@ void rtPath(vec3 o, vec3 d, Hit first, int ch, bool wantRefl, bool diff, ivec2 p
     int end = RT_END_ENV;
     HitInfo hi;
     vec3 reflO = vec3(0.0), reflD = vec3(0.0), reflW = vec3(0.0);
-    for (int b = 0; b < 32; ++b) {
-        if (b >= maxB) break;  // out of interfaces: environment estimate (rtEnv) below
-        if (b > 0 && !rtTraceClosest(o, d, 0.0, 1e4, RT_MASK_ALL, h)) { end = RT_END_SKY; break; }
-        // Beer-Lambert in the medium the segment ran through
+    for (int b = 0; b <= 32; ++b) {
+        // Out of interfaces: one last ray that skips the remaining glass and water and ends on
+        // the opaque scene or the sky. Looking low through the tank wall, paths need 9-30
+        // interfaces (both wall shells, TIR under the surface, the bottom); a flat environment
+        // estimate showed there as large uniform patches. Same trace call as the interface
+        // rays, so a warp issues it once.
+        bool last = b >= maxB || b == 32;
+        if (b > 0 && !rtTraceClosest(o, d, 0.0, 1e4, last ? RT_MASK_OPAQUE : RT_MASK_ALL, h)) { end = RT_END_SKY; break; }
+        // Beer-Lambert in the medium the segment ran through (not on the last ray: where it
+        // leaves the medium is unknown)
         vec3 absorb = inWater ? Wt.absorb.rgb : (sp > 0 ? kGlassAbsorb : vec3(0.0));
-        T *= exp(-absorb * h.t);
+        if (!last) T *= exp(-absorb * h.t);
         hi = rtDecode(h);
         if (hi.kind == RT_KIND_OPAQUE) {
             if (diff) dO = rtDiffTransfer(dO, dD, h.t, d, hi.Ng);
@@ -497,7 +503,7 @@ void rtPath(vec3 o, vec3 d, Hit first, int ch, bool wantRefl, bool diff, ivec2 p
             L = rtShade(hi, d, px);  // off screen or hidden from the camera: shaded here, no fringes
         }
     } else {
-        L = rtEnv(o, d);  // out of interfaces
+        L = rtEnv(o, d);  // not reached (the loop always ends on the sky or an opaque hit); kept as a safe default
     }
     po.trans += T * L;
 }
