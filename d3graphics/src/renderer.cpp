@@ -1804,7 +1804,31 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, skyPipe_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, meshLayout_, 0, 2, meshSets, 0, nullptr);
         vkCmdDraw(cmd, 3, 1, 0, 0);
-        if (!rtOn) drawMeshes(glassPipe_, DrawKind::Glass, false);  // RT draws glass below
+        if (!rtOn) {
+            drawMeshes(glassPipe_, DrawKind::Glass, false);
+        } else {
+            // RT draws glass below, but only what is in the BLAS set: glass draws left out of it
+            // (alpha-masked material, invalid ranges) are still rasterised here so they do not
+            // vanish. They end up in the copied opaque frame, i.e. RT sees them as background.
+            for (int pass = 0; pass < 2; ++pass) {
+                const DrawKind kind = pass == 0 ? DrawKind::Glass : DrawKind::GlassOuter;
+                bool bound = false;
+                for (size_t i = 0; i < scene_->draws.size(); ++i) {
+                    const DrawItem& d = scene_->draws[i];
+                    if (d.kind != kind || (i < drawBlas_.size() && drawBlas_[i] >= 0)) continue;
+                    if (!bound) {
+                        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pass == 0 ? glassPipe_ : glassOuterPipe_);
+                        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, meshLayout_, 0, 2, meshSets, 0, nullptr);
+                        vkCmdBindVertexBuffers(cmd, 0, 1, &vbo_.buffer, &zero);
+                        vkCmdBindIndexBuffer(cmd, ibo_.buffer, 0, VK_INDEX_TYPE_UINT32);
+                        bound = true;
+                    }
+                    PushConstants pc{d.model, d.material, 0, {0, 0}};
+                    vkCmdPushConstants(cmd, meshLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
+                    vkCmdDrawIndexed(cmd, d.indexCount, 1, d.firstIndex, d.vertexOffset, 0);
+                }
+            }
+        }
         vkCmdEndRenderPass(cmd);
     }
     if (hasWater || rtTransOn) {
@@ -2063,8 +2087,7 @@ bool Renderer::createRtResources(std::string& why) {
     for (size_t i = 0; i < sc.draws.size(); ++i) {
         const DrawItem& d = sc.draws[i];
         if (d.indexCount < 3 || d.vertexOffset < 0 || d.material >= sc.materials.size() || sc.materials[d.material].alphaMask) continue;
-        if (size_t(d.firstIndex) + d.indexCount > sc.indices.size()) continue;
-        auto key = std::make_tuple(d.firstIndex, d.indexCount, d.vertexOffset);
+        if (size_t(d.firstIndex) + d.indexCount > sc.indices.size()) continue;        auto key = std::make_tuple(d.firstIndex, d.indexCount, d.vertexOffset);
         auto it = seen.find(key);
         if (it == seen.end()) {
             uint32_t mv = 0;
