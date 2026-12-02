@@ -15,6 +15,8 @@ D3_MODEL(water_tank, "Glass tray of water (D3Physics height-field water)", IX + 
     glass.name = "water_tank/glass";
     glass.albedo = vec3(1.0f);
     glass.roughness = 0.0f;
+    glass.ior = 1.52f;  // thick shell: inner + outer faces form a closed solid per pane
+    glass.thinGlass = false;
     uint32_t glassM = m.material(glass);
     Material sil;
     sil.name = "water_tank/silicone";
@@ -45,6 +47,7 @@ D3_MODEL(water_tank, "Glass tray of water (D3Physics height-field water)", IX + 
     m.b.quad({-ox, 0, oz}, {2 * ox, 0, 0}, {0, top, 0});                  // +Z outside
     m.b.quad({-ox, 0, -oz}, {0, 0, 2 * oz}, {0, top, 0});                 // -X outside
     m.b.quad({ox, 0, oz}, {0, 0, -2 * oz}, {0, top, 0});                  // +X outside
+    m.b.quad({-ox, 0, -oz}, {2 * ox, 0, 0}, {0, 0, 2 * oz});              // underside, facing -Y (closes the shell)
     m.emit(glassM, false, false, DrawKind::GlassOuter);
     // Polished top edges of the four panes (thin, greenish)
     const float e = 0.0003f;

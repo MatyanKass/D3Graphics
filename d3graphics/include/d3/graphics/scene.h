@@ -26,7 +26,8 @@ struct MaterialGPU {
     vec4 emission;     // rgb cd/m2
     vec4 tint;         // rgb secondary, w variation
     vec4 tex;          // x albedo layer (-1 none), y normal layer (-1 none), z,w UV scale
-    vec4 extra;        // x diffuse transmission (thin translucent sheets), yzw reserved
+    vec4 extra;        // x diffuse transmission (thin translucent sheets), y IOR n_d (0 = 1.52
+                       // for glass), z Abbe number V_d (0 = no dispersion), w flags (1 = thin sheet)
 };
 
 // A procedural texture, generated on the CPU once at load (seeded, deterministic).
@@ -61,6 +62,14 @@ struct Material {
     // Thin translucent sheets (fabric, paper, lampshades): fraction of light hitting the
     // back side that comes out diffusely on the front, tinted by the albedo.
     float transmission = 0.0f;
+    // Dielectrics (DrawKind::Glass / GlassOuter), used by the ray tracer: index of
+    // refraction n_d (0 = renderer default 1.52), Abbe number V_d (0 = no dispersion;
+    // crown glass ~58, dense flint ~36). thinGlass: a single sheet (one quad, e.g. a window
+    // pane) treated as a thin slab - Fresnel of both faces, no bending. Thick glass must
+    // be a closed solid with outward normals (entering / exiting from the geometric normal).
+    float ior = 0.0f;
+    float abbe = 0.0f;
+    bool thinGlass = false;
     MaterialGPU gpu() const {
         MaterialGPU m;
         m.albedoRough = vec4(albedo, roughness);
@@ -68,7 +77,7 @@ struct Material {
         m.emission = vec4(emission, alphaMask ? 1.0f : 0.0f);
         m.tint = vec4(tint, variation);
         m.tex = vec4(float(albedoTexture), float(normalTexture), uvScaleU, uvScaleV);
-        m.extra = vec4(transmission, 0.0f, 0.0f, 0.0f);
+        m.extra = vec4(transmission, ior, abbe, thinGlass ? 1.0f : 0.0f);
         return m;
     }
 };
