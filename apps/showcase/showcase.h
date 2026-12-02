@@ -67,6 +67,8 @@ public:
     std::string gpuName;
     std::string modelOnly;  // set before init(): show one model in the studio instead of the room
     void resetHistory() { renderer_.resetHistory(); }
+    bool rtAvailable() const { return renderer_.rtAvailable(); }
+    const char* rtBackendName() const { return renderer_.rtBackendName(); }
 
 private:
     d3::gfx::Context* ctx_ = nullptr;

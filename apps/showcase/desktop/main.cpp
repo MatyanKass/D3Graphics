@@ -6,6 +6,9 @@
 // Options: --size WxH  --time H.hh  --day N  --lat DEG  --cam x,y,z,yawDeg,pitchDeg
 //          --frames N  --preset 0..3  --ui-scale S  --settings  --ru  --transform 0..3
 //          --tab NAME  --lamp 0|1|2  --ev EV100
+//          --rt 0|1  --rt-backend auto|query|pipeline|none  --rt-shadows 0|1  --rt-dispersion 0|1|2
+//          --rt-bounces N  --validation  --bench N (GPU timings over N frames after warm-up)
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -50,6 +53,11 @@ struct Options {
     int splashAt = -1;      // --splash N: splash the water at frame N
     std::string model;      // --model ID: studio with one model, 4-view contact sheet
     float facing = -1;      // --facing DEG: compass direction of the window
+    int rt = -1;            // --rt 0|1
+    int rtBackend = 0;      // --rt-backend auto|query|pipeline|none -> 0..3
+    int rtShadows = -1, rtDispersion = -1, rtBounces = -1;
+    bool validation = false;
+    int bench = 0;          // --bench N
 };
 
 Options parse(int argc, char** argv) {
@@ -83,6 +91,16 @@ Options parse(int argc, char** argv) {
         else if (a == "--gyro") o.gyro = true;
         else if (a == "--toss") o.tossAt = std::atoi(next());
         else if (a == "--splash") o.splashAt = std::atoi(next());
+        else if (a == "--rt") o.rt = std::atoi(next());
+        else if (a == "--rt-backend") {
+            std::string b = next();
+            o.rtBackend = b == "query" ? 1 : b == "pipeline" ? 2 : b == "none" ? 3 : 0;
+        }
+        else if (a == "--rt-shadows") o.rtShadows = std::atoi(next());
+        else if (a == "--rt-dispersion") o.rtDispersion = std::atoi(next());
+        else if (a == "--rt-bounces") o.rtBounces = std::atoi(next());
+        else if (a == "--validation") o.validation = true;
+        else if (a == "--bench") o.bench = std::atoi(next());
     }
     return o;
 }
@@ -103,6 +121,23 @@ void applyOptions(showcase::App& app, const Options& o) {
     if (o.gyro) app.setGyroMode(true);
     app.setAdaptive(false);  // offline renders: fixed quality whatever the speed
     app.lang = o.ru ? showcase::Lang::Ru : showcase::Lang::En;
+    if (o.rt >= 0) app.settings.rayTracing = o.rt != 0;
+    app.settings.rtBackend = o.rtBackend;
+    if (o.rtShadows >= 0) app.settings.rtShadows = o.rtShadows != 0;
+    if (o.rtDispersion >= 0) app.settings.rtDispersion = o.rtDispersion;
+    if (o.rtBounces > 0) app.settings.rtMaxBounces = o.rtBounces;
+}
+
+double median(std::vector<float> v) {
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    size_t n = v.size();
+    return n % 2 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+}
+double mean(const std::vector<float>& v) {
+    double s = 0;
+    for (float x : v) s += x;
+    return v.empty() ? 0.0 : s / double(v.size());
 }
 
 const char* findFont() {
@@ -117,7 +152,8 @@ int runHeadless(const Options& o) {
     Context ctx;
     ContextDesc cd;
     cd.needSwapchain = false;
-    cd.validation = std::getenv("D3_VALIDATION") != nullptr;
+    cd.validation = o.validation || std::getenv("D3_VALIDATION") != nullptr;
+    cd.rayTracing = o.rtBackend != 3;  // "none": do not even create the device with RT
     if (!ctx.init(cd) || !ctx.selectQueue(VK_NULL_HANDLE)) return 1;
     bool swap = o.transform == 1 || o.transform == 3;
     uint32_t pw = swap ? o.h : o.w, ph = swap ? o.w : o.h;
@@ -158,6 +194,10 @@ int runHeadless(const Options& o) {
         app.settings.timeOfDayHours = o.time >= 0 ? o.time : 12.0;
         if (o.facing < 0) app.settings.windowFacingDeg = 180.0f;
     }
+    // --bench N: warm up, then N more frames; GPU timestamps from the renderer.
+    const int warmup = 30;
+    const int frames = o.bench > 0 ? warmup + o.bench : o.frames;
+    std::vector<float> gpuMs, rtMs;
     auto t0 = std::chrono::steady_clock::now();
     for (int view = 0; view < views; ++view) {
     if (sheet) {
@@ -176,7 +216,7 @@ int runHeadless(const Options& o) {
         app.camera.fovY = 50.0f * kDegToRad;
         app.resetHistory();
     }
-    for (int f = 0; f < o.frames; ++f) {
+    for (int f = 0; f < frames; ++f) {
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         vkBeginCommandBuffer(cmd, &bi);
         if (f == o.splashAt) app.splash();
@@ -185,7 +225,11 @@ int runHeadless(const Options& o) {
             app.setDeviceMotion(vec3(fl ? 3.0f : 0.0f, fl ? 2.0f : 0.0f, fl ? 14.0f : -9.81f), 0.0f);
         }
         app.frame(cmd, uint32_t(f % Renderer::kFramesInFlight), 0, 1.0f / 30.0f);
-        if (f == o.frames - 1) {  // last frame of this view
+        if (o.bench > 0 && f >= warmup + Renderer::kFramesInFlight) {  // stats lag one slot cycle
+            gpuMs.push_back(app.stats().gpuMs);
+            rtMs.push_back(app.stats().rtMs);
+        }
+        if (f == frames - 1) {  // last frame of this view
             fullBarrier(cmd);
             VkBufferImageCopy region{};
             region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -207,7 +251,10 @@ int runHeadless(const Options& o) {
             std::memcpy(&sheetPx[(size_t(oy + y) * pw * 2 + ox) * 4], src + size_t(y) * pw * 4, size_t(pw) * 4);
     }
     }
-    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / (o.frames * views);
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / (frames * views);
+    if (o.bench > 0)
+        logf("BENCH %s %ux%u, %zu frames: GPU total mean %.3f ms median %.3f ms; RT mean %.3f ms median %.3f ms; backend %s",
+             ctx.deviceName.c_str(), pw, ph, gpuMs.size(), mean(gpuMs), median(gpuMs), mean(rtMs), median(rtMs), app.rtBackendName());
     vmaInvalidateAllocation(ctx.allocator, readback.alloc, 0, VK_WHOLE_SIZE);
     std::vector<unsigned char> px(size_t(pw) * ph * 4);
     std::memcpy(px.data(), readback.mapped, px.size());
@@ -218,10 +265,12 @@ int runHeadless(const Options& o) {
     logf("Wrote %s (%ux%u), %.1f ms/frame on %s, sun %.1f deg, interior indirect %.0f lx, lamp %s", o.headlessOut.c_str(),
          pw, ph, ms, ctx.deviceName.c_str(), app.stats().sunElevationDeg, app.stats().interiorIndirectLux,
          app.stats().lampOn ? "on" : "off");
+    logf("RT: available %s, last frame backend %s", app.rtAvailable() ? "yes" : "no", app.rtBackendName());
     ctx.destroyBuffer(readback);
     app.shutdown();
     ctx.destroyImage(target);
     ctx.shutdown();
+    if (cd.validation) logf("validation: %u errors, %u warnings", validationErrorCount(), validationWarningCount());
     return ok ? 0 : 1;
 }
 
@@ -239,7 +288,8 @@ int runWindow(const Options& o) {
     Context ctx;
     ContextDesc cd;
     cd.instanceExtensions.assign(exts, exts + n);
-    cd.validation = std::getenv("D3_VALIDATION") != nullptr;
+    cd.validation = o.validation || std::getenv("D3_VALIDATION") != nullptr;
+    cd.rayTracing = o.rtBackend != 3;
     if (!ctx.init(cd)) return 1;
     VkSurfaceKHR surface;
     D3_VK_CHECK(glfwCreateWindowSurface(ctx.instance, win, nullptr, &surface));

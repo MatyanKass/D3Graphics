@@ -116,6 +116,15 @@ const TrEntry kTr[] = {
     {"depthMm", "depth, mm", "глубина, мм"},
     {"waterVolume", "Water volume", "Объём воды"},
     {"waveSpeed", "Fastest flow", "Макс. скорость потока"},
+    {"rt", "Ray tracing", "Трассировка лучей"},
+    {"rtNo", "not supported here", "здесь не поддерживается"},
+    {"rtShadows", "Ray traced sun shadows", "Тени от Солнца лучами"},
+    {"rtDispersion", "Dispersion (colour fringes)", "Дисперсия (цветные каймы)"},
+    {"rtDispOff", "Off", "Выкл"},
+    {"rtDisp1", "1 wavelength / frame", "1 длина волны / кадр"},
+    {"rtDisp3", "3 paths", "3 пути"},
+    {"rtBounces", "Glass/water interfaces per ray", "Границ стекла/воды на луч"},
+    {"rtBackend", "Ray tracing method", "Способ трассировки"},
 };
 
 }  // namespace
@@ -621,6 +630,27 @@ void App::drawSettings() {
             const char* presets[4] = {tr("low"), tr("medium"), tr("high"), tr("ultra")};
             int p2 = qualityPreset_;
             if (ImGui::Combo(tr("preset"), &p2, presets, 4)) applyPreset(p2);
+            {
+                // Ray tracing: an option; greyed out with the reason where the GPU lacks it.
+                const bool rtOk = renderer_.rtAvailable();
+                ImGui::BeginDisabled(!rtOk);
+                bool rtOn = rtOk && settings.rayTracing;
+                if (ImGui::Checkbox(tr("rt"), &rtOn)) settings.rayTracing = rtOn;
+                ImGui::EndDisabled();
+                if (!rtOk) {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("(%s: %s)", tr("rtNo"), renderer_.rtUnavailableReason());
+                } else if (settings.rayTracing) {
+                    ImGui::Checkbox(tr("rtShadows"), &settings.rtShadows);
+                    const char* disp[3] = {tr("rtDispOff"), tr("rtDisp1"), tr("rtDisp3")};
+                    ImGui::Combo(tr("rtDispersion"), &settings.rtDispersion, disp, 3);
+                    ImGui::SliderInt(tr("rtBounces"), &settings.rtMaxBounces, 2, 16);
+                    const char* be[4] = {tr("auto"), "ray query", "RT pipeline", tr("off")};
+                    ImGui::Combo(tr("rtBackend"), &settings.rtBackend, be, 4);
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("%s", renderer_.rtBackendName());
+                }
+            }
             if (ImGui::SliderFloat(tr("renderScale"), &settings.renderScale, 0.4f, 1.0f, "%.2f")) {
                 renderer_.resize(logicalW_, logicalH_, settings.renderScale, settings.aoFullRes);
             }
