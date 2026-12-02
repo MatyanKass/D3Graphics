@@ -386,6 +386,26 @@ Buffer Context::createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool h
     return b;
 }
 
+VkResult Context::tryCreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool hostVisible, Buffer& out) {
+    out = Buffer{};
+    if (size == 0) return VK_ERROR_INITIALIZATION_FAILED;
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = size;
+    bci.usage = usage;
+    VmaAllocationCreateInfo aci{};
+    aci.usage = VMA_MEMORY_USAGE_AUTO;
+    if (hostVisible) aci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    VmaAllocationInfo info{};
+    VkResult r = vmaCreateBuffer(allocator, &bci, &aci, &out.buffer, &out.alloc, &info);
+    if (r != VK_SUCCESS) {
+        out = Buffer{};
+        return r;
+    }
+    out.size = size;
+    out.mapped = info.pMappedData;
+    return VK_SUCCESS;
+}
+
 void Context::destroyBuffer(Buffer& b) {
     if (b.buffer) vmaDestroyBuffer(allocator, b.buffer, b.alloc);
     b = Buffer{};

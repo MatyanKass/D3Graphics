@@ -97,6 +97,9 @@ public:
     Image createImage(uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage, VkImageAspectFlags aspect);
     void destroyImage(Image& img);
     Buffer createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool hostVisible);
+    // Like createBuffer, but returns the error instead of aborting (optional features that
+    // must fall back cleanly, e.g. ray tracing on out-of-memory). size 0 fails.
+    VkResult tryCreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool hostVisible, Buffer& out);
     void destroyBuffer(Buffer& b);
     // Upload through a staging buffer, blocking.
     void uploadBuffer(Buffer& dst, const void* data, VkDeviceSize size);

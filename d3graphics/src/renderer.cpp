@@ -1953,6 +1953,7 @@ void Renderer::fillRtWaterMesh(uint32_t slot) {
     if (!rtWaterVbo_[slot].mapped || scene_->waters.empty()) return;
     const WaterBody& wb = scene_->waters[0];
     const int nx = int(wb.nx), nz = int(wb.nz);
+    if (nx < 2 || nz < 2 || waterDepth_.size() < size_t(nx) * size_t(nz)) return;
     const float cx = wb.sizeX / float(nx - 1), cz = wb.sizeZ / float(nz - 1);
     auto H = [&](int i, int j) {
         i = std::clamp(i, 0, nx - 1);
@@ -1985,6 +1986,34 @@ void Renderer::createRt() {
         logf("RT: unavailable (%s); raster only", rtReason_.c_str());
         return;
     }
+    // RT is optional: any allocation / object creation failure (out of memory, driver
+    // refusal) releases what was made and leaves the renderer raster-only, never aborts.
+    std::string why;
+    if (!createRtResources(why)) {
+        destroyRt();
+        rtQueryOk_ = rtPipeOk_ = false;
+        drawBlas_.assign(scene_->draws.size(), -1);
+        rtMaxInstances_ = 0;
+        rtDrawCapacity_ = 0;
+        rtReason_ = "RT setup failed: " + why;
+        logf("RT: %s; raster only", rtReason_.c_str());
+        return;
+    }
+    rtReady_ = rtQueryOk_ || rtPipeOk_;
+    rtReason_ = rtReady_ ? "" : "RT pipelines could not be created";
+    logf("RT: ready=%s (query %s, pipeline %s), %zu BLAS, water %s", rtReady_ ? "yes" : "no", rtQueryOk_ ? "yes" : "no",
+         rtPipeOk_ ? "yes" : "no", blas_.size(), waterBlas_.as ? "yes" : "no");
+}
+
+bool Renderer::createRtResources(std::string& why) {
+    const RtCaps& caps = ctx_->rt;
+    auto fail = [&](const char* what, VkResult r) {
+        char buf[160];
+        std::snprintf(buf, sizeof buf, "%s (VkResult %d)", what, int(r));
+        why = buf;
+        return false;
+    };
+    VkResult r = VK_SUCCESS;
     VkDevice dev = ctx_->device;
     const Scene& sc = *scene_;
     const RtFunctions& fn = ctx_->rtfn;
@@ -2000,10 +2029,15 @@ void Renderer::createRt() {
         ci.offset = off;
         ci.size = size;
         ci.type = type;
-        D3_VK_CHECK(fn.createAccelerationStructure(dev, &ci, nullptr, &as));
+        r = fn.createAccelerationStructure(dev, &ci, nullptr, &as);
+        if (r != VK_SUCCESS) {
+            as = VK_NULL_HANDLE;
+            return false;
+        }
         VkAccelerationStructureDeviceAddressInfoKHR ai{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
         ai.accelerationStructure = as;
         addr = fn.getAccelerationStructureDeviceAddress(dev, &ai);
+        return true;
     };
 
     // ---- Static BLAS: one per distinct draw range (opaque, glass, glass outer). Alpha-masked
@@ -2085,14 +2119,16 @@ void Renderer::createRt() {
         ranges[j] = VkAccelerationStructureBuildRangeInfoKHR{prims, 0, 0, 0};
     }
     if (n > 0) {
-        blasStore_ = ctx_->createBuffer(asTotal, asStorage, false);
-        blas_.resize(n);
-        blasAddr_.resize(n);
+        if ((r = ctx_->tryCreateBuffer(asTotal, asStorage, false, blasStore_)) != VK_SUCCESS) return fail("BLAS storage", r);
+        blas_.assign(n, VK_NULL_HANDLE);
+        blasAddr_.assign(n, 0);
         for (size_t j = 0; j < n; ++j) {
-            createAs(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, blasStore_.buffer, asOff[j], asSize[j], blas_[j], blasAddr_[j]);
+            if (!createAs(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, blasStore_.buffer, asOff[j], asSize[j], blas_[j], blasAddr_[j]))
+                return fail("BLAS object", r);
             infos[j].dstAccelerationStructure = blas_[j];
         }
-        Buffer scratch = ctx_->createBuffer(scTotal + scratchAlign, scratchUsage, false);
+        Buffer scratch;
+        if ((r = ctx_->tryCreateBuffer(scTotal + scratchAlign, scratchUsage, false, scratch)) != VK_SUCCESS) return fail("BLAS scratch", r);
         VkDeviceAddress sBase = alignUp(ctx_->bufferAddress(scratch), scratchAlign);
         for (size_t j = 0; j < n; ++j) infos[j].scratchData.deviceAddress = sBase + scOff[j];
         VkCommandBuffer cmd = ctx_->beginOneShot();
@@ -2111,7 +2147,8 @@ void Renderer::createRt() {
     // coinciding with them would z-fight, so whether a point is in the water is decided from
     // the height field (rtInsideWater) wherever a glass face is crossed.
     VkDeviceSize waterScratch = 0;
-    if (!sc.waters.empty() && waterIndexCount_ > 0) {
+    // A height field needs at least 2 x 2 samples to have a triangle.
+    if (!sc.waters.empty() && waterIndexCount_ > 0 && sc.waters[0].nx >= 2 && sc.waters[0].nz >= 2) {
         const WaterBody& wb = sc.waters[0];
         const uint32_t nx = wb.nx, nz = wb.nz;
         std::vector<uint32_t> ii;
@@ -2122,10 +2159,14 @@ void Renderer::createRt() {
             }
         rtWaterVerts_ = nx * nz;
         rtWaterTris_ = uint32_t(ii.size() / 3);
-        rtWaterIbo_ = ctx_->createBuffer(ii.size() * sizeof(uint32_t), asInput | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
-        ctx_->uploadBuffer(rtWaterIbo_, ii.data(), ii.size() * sizeof(uint32_t));
+        // Host-visible: written once here, no staging upload that could abort on failure.
+        if ((r = ctx_->tryCreateBuffer(ii.size() * sizeof(uint32_t), asInput, true, rtWaterIbo_)) != VK_SUCCESS)
+            return fail("water index buffer", r);
+        std::memcpy(rtWaterIbo_.mapped, ii.data(), ii.size() * sizeof(uint32_t));
+        vmaFlushAllocation(ctx_->allocator, rtWaterIbo_.alloc, 0, VK_WHOLE_SIZE);
         for (uint32_t s = 0; s < kFramesInFlight; ++s) {
-            rtWaterVbo_[s] = ctx_->createBuffer(VkDeviceSize(rtWaterVerts_) * sizeof(Vertex), asInput, true);
+            if ((r = ctx_->tryCreateBuffer(VkDeviceSize(rtWaterVerts_) * sizeof(Vertex), asInput, true, rtWaterVbo_[s])) != VK_SUCCESS)
+                return fail("water vertex buffer", r);
             fillRtWaterMesh(s);
         }
         VkAccelerationStructureGeometryKHR g{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
@@ -2145,9 +2186,11 @@ void Renderer::createRt() {
         bi.pGeometries = &g;
         VkAccelerationStructureBuildSizesInfoKHR sz{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
         fn.getAccelerationStructureBuildSizes(dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bi, &rtWaterTris_, &sz);
-        waterBlas_.buf = ctx_->createBuffer(sz.accelerationStructureSize, asStorage, false);
-        createAs(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, waterBlas_.buf.buffer, 0, sz.accelerationStructureSize, waterBlas_.as,
-                 waterBlas_.addr);
+        if ((r = ctx_->tryCreateBuffer(sz.accelerationStructureSize, asStorage, false, waterBlas_.buf)) != VK_SUCCESS)
+            return fail("water BLAS storage", r);
+        if (!createAs(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, waterBlas_.buf.buffer, 0, sz.accelerationStructureSize, waterBlas_.as,
+                      waterBlas_.addr))
+            return fail("water BLAS object", r);
         waterScratch = alignUp(std::max(sz.buildScratchSize, sz.updateScratchSize), scratchAlign);
         ++instances;
     }
@@ -2155,13 +2198,16 @@ void Renderer::createRt() {
     // ---- TLAS (rebuilt every frame) ----
     rtMaxInstances_ = std::max(1u, instances);
     for (uint32_t s = 0; s < kFramesInFlight; ++s) {
-        rtInstances_[s] = ctx_->createBuffer(VkDeviceSize(rtMaxInstances_) * sizeof(VkAccelerationStructureInstanceKHR),
-                                             VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
-                                                 VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                                             true);
-        rtDrawInfo_[s] = ctx_->createBuffer((sc.draws.size() + 1) * sizeof(RtDrawInfo), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+        if ((r = ctx_->tryCreateBuffer(VkDeviceSize(rtMaxInstances_) * sizeof(VkAccelerationStructureInstanceKHR),
+                                       VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                                       true, rtInstances_[s])) != VK_SUCCESS)
+            return fail("TLAS instance buffer", r);
+        if ((r = ctx_->tryCreateBuffer((sc.draws.size() + 1) * sizeof(RtDrawInfo), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, rtDrawInfo_[s])) !=
+            VK_SUCCESS)
+            return fail("RT draw table", r);
         std::memset(rtDrawInfo_[s].mapped, 0, (sc.draws.size() + 1) * sizeof(RtDrawInfo));
     }
+    rtDrawCapacity_ = uint32_t(sc.draws.size() + 1);  // entries: draws + the water
     {
         VkAccelerationStructureGeometryKHR g{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
         g.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
@@ -2174,10 +2220,12 @@ void Renderer::createRt() {
         bi.pGeometries = &g;
         VkAccelerationStructureBuildSizesInfoKHR sz{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
         fn.getAccelerationStructureBuildSizes(dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bi, &rtMaxInstances_, &sz);
-        tlas_.buf = ctx_->createBuffer(sz.accelerationStructureSize, asStorage, false);
-        createAs(VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, tlas_.buf.buffer, 0, sz.accelerationStructureSize, tlas_.as, tlas_.addr);
+        if ((r = ctx_->tryCreateBuffer(sz.accelerationStructureSize, asStorage, false, tlas_.buf)) != VK_SUCCESS) return fail("TLAS storage", r);
+        if (!createAs(VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, tlas_.buf.buffer, 0, sz.accelerationStructureSize, tlas_.as, tlas_.addr))
+            return fail("TLAS object", r);
         VkDeviceSize tlasScratch = alignUp(sz.buildScratchSize, scratchAlign);
-        rtScratch_ = ctx_->createBuffer(waterScratch + tlasScratch + scratchAlign, scratchUsage, false);
+        if ((r = ctx_->tryCreateBuffer(waterScratch + tlasScratch + scratchAlign, scratchUsage, false, rtScratch_)) != VK_SUCCESS)
+            return fail("TLAS / water scratch", r);
         VkDeviceAddress sBase = alignUp(ctx_->bufferAddress(rtScratch_), scratchAlign);
         waterScratchAddr_ = sBase;
         tlasScratchAddr_ = sBase + waterScratch;
@@ -2200,12 +2248,12 @@ void Renderer::createRt() {
     VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     lci.bindingCount = 10;
     lci.pBindings = b;
-    D3_VK_CHECK(vkCreateDescriptorSetLayout(dev, &lci, nullptr, &rtLayout_));
+    if ((r = vkCreateDescriptorSetLayout(dev, &lci, nullptr, &rtLayout_)) != VK_SUCCESS) return fail("RT set layout", r);
     VkDescriptorSetLayout setLayouts[2] = {globalLayout_, rtLayout_};
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     plci.setLayoutCount = 2;
     plci.pSetLayouts = setLayouts;
-    D3_VK_CHECK(vkCreatePipelineLayout(dev, &plci, nullptr, &rtPipeLayout_));
+    if ((r = vkCreatePipelineLayout(dev, &plci, nullptr, &rtPipeLayout_)) != VK_SUCCESS) return fail("RT pipeline layout", r);
     VkDescriptorPoolSize ps[4] = {{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, kFramesInFlight},
                                   {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5 * kFramesInFlight},
                                   {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * kFramesInFlight},
@@ -2214,15 +2262,14 @@ void Renderer::createRt() {
     dpci.maxSets = kFramesInFlight;
     dpci.poolSizeCount = 4;
     dpci.pPoolSizes = ps;
-    D3_VK_CHECK(vkCreateDescriptorPool(dev, &dpci, nullptr, &rtPool_));
+    if ((r = vkCreateDescriptorPool(dev, &dpci, nullptr, &rtPool_)) != VK_SUCCESS) return fail("RT descriptor pool", r);
     VkDescriptorSetLayout ls[kFramesInFlight];
     for (auto& l : ls) l = rtLayout_;
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     ai.descriptorPool = rtPool_;
     ai.descriptorSetCount = kFramesInFlight;
     ai.pSetLayouts = ls;
-    D3_VK_CHECK(vkAllocateDescriptorSets(dev, &ai, rtSets_.data()));
-    for (uint32_t s = 0; s < kFramesInFlight; ++s) {
+    if ((r = vkAllocateDescriptorSets(dev, &ai, rtSets_.data())) != VK_SUCCESS) return fail("RT descriptor sets", r);    for (uint32_t s = 0; s < kFramesInFlight; ++s) {
         VkWriteDescriptorSetAccelerationStructureKHR wa{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
         wa.accelerationStructureCount = 1;
         wa.pAccelerationStructures = &tlas_.as;
@@ -2320,7 +2367,11 @@ void Renderer::createRt() {
                 break;
             }
             const VkDeviceSize total = rgenSize + missSize + hitSize;
-            sbt_[k] = ctx_->createBuffer(total + ba, VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, true);
+            if (ctx_->tryCreateBuffer(total + ba, VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, true,
+                                      sbt_[k]) != VK_SUCCESS) {
+                ok = false;
+                break;
+            }
             VkDeviceAddress raw = ctx_->bufferAddress(sbt_[k]), base = alignUp(raw, ba);
             uint8_t* dst = static_cast<uint8_t*>(sbt_[k].mapped) + (base - raw);
             std::memset(dst, 0, size_t(total));
@@ -2338,10 +2389,8 @@ void Renderer::createRt() {
         rtPipeOk_ = ok;
         if (!ok) logf("RT: ray tracing pipelines failed to build");
     }
-    rtReady_ = rtQueryOk_ || rtPipeOk_;
-    rtReason_ = rtReady_ ? "" : "RT pipelines could not be created";
-    logf("RT: ready=%s (query %s, pipeline %s), %zu BLAS for %u instances, water %s", rtReady_ ? "yes" : "no", rtQueryOk_ ? "yes" : "no",
-         rtPipeOk_ ? "yes" : "no", blas_.size(), instances, waterBlas_.as ? "yes" : "no");
+    logf("RT: %zu BLAS for %u instances", blas_.size(), instances);
+    return true;
 }
 
 void Renderer::writeRtSizeSets() {

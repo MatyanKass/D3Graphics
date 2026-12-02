@@ -270,6 +270,8 @@ private:
     std::array<Buffer, kFramesInFlight> rtWaterVbo_{}, rtInstances_{}, rtDrawInfo_{};
     Buffer rtWaterIbo_;
     uint32_t rtWaterVerts_ = 0, rtWaterTris_ = 0, rtInstanceCount_ = 0, rtMaxInstances_ = 0;
+    uint32_t rtDrawCapacity_ = 0;        // RtDrawInfo entries per frame slot (draws at init + water)
+    bool rtCapacityLogged_ = false;
     uint32_t waterBlasAge_ = 0;
     bool waterBlasValid_ = false;
     VkDescriptorSetLayout rtLayout_ = VK_NULL_HANDLE;
@@ -285,6 +287,7 @@ private:
     VkQueryPool queryPool_ = VK_NULL_HANDLE;
     std::array<uint32_t, kFramesInFlight> queryWritten_{};
     void createRt();
+    bool createRtResources(std::string& why);  // false: partially created, caller runs destroyRt()
     void destroyRt();
     void writeRtSizeSets();
     void fillRtWaterMesh(uint32_t slot);
