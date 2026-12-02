@@ -1309,7 +1309,16 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     float texel = 2.0f * R / float(shadowRes_);
 
     // Ray tracing this frame? Otherwise everything below is the plain raster frame.
-    const int rtBackend = chooseRtBackend(s);
+    int rtBackend = chooseRtBackend(s);
+    // The RT draw table / instance buffers / drawBlas_ were sized for the draws at init: if
+    // the scene grew since, raster this frame rather than write past them.
+    if (rtBackend != 0 && (scene_->draws.size() + 1 > rtDrawCapacity_ || scene_->draws.size() > drawBlas_.size())) {
+        if (!rtCapacityLogged_)
+            logf("RT: scene has %zu draws, RT buffers were made for %u; rendering raster (re-init the renderer to use RT)",
+                 scene_->draws.size(), rtDrawCapacity_ ? rtDrawCapacity_ - 1 : 0u);
+        rtCapacityLogged_ = true;
+        rtBackend = 0;
+    }
     const bool rtOn = rtBackend != 0;
     const bool rtShadowOn = rtOn && s.rtShadows && sunDir.y > -0.02f;
     const bool hasWaterBody = waterIndexCount_ > 0;
