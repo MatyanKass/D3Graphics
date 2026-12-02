@@ -45,6 +45,7 @@ layout(std140, set = 0, binding = 0) uniform Frame {
     mat4 reflViewProj;      // camera mirrored in the window glass plane
     vec4 reflPlane;         // xyz normal (into the room), w = -dot(n, point): keep dot(n,P)+w > 0
     vec4 bloom;             // x bloom strength (0 = off), y 1 / number of levels, z window glass plane z (0 none), w auto white balance strength (0 off)
+    vec4 rt;                // ray tracing: x 1 = opaque uses the RT sun shadow mask, y dispersion mode (0/1/2), z max interfaces, w water instance index (-1 none)
 } F;
 
 layout(std430, set = 0, binding = 4) buffer Exposure {

@@ -7,6 +7,9 @@
 layout(set = 0, binding = 1) uniform sampler2D uShadow;   // raw depth, nearest
 layout(set = 0, binding = 2) uniform sampler2D uSkyLut;   // sky-view LUT (cd/m2, not exposed)
 layout(set = 0, binding = 10) uniform sampler2D uLampShadow;  // ceiling lamp, raw depth
+#ifdef D3_RT_SHADOW_MASK
+layout(set = 1, binding = 8) uniform sampler2D uRtShadow;     // RT sun visibility per pixel (opaque pass only)
+#endif
 
 // ---- BRDF -----------------------------------------------------------------
 float D_GGX(float NoH, float a) {
@@ -274,7 +277,12 @@ vec3 shade(Surface s, vec2 pixel, float ao) {
     // Sun
     vec3 L = F.sunDir.xyz;
     if (L.y > -0.02 && dot(s.N, L) > 0.0) {
+#ifdef D3_RT_SHADOW_MASK
+        // Ray-traced sun visibility of this very pixel (written before the main pass).
+        float sh = F.rt.x > 0.5 ? texelFetch(uRtShadow, ivec2(pixel), 0).r : sunShadow(s.P, s.N, pixel);
+#else
         float sh = sunShadow(s.P, s.N, pixel);
+#endif
         vec3 E = F.sunIlluminance.rgb * (inside ? F.windowMin.w : 1.0);
         // Minimum roughness from the sun's angular size keeps highlights physical.
         float aMin = F.sunDir.w;

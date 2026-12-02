@@ -4,6 +4,7 @@
 
 #include <array>
 #include <functional>
+#include <string>
 #include <vector>
 
 #include "d3/core/atmosphere.h"
@@ -68,6 +69,14 @@ struct RenderSettings {
     // Compass direction the room's window faces (0 N, 90 E, 180 S, 270 W). The room's
     // +Z axis points out of the window; the sun is rotated into that frame.
     float windowFacingDeg = 90.0f;
+    // Hardware ray tracing (an option: raster is used when it is off or the GPU lacks it).
+    // Glass and water become ray traced (Snell, exact Fresnel, absorption, dispersion);
+    // optionally the sun shadows too.
+    bool rayTracing = false;
+    bool rtShadows = true;        // RT sun shadows instead of the shadow map (PCSS)
+    int rtDispersion = 1;         // 0 off, 1 one wavelength per pixel per frame (TAA averages), 2 three paths
+    int rtMaxBounces = 8;         // interfaces followed along the transmitted path
+    int rtBackend = 0;            // 0 auto, 1 ray query (compute), 2 ray tracing pipeline, 3 none
 };
 
 struct FrameStats {
@@ -76,6 +85,10 @@ struct FrameStats {
     float sunElevationDeg = 0;
     float interiorIndirectLux = 0;
     bool lampOn = false;
+    // GPU time of a recent frame (timestamp queries; 0 when unsupported), ms
+    float gpuMs = 0;
+    float rtMs = 0;               // part of gpuMs spent in RT work (AS builds + RT passes)
+    bool rtActive = false;        // RT was used in the frame being recorded
 };
 
 class Renderer {
@@ -106,6 +119,13 @@ public:
     // Droplets in flight: count * (x, y, z, radius) in the water body's local space.
     static constexpr size_t kMaxDroplets = 3000;
     void updateDroplets(const float* xyzr, size_t count);
+
+    // Ray tracing: available when the device has it and the RT resources were created.
+    bool rtAvailable() const { return rtReady_; }
+    // Backend used by the last recorded frame: "query", "pipeline" or "off".
+    const char* rtBackendName() const;
+    // Why RT is unavailable (empty when available).
+    const char* rtUnavailableReason() const { return rtReason_.c_str(); }
 
 private:
     Context* ctx_ = nullptr;
@@ -226,6 +246,47 @@ private:
     float skyVerticalOnWindow_ = 0;  // lux on the window plane from sky + ground
     vec3 skyVerticalRgb_;
     FrameStats stats_;
+
+    // ---- Ray tracing (docs/specs/2026-12-02-raytracing-design.md) ----
+    struct Accel {
+        VkAccelerationStructureKHR as = VK_NULL_HANDLE;
+        Buffer buf;
+        VkDeviceAddress addr = 0;
+    };
+    bool rtReady_ = false;
+    bool rtQueryOk_ = false, rtPipeOk_ = false;
+    std::string rtReason_;
+    int rtActiveBackend_ = 0;          // last frame: 0 off, 1 query, 2 pipeline
+    int rtLoggedReq_ = -1, rtLoggedGot_ = -1;
+    Buffer blasStore_;                 // every static BLAS, one buffer
+    std::vector<VkAccelerationStructureKHR> blas_;
+    std::vector<VkDeviceAddress> blasAddr_;
+    std::vector<int> drawBlas_;        // per draw: BLAS index, -1 = not ray traced
+    Accel waterBlas_, tlas_;
+    Buffer rtScratch_;                 // water BLAS and TLAS build scratch
+    VkDeviceAddress waterScratchAddr_ = 0, tlasScratchAddr_ = 0;
+    std::array<Buffer, kFramesInFlight> rtWaterVbo_{}, rtInstances_{}, rtDrawInfo_{};
+    Buffer rtWaterIbo_;
+    uint32_t rtWaterVerts_ = 0, rtWaterTris_ = 0, rtInstanceCount_ = 0, rtMaxInstances_ = 0;
+    uint32_t waterBlasAge_ = 0;
+    bool waterBlasValid_ = false;
+    VkDescriptorSetLayout rtLayout_ = VK_NULL_HANDLE;
+    VkPipelineLayout rtPipeLayout_ = VK_NULL_HANDLE;
+    VkDescriptorPool rtPool_ = VK_NULL_HANDLE;
+    std::array<VkDescriptorSet, kFramesInFlight> rtSets_{};
+    VkPipeline rtShadowComp_ = VK_NULL_HANDLE, rtTransComp_ = VK_NULL_HANDLE;
+    VkPipeline rtShadowPipe_ = VK_NULL_HANDLE, rtTransPipe_ = VK_NULL_HANDLE;
+    Buffer sbt_[2];
+    VkStridedDeviceAddressRegionKHR sbtRegion_[2][4]{};  // raygen, miss, hit, callable
+    Image rtShadow_;
+    // GPU timestamps: per frame slot, see kTs* in renderer.cpp
+    VkQueryPool queryPool_ = VK_NULL_HANDLE;
+    std::array<uint32_t, kFramesInFlight> queryWritten_{};
+    void createRt();
+    void destroyRt();
+    void writeRtSizeSets();
+    void fillRtWaterMesh(uint32_t slot);
+    int chooseRtBackend(const RenderSettings& s);
 
     void createStaticResources();
     void createSizeDependent();

@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #define D3_FRAGMENT_DERIVATIVES
 #define D3_SSR
+#define D3_RT_SHADOW_MASK
 #include "lighting.glsl"
 #include "materials.glsl"
 

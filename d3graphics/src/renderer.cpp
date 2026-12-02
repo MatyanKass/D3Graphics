@@ -31,6 +31,16 @@
 #include "spv/bloomdown_frag.h"
 #include "spv/bloomup_frag.h"
 #include "spv/giblur_frag.h"
+#include "spv/rt_shadow_rgen.h"
+#include "spv/rt_trans_rgen.h"
+#include "spv/rt_rmiss.h"
+#include "spv/rt_shadow_rmiss.h"
+#include "spv/rt_rchit.h"
+#include "spv/rt_shadow_query_comp.h"
+#include "spv/rt_trans_query_comp.h"
+
+#include <map>
+#include <tuple>
 
 namespace d3::gfx {
 
@@ -53,7 +63,34 @@ struct FrameUBO {
     mat4 reflViewProj;
     vec4 reflPlane;
     vec4 bloom;
+    vec4 rt;  // x RT shadow mask on, y dispersion mode, z max interfaces, w water instance (-1 none)
 };
+
+// Matches `DrawInfo` in shaders/rt_core.glsl (std430).
+struct RtDrawInfo {
+    mat4 model;
+    mat4 normalMat;
+    uint32_t firstIndex;
+    int32_t vertexOffset;
+    uint32_t material;
+    uint32_t kindFlags;  // kind | flags << 8 (bit 0 thin sheet, bit 1 two-sided)
+};
+static_assert(sizeof(RtDrawInfo) == 144, "RtDrawInfo layout");
+constexpr uint32_t kRtKindWater = 3;
+constexpr uint32_t kRtMaskOpaqueShadow = 0x01, kRtMaskTransmissive = 0x02, kRtMaskOpaqueNoShadow = 0x04;
+
+// Timestamp queries per frame slot
+constexpr uint32_t kTsFrameBegin = 0, kTsFrameEnd = 1, kTsAsBegin = 2, kTsAsEnd = 3, kTsShadowBegin = 4,
+                   kTsShadowEnd = 5, kTsTransBegin = 6, kTsTransEnd = 7, kTsCount = 8;
+
+VkDeviceAddress alignUp(VkDeviceAddress v, VkDeviceAddress a) { return (v + a - 1) / a * a; }
+
+mat4 transposed(const mat4& m) {
+    mat4 r;
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j) r.at(i, j) = m.at(j, i);
+    return r;
+}
 
 struct PushConstants {
     mat4 model;
@@ -400,6 +437,13 @@ bool Renderer::init(Context& ctx, const Scene& scene, VkFormat outputFormat, VkI
     msLut_ = new MultiScatterLUT();
     createStaticResources();
     createPipelines();
+    createRt();
+    if (ctx.timestamps) {
+        VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qi.queryCount = kTsCount * kFramesInFlight;
+        if (vkCreateQueryPool(ctx.device, &qi, nullptr, &queryPool_) != VK_SUCCESS) queryPool_ = VK_NULL_HANDLE;
+    }
     return true;
 }
 
@@ -408,8 +452,13 @@ void Renderer::createStaticResources() {
     const Scene& sc = *scene_;
     // Geometry
     VkDeviceSize vb = sc.vertices.size() * sizeof(Vertex), ib = sc.indices.size() * sizeof(uint32_t);
-    vbo_ = ctx_->createBuffer(vb, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
-    ibo_ = ctx_->createBuffer(ib, VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
+    // With ray tracing the same buffers are BLAS build inputs and storage buffers for the
+    // RT shaders (vertex fetch at hits).
+    const VkBufferUsageFlags rtGeom = ctx_->rt.any() ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                                                           VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR
+                                                     : 0;
+    vbo_ = ctx_->createBuffer(vb, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | rtGeom, false);
+    ibo_ = ctx_->createBuffer(ib, VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | rtGeom, false);
     ctx_->uploadBuffer(vbo_, sc.vertices.data(), vb);
     ctx_->uploadBuffer(ibo_, sc.indices.data(), ib);
     // Materials (host visible: the lamp material changes at runtime)
@@ -520,6 +569,12 @@ void Renderer::createStaticResources() {
         {9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
     };
+    // The RT passes (compute or raygen) read the whole global set too.
+    VkShaderStageFlags rtStages = 0;
+    if (ctx_->rt.query) rtStages |= VK_SHADER_STAGE_COMPUTE_BIT;
+    if (ctx_->rt.pipeline) rtStages |= VK_SHADER_STAGE_RAYGEN_BIT_KHR;
+    for (auto& b : g)
+        if (b.stageFlags != VK_SHADER_STAGE_ALL) b.stageFlags |= rtStages;
     VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     lci.bindingCount = 12;
     lci.pBindings = g;
@@ -533,10 +588,10 @@ void Renderer::createStaticResources() {
     D3_VK_CHECK(vkCreateDescriptorSetLayout(dev, &lci, nullptr, &hdrLayout_));
 
     // Screen set: 0 depth, 1 AO, 2 GI, 3 RSM flux, 4 RSM normal, 5 RSM depth, 6 previous colour,
-    // 7 planar reflection
-    VkDescriptorSetLayoutBinding sb[8];
-    for (uint32_t i = 0; i < 8; ++i) sb[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-    lci.bindingCount = 8;
+    // 7 planar reflection, 8 RT sun shadow mask (a dummy when RT is unavailable)
+    VkDescriptorSetLayoutBinding sb[9];
+    for (uint32_t i = 0; i < 9; ++i) sb[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    lci.bindingCount = 9;
     lci.pBindings = sb;
     D3_VK_CHECK(vkCreateDescriptorSetLayout(dev, &lci, nullptr, &screenLayout_));
     // TAA set: 0 current HDR, 1 history, 2 depth
@@ -561,7 +616,7 @@ void Renderer::createStaticResources() {
     D3_VK_CHECK(vkCreatePipelineLayout(dev, &plci, nullptr, &taaPipeLayout_));
 
     VkDescriptorPoolSize sizes[3] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 8},
-                                     {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 116},
+                                     {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 124},
                                      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16}};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
@@ -950,8 +1005,16 @@ void Renderer::resize(uint32_t width, uint32_t height, float renderScale, bool a
 void Renderer::createSizeDependent() {
     VkDevice dev = ctx_->device;
     hdr_ = ctx_->createImage(renderW_, renderH_, hdrFormat_,
-                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                 (rtReady_ ? VK_IMAGE_USAGE_STORAGE_BIT : 0),
                              VK_IMAGE_ASPECT_COLOR_BIT);
+    if (rtReady_) {
+        rtShadow_ = ctx_->createImage(renderW_, renderH_, VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                      VK_IMAGE_ASPECT_COLOR_BIT);
+        VkCommandBuffer cmd = ctx_->beginOneShot();
+        imageBarrier(cmd, rtShadow_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        ctx_->endOneShot(cmd);
+    }
     sceneColor_ = ctx_->createImage(renderW_, renderH_, hdrFormat_, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                                     VK_IMAGE_ASPECT_COLOR_BIT);
     depth_ = ctx_->createImage(renderW_, renderH_, depthFormat_,
@@ -1008,16 +1071,18 @@ void Renderer::createSizeDependent() {
         for (int k = 0; k < 2; ++k) {
             VkDescriptorImageInfo prev{linearClamp_, taa_[k].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkDescriptorImageInfo rfl{linearClamp_, refl_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            VkWriteDescriptorSet sw[8]{};
-            for (int i = 0; i < 8; ++i) {
+            VkDescriptorImageInfo rts = rtShadow_.view ? VkDescriptorImageInfo{nearestClamp_, rtShadow_.view, VK_IMAGE_LAYOUT_GENERAL}
+                                                       : VkDescriptorImageInfo{nearestClamp_, ao_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkWriteDescriptorSet sw[9]{};
+            for (int i = 0; i < 9; ++i) {
                 sw[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                 sw[i].dstSet = k ? screenSetB_ : screenSet_;
                 sw[i].dstBinding = uint32_t(i);
                 sw[i].descriptorCount = 1;
                 sw[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                sw[i].pImageInfo = i < 6 ? &di[i] : (i == 6 ? &prev : &rfl);
+                sw[i].pImageInfo = i < 6 ? &di[i] : (i == 6 ? &prev : (i == 7 ? &rfl : &rts));
             }
-            vkUpdateDescriptorSets(dev, 8, sw, 0, nullptr);
+            vkUpdateDescriptorSets(dev, 9, sw, 0, nullptr);
         }
         // TAA sets: write into taa_[i], history taa_[1-i]; post set i reads taa_[i].
         for (int i = 0; i < 2; ++i) {
@@ -1088,6 +1153,7 @@ void Renderer::createSizeDependent() {
     w.dstBinding = 1;
     w.pImageInfo = &b0;
     vkUpdateDescriptorSets(dev, 1, &w, 0, nullptr);
+    if (rtReady_) writeRtSizeSets();
 }
 
 void Renderer::destroySizeDependent() {
@@ -1108,6 +1174,7 @@ void Renderer::destroySizeDependent() {
     ctx_->destroyImage(refl_);
     ctx_->destroyImage(reflDepth_);
     for (Image& im : bloom_) ctx_->destroyImage(im);
+    ctx_->destroyImage(rtShadow_);
 }
 
 void Renderer::setOutputs(const std::vector<VkImageView>& views, uint32_t physW, uint32_t physH, int transform) {
@@ -1238,7 +1305,18 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     mat4 svp = sproj * sview;
     float texel = 2.0f * R / float(shadowRes_);
 
+    // Ray tracing this frame? Otherwise everything below is the plain raster frame.
+    const int rtBackend = chooseRtBackend(s);
+    const bool rtOn = rtBackend != 0;
+    const bool rtShadowOn = rtOn && s.rtShadows && sunDir.y > -0.02f;
+    const bool hasWaterBody = waterIndexCount_ > 0;
+    rtActiveBackend_ = rtBackend;
+    stats_.rtActive = rtOn;
+
     FrameUBO u{};
+    u.rt = rtOn ? vec4(rtShadowOn ? 1.0f : 0.0f, float(std::clamp(s.rtDispersion, 0, 2)), float(std::clamp(s.rtMaxBounces, 1, 32)),
+                       hasWaterBody ? float(scene_->draws.size()) : -1.0f)
+                : vec4(0.0f, 0.0f, 0.0f, -1.0f);
     u.viewProj = vp;
     u.invViewProj = inverse(vp);
     u.view = view;
@@ -1356,9 +1434,142 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         vmaFlushAllocation(ctx_->allocator, waterBuf_[frameSlot].alloc, 0, VK_WHOLE_SIZE);
     }
 
+    // Ray tracing inputs for this frame slot: draw table, TLAS instances, water mesh.
+    if (rtOn) {
+        const auto& draws = scene_->draws;
+        RtDrawInfo* di = static_cast<RtDrawInfo*>(rtDrawInfo_[frameSlot].mapped);
+        auto* inst = static_cast<VkAccelerationStructureInstanceKHR*>(rtInstances_[frameSlot].mapped);
+        uint32_t ni = 0;
+        auto addInstance = [&](const mat4& m, uint32_t index, uint32_t mask, VkDeviceAddress blas) {
+            VkAccelerationStructureInstanceKHR& in = inst[ni++];
+            in = VkAccelerationStructureInstanceKHR{};
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 4; ++c) in.transform.matrix[r][c] = m.at(r, c);
+            in.instanceCustomIndex = index;
+            in.mask = mask;
+            in.instanceShaderBindingTableRecordOffset = 0;
+            in.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+            in.accelerationStructureReference = blas;
+        };
+        for (size_t i = 0; i < draws.size(); ++i) {
+            const DrawItem& d = draws[i];
+            uint32_t kind = d.kind == DrawKind::Opaque ? 0u : (d.kind == DrawKind::Glass ? 1u : 2u);
+            // Thin sheet: MaterialGPU::extra.w bit 0 (read in the shader), or a glass draw
+            // that is one quad (window pane).
+            uint32_t flags = (kind != 0 && d.indexCount == 6 ? 1u : 0u) | (d.twoSided ? 2u : 0u);
+            di[i] = RtDrawInfo{d.model, transposed(inverse(d.model)), d.firstIndex, d.vertexOffset, d.material, kind | (flags << 8)};
+            if (i < drawBlas_.size() && drawBlas_[i] >= 0 && ni < rtMaxInstances_) {
+                uint32_t mask = kind != 0 ? kRtMaskTransmissive : (d.castsShadow ? kRtMaskOpaqueShadow : kRtMaskOpaqueNoShadow);
+                addInstance(d.model, uint32_t(i), mask, blasAddr_[size_t(drawBlas_[i])]);
+            }
+        }
+        if (hasWaterBody && waterBlas_.as) {
+            const mat4& pm = scene_->waters[0].placement;
+            di[draws.size()] = RtDrawInfo{pm, transposed(inverse(pm)), 0, 0, 0, kRtKindWater};
+            fillRtWaterMesh(frameSlot);
+            if (ni < rtMaxInstances_) addInstance(pm, uint32_t(draws.size()), kRtMaskTransmissive, waterBlas_.addr);
+        }
+        rtInstanceCount_ = ni;
+        vmaFlushAllocation(ctx_->allocator, rtDrawInfo_[frameSlot].alloc, 0, VK_WHOLE_SIZE);
+        vmaFlushAllocation(ctx_->allocator, rtInstances_[frameSlot].alloc, 0, VK_WHOLE_SIZE);
+    }
+
+    // GPU time of the last frame recorded in this slot (complete by now: the caller waited
+    // for this slot's fence).
+    auto ts = [&](uint32_t q) {
+        if (!queryPool_) return;
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool_, frameSlot * kTsCount + q);
+        queryWritten_[frameSlot] |= 1u << q;
+    };
+    if (queryPool_) {
+        uint64_t t[kTsCount] = {};
+        uint32_t ok = 0;
+        for (uint32_t q = 0; q < kTsCount; ++q)
+            if ((queryWritten_[frameSlot] >> q) & 1u)
+                if (vkGetQueryPoolResults(ctx_->device, queryPool_, frameSlot * kTsCount + q, 1, sizeof(uint64_t), &t[q], sizeof(uint64_t),
+                                          VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+                    ok |= 1u << q;
+        auto span = [&](uint32_t a, uint32_t b) {
+            return ((ok >> a) & 1u) && ((ok >> b) & 1u) && t[b] >= t[a] ? float(double(t[b] - t[a]) * ctx_->timestampPeriod * 1e-6) : 0.0f;
+        };
+        if ((ok & 3u) == 3u) {
+            stats_.gpuMs = span(kTsFrameBegin, kTsFrameEnd);
+            stats_.rtMs = span(kTsAsBegin, kTsAsEnd) + span(kTsShadowBegin, kTsShadowEnd) + span(kTsTransBegin, kTsTransEnd);
+        }
+        vkCmdResetQueryPool(cmd, queryPool_, frameSlot * kTsCount, kTsCount);
+        queryWritten_[frameSlot] = 0;
+    }
+
     // ---- GPU ----
     fullBarrier(cmd);
+    ts(kTsFrameBegin);
+    if (rtOn) {
+        // Water BLAS: refit from this frame's height field (full rebuild every 64 frames),
+        // then the TLAS over every instance, rebuilt from scratch each frame.
+        ts(kTsAsBegin);
+        if (hasWaterBody && waterBlas_.as) {
+            VkAccelerationStructureGeometryKHR geo{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+            geo.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+            geo.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+            auto& tri = geo.geometry.triangles;
+            tri.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+            tri.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+            tri.vertexData.deviceAddress = ctx_->bufferAddress(rtWaterVbo_[frameSlot]);
+            tri.vertexStride = sizeof(Vertex);
+            tri.maxVertex = rtWaterVerts_ - 1;
+            tri.indexType = VK_INDEX_TYPE_UINT32;
+            tri.indexData.deviceAddress = ctx_->bufferAddress(rtWaterIbo_);
+            bool update = waterBlasValid_ && waterBlasAge_ < 64;
+            VkAccelerationStructureBuildGeometryInfoKHR bi{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+            bi.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+            bi.flags = VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+            bi.mode = update ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR : VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+            bi.srcAccelerationStructure = update ? waterBlas_.as : VK_NULL_HANDLE;
+            bi.dstAccelerationStructure = waterBlas_.as;
+            bi.geometryCount = 1;
+            bi.pGeometries = &geo;
+            bi.scratchData.deviceAddress = waterScratchAddr_;
+            VkAccelerationStructureBuildRangeInfoKHR range{rtWaterTris_, 0, 0, 0};
+            const VkAccelerationStructureBuildRangeInfoKHR* pr = &range;
+            ctx_->rtfn.cmdBuildAccelerationStructures(cmd, 1, &bi, &pr);
+            waterBlasAge_ = update ? waterBlasAge_ + 1 : 0;
+            waterBlasValid_ = true;
+            fullBarrier(cmd);
+        }
+        VkAccelerationStructureGeometryKHR geo{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+        geo.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+        geo.geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
+        geo.geometry.instances.arrayOfPointers = VK_FALSE;
+        geo.geometry.instances.data.deviceAddress = ctx_->bufferAddress(rtInstances_[frameSlot]);
+        VkAccelerationStructureBuildGeometryInfoKHR bi{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+        bi.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+        bi.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+        bi.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+        bi.dstAccelerationStructure = tlas_.as;
+        bi.geometryCount = 1;
+        bi.pGeometries = &geo;
+        bi.scratchData.deviceAddress = tlasScratchAddr_;
+        VkAccelerationStructureBuildRangeInfoKHR range{rtInstanceCount_, 0, 0, 0};
+        const VkAccelerationStructureBuildRangeInfoKHR* pr = &range;
+        ctx_->rtfn.cmdBuildAccelerationStructures(cmd, 1, &bi, &pr);
+        fullBarrier(cmd);
+        ts(kTsAsEnd);
+    }
     VkDescriptorSet gset = globalSet_[frameSlot];
+    // RT pass: compute (ray query) or trace rays (pipeline) over the render target.
+    auto rtDispatch = [&](int which) {  // 0 sun shadow mask, 1 glass and water
+        VkDescriptorSet sets[2] = {gset, rtSets_[frameSlot]};
+        if (rtBackend == 1) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, which ? rtTransComp_ : rtShadowComp_);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rtPipeLayout_, 0, 2, sets, 0, nullptr);
+            vkCmdDispatch(cmd, (renderW_ + 7) / 8, (renderH_ + 7) / 8, 1);
+        } else {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, which ? rtTransPipe_ : rtShadowPipe_);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, rtPipeLayout_, 0, 2, sets, 0, nullptr);
+            const VkStridedDeviceAddressRegionKHR* r = sbtRegion_[which];
+            ctx_->rtfn.cmdTraceRays(cmd, &r[0], &r[1], &r[2], &r[3], renderW_, renderH_, 1);
+        }
+    };
     // Previous resolved frame for SSR: TAA wrote taa_[taaCur_ ^ 1] last frame.
     VkDescriptorSet meshSets[2] = {gset, (taaCur_ ^ 1) ? screenSetB_ : screenSet_};
     VkDeviceSize zero = 0;
@@ -1463,6 +1674,13 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         vkCmdEndRenderPass(cmd);
     }
     fullBarrier(cmd);
+    // RT sun shadows: one ray per pixel to the sun disk from the prepass depth.
+    if (rtShadowOn) {
+        ts(kTsShadowBegin);
+        rtDispatch(0);
+        fullBarrier(cmd);
+        ts(kTsShadowEnd);
+    }
     // SSAO
     {
         VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
@@ -1531,12 +1749,13 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, skyPipe_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, meshLayout_, 0, 2, meshSets, 0, nullptr);
         vkCmdDraw(cmd, 3, 1, 0, 0);
-        drawMeshes(glassPipe_, DrawKind::Glass, false);
+        if (!rtOn) drawMeshes(glassPipe_, DrawKind::Glass, false);  // RT draws glass below
         vkCmdEndRenderPass(cmd);
     }
-    if (hasWater) {
+    if (hasWater || rtOn) {
         // The water refracts what is behind it: copy the lit scene, then draw the water
-        // and the container's outer shell on top.
+        // and the container's outer shell on top. With RT the copy is what the ray traced
+        // glass and water reuse where a path ends on a visible opaque surface.
         imageBarrier(cmd, hdr_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         imageBarrier(cmd, sceneColor_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         VkImageCopy rg{};
@@ -1545,19 +1764,31 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         vkCmdCopyImage(cmd, hdr_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sceneColor_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rg);
         imageBarrier(cmd, hdr_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         imageBarrier(cmd, sceneColor_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
+    if (rtOn) {
+        // Ray traced glass and water written straight into the HDR target.
+        ts(kTsTransBegin);
+        imageBarrier(cmd, hdr_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+        rtDispatch(1);
+        imageBarrier(cmd, hdr_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        ts(kTsTransEnd);
+    }
+    if (hasWater && (!rtOn || !droplets_.empty())) {
         VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
         bi.renderPass = transPass_;
         bi.framebuffer = mainFb_;
         bi.renderArea = {{0, 0}, {renderW_, renderH_}};
         vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
         setViewport(cmd, renderW_, renderH_);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, waterPipe_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, meshLayout_, 0, 2, meshSets, 0, nullptr);
-        vkCmdBindVertexBuffers(cmd, 0, 1, &waterVbo_.buffer, &zero);
-        vkCmdBindIndexBuffer(cmd, waterIbo_.buffer, 0, VK_INDEX_TYPE_UINT32);
-        PushConstants pc{scene_->waters[0].placement, 0, 0, {0, 0}};
-        vkCmdPushConstants(cmd, meshLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
-        vkCmdDrawIndexed(cmd, waterIndexCount_, 1, 0, 0, 0);
+        if (!rtOn) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, waterPipe_);
+            vkCmdBindVertexBuffers(cmd, 0, 1, &waterVbo_.buffer, &zero);
+            vkCmdBindIndexBuffer(cmd, waterIbo_.buffer, 0, VK_INDEX_TYPE_UINT32);
+            PushConstants pc{scene_->waters[0].placement, 0, 0, {0, 0}};
+            vkCmdPushConstants(cmd, meshLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
+            vkCmdDrawIndexed(cmd, waterIndexCount_, 1, 0, 0, 0);
+        }
         if (!droplets_.empty()) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dropPipe_);
             vkCmdBindVertexBuffers(cmd, 0, 1, &dropVbo_.buffer, &zero);
@@ -1566,7 +1797,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
             vkCmdPushConstants(cmd, meshLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof dp, &dp);
             vkCmdDrawIndexed(cmd, dropIndexCount_, uint32_t(droplets_.size() / 4), 0, 0, 0);
         }
-        drawMeshes(glassOuterPipe_, DrawKind::GlassOuter, false);
+        if (!rtOn) drawMeshes(glassOuterPipe_, DrawKind::GlassOuter, false);
         vkCmdEndRenderPass(cmd);
     } else {
         // no water: the outer shell is ordinary glass
@@ -1635,6 +1866,470 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         if (ui) ui(cmd);
         vkCmdEndRenderPass(cmd);
     }
+    ts(kTsFrameEnd);
+}
+
+// ---- Ray tracing ---------------------------------------------------------------------------
+
+const char* Renderer::rtBackendName() const {
+    return rtActiveBackend_ == 1 ? "query" : (rtActiveBackend_ == 2 ? "pipeline" : "off");
+}
+
+int Renderer::chooseRtBackend(const RenderSettings& s) {
+    if (!s.rayTracing) return 0;
+    const int req = std::clamp(s.rtBackend, 0, 3);
+    int got = 0;
+    if (rtReady_) {
+        switch (req) {
+            case 1: got = rtQueryOk_ ? 1 : (rtPipeOk_ ? 2 : 0); break;
+            case 2: got = rtPipeOk_ ? 2 : (rtQueryOk_ ? 1 : 0); break;
+            case 3: got = 0; break;
+            default: got = rtQueryOk_ ? 1 : (rtPipeOk_ ? 2 : 0); break;
+        }
+    }
+    if (req != rtLoggedReq_ || got != rtLoggedGot_) {
+        static const char* names[4] = {"auto", "query", "pipeline", "none"};
+        static const char* gotNames[3] = {"raster (RT off)", "query", "pipeline"};
+        if (!rtReady_) logf("RT: requested but unavailable (%s); rendering raster", rtReason_.c_str());
+        else if (req == 1 && !rtQueryOk_)
+            logf("RT: ray query backend requested but VK_KHR_ray_query is unavailable on this device; falling back to %s", gotNames[got]);
+        else if (req == 2 && !rtPipeOk_)
+            logf("RT: pipeline backend requested but VK_KHR_ray_tracing_pipeline is unavailable; falling back to %s", gotNames[got]);
+        logf("RT: backend %s (requested %s), %zu BLAS, %u TLAS instances max, water BLAS %s", gotNames[got], names[req], blas_.size(),
+             rtMaxInstances_, waterBlas_.as ? "refit per frame" : "none");
+        rtLoggedReq_ = req;
+        rtLoggedGot_ = got;
+    }
+    return got;
+}
+
+void Renderer::fillRtWaterMesh(uint32_t slot) {
+    if (!rtWaterVbo_[slot].mapped || scene_->waters.empty()) return;
+    const WaterBody& wb = scene_->waters[0];
+    const int nx = int(wb.nx), nz = int(wb.nz);
+    const float cx = wb.sizeX / float(nx - 1), cz = wb.sizeZ / float(nz - 1);
+    auto H = [&](int i, int j) {
+        i = std::clamp(i, 0, nx - 1);
+        j = std::clamp(j, 0, nz - 1);
+        return waterDepth_[size_t(j) * nx + i];
+    };
+    auto X = [&](int i) { return (float(i) / float(nx - 1) - 0.5f) * wb.sizeX; };
+    auto Z = [&](int j) { return (float(j) / float(nz - 1) - 0.5f) * wb.sizeZ; };
+    Vertex* v = static_cast<Vertex*>(rtWaterVbo_[slot].mapped);
+    uint32_t k = 0;
+    for (int j = 0; j < nz; ++j)
+        for (int i = 0; i < nx; ++i) {
+            vec3 n = normalize(vec3(-(H(i + 1, j) - H(i - 1, j)) / (2.0f * cx), 1.0f, -(H(i, j + 1) - H(i, j - 1)) / (2.0f * cz)));
+            v[k++] = Vertex{X(i), H(i, j), Z(j), n.x, n.y, n.z, 0.0f, 0.0f};
+        }
+    vmaFlushAllocation(ctx_->allocator, rtWaterVbo_[slot].alloc, 0, VK_WHOLE_SIZE);
+}
+
+void Renderer::createRt() {
+    rtReady_ = rtQueryOk_ = rtPipeOk_ = false;
+    const RtCaps& caps = ctx_->rt;
+    if (!caps.any()) {
+        rtReason_ = caps.reason.empty() ? "no ray tracing support" : caps.reason;
+        logf("RT: unavailable (%s); raster only", rtReason_.c_str());
+        return;
+    }
+    if (!ctx_->formatSupports(hdrFormat_, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) ||
+        !ctx_->formatSupports(VK_FORMAT_R8_UNORM, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
+        rtReason_ = "RGBA16F / R8 storage images unsupported";
+        logf("RT: unavailable (%s); raster only", rtReason_.c_str());
+        return;
+    }
+    VkDevice dev = ctx_->device;
+    const Scene& sc = *scene_;
+    const RtFunctions& fn = ctx_->rtfn;
+    const VkDeviceSize scratchAlign = caps.scratchAlignment;
+    const VkBufferUsageFlags asStorage = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    const VkBufferUsageFlags asInput = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+                                       VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    const VkBufferUsageFlags scratchUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    auto createAs = [&](VkAccelerationStructureTypeKHR type, VkBuffer buf, VkDeviceSize off, VkDeviceSize size,
+                        VkAccelerationStructureKHR& as, VkDeviceAddress& addr) {
+        VkAccelerationStructureCreateInfoKHR ci{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
+        ci.buffer = buf;
+        ci.offset = off;
+        ci.size = size;
+        ci.type = type;
+        D3_VK_CHECK(fn.createAccelerationStructure(dev, &ci, nullptr, &as));
+        VkAccelerationStructureDeviceAddressInfoKHR ai{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
+        ai.accelerationStructure = as;
+        addr = fn.getAccelerationStructureDeviceAddress(dev, &ai);
+    };
+
+    // ---- Static BLAS: one per distinct draw range (opaque, glass, glass outer). Alpha-masked
+    // draws are left out (v1: no stochastic alpha in RT; they cast no RT shadow).
+    struct In {
+        uint32_t firstIndex, indexCount;
+        int32_t vertexOffset;
+        uint32_t maxVertex;
+    };
+    std::vector<In> ins;
+    std::map<std::tuple<uint32_t, uint32_t, int32_t>, int> seen;
+    drawBlas_.assign(sc.draws.size(), -1);
+    uint32_t instances = 0;
+    for (size_t i = 0; i < sc.draws.size(); ++i) {
+        const DrawItem& d = sc.draws[i];
+        if (d.indexCount < 3 || d.vertexOffset < 0 || d.material >= sc.materials.size() || sc.materials[d.material].alphaMask) continue;
+        if (size_t(d.firstIndex) + d.indexCount > sc.indices.size()) continue;
+        auto key = std::make_tuple(d.firstIndex, d.indexCount, d.vertexOffset);
+        auto it = seen.find(key);
+        if (it == seen.end()) {
+            uint32_t mv = 0;
+            for (uint32_t k = 0; k < d.indexCount; ++k) mv = std::max(mv, sc.indices[d.firstIndex + k]);
+            if (size_t(d.vertexOffset) + mv >= sc.vertices.size()) continue;
+            it = seen.emplace(key, int(ins.size())).first;
+            ins.push_back({d.firstIndex, d.indexCount, d.vertexOffset, mv});
+        }
+        drawBlas_[i] = it->second;
+        ++instances;
+    }
+    const size_t n = ins.size();
+    const VkDeviceAddress vAddr = ctx_->bufferAddress(vbo_), iAddr = ctx_->bufferAddress(ibo_);
+    std::vector<VkAccelerationStructureGeometryKHR> geos(n);
+    std::vector<VkAccelerationStructureBuildGeometryInfoKHR> infos(n);
+    std::vector<VkAccelerationStructureBuildRangeInfoKHR> ranges(n);
+    std::vector<VkDeviceSize> asOff(n), asSize(n), scOff(n);
+    VkDeviceSize asTotal = 0, scTotal = 0;
+    for (size_t j = 0; j < n; ++j) {
+        VkAccelerationStructureGeometryKHR& g = geos[j];
+        g = VkAccelerationStructureGeometryKHR{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+        g.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+        g.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+        auto& t = g.geometry.triangles;
+        t.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+        t.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+        t.vertexData.deviceAddress = vAddr + VkDeviceAddress(ins[j].vertexOffset) * sizeof(Vertex);
+        t.vertexStride = sizeof(Vertex);
+        t.maxVertex = ins[j].maxVertex;
+        t.indexType = VK_INDEX_TYPE_UINT32;
+        t.indexData.deviceAddress = iAddr + VkDeviceAddress(ins[j].firstIndex) * sizeof(uint32_t);
+        VkAccelerationStructureBuildGeometryInfoKHR& bi = infos[j];
+        bi = VkAccelerationStructureBuildGeometryInfoKHR{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+        bi.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+        bi.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+        bi.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+        bi.geometryCount = 1;
+        bi.pGeometries = &g;
+        uint32_t prims = ins[j].indexCount / 3;
+        VkAccelerationStructureBuildSizesInfoKHR sz{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+        fn.getAccelerationStructureBuildSizes(dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bi, &prims, &sz);
+        asOff[j] = asTotal;
+        asSize[j] = sz.accelerationStructureSize;
+        asTotal = alignUp(asTotal + sz.accelerationStructureSize, 256);
+        scOff[j] = scTotal;
+        scTotal = alignUp(scTotal + sz.buildScratchSize, scratchAlign);
+        ranges[j] = VkAccelerationStructureBuildRangeInfoKHR{prims, 0, 0, 0};
+    }
+    if (n > 0) {
+        blasStore_ = ctx_->createBuffer(asTotal, asStorage, false);
+        blas_.resize(n);
+        blasAddr_.resize(n);
+        for (size_t j = 0; j < n; ++j) {
+            createAs(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, blasStore_.buffer, asOff[j], asSize[j], blas_[j], blasAddr_[j]);
+            infos[j].dstAccelerationStructure = blas_[j];
+        }
+        Buffer scratch = ctx_->createBuffer(scTotal + scratchAlign, scratchUsage, false);
+        VkDeviceAddress sBase = alignUp(ctx_->bufferAddress(scratch), scratchAlign);
+        for (size_t j = 0; j < n; ++j) infos[j].scratchData.deviceAddress = sBase + scOff[j];
+        VkCommandBuffer cmd = ctx_->beginOneShot();
+        for (size_t j = 0; j < n; j += 64) {
+            uint32_t cnt = uint32_t(std::min<size_t>(64, n - j));
+            std::vector<const VkAccelerationStructureBuildRangeInfoKHR*> pr(cnt);
+            for (uint32_t k = 0; k < cnt; ++k) pr[k] = &ranges[j + k];
+            fn.cmdBuildAccelerationStructures(cmd, cnt, &infos[j], pr.data());
+        }
+        ctx_->endOneShot(cmd);
+        ctx_->destroyBuffer(scratch);
+    }
+
+    // ---- Water: the free surface, refitted every frame. The sides and the bottom of the
+    // volume are the container's faces (WaterBody: water in an open container); water faces
+    // coinciding with them would z-fight, so whether a point is in the water is decided from
+    // the height field (rtInsideWater) wherever a glass face is crossed.
+    VkDeviceSize waterScratch = 0;
+    if (!sc.waters.empty() && waterIndexCount_ > 0) {
+        const WaterBody& wb = sc.waters[0];
+        const uint32_t nx = wb.nx, nz = wb.nz;
+        std::vector<uint32_t> ii;
+        for (uint32_t j = 0; j + 1 < nz; ++j)
+            for (uint32_t i = 0; i + 1 < nx; ++i) {
+                uint32_t a = j * nx + i, b = a + 1, c = a + nx, d = c + 1;
+                for (uint32_t q : {a, c, b, b, c, d}) ii.push_back(q);
+            }
+        rtWaterVerts_ = nx * nz;
+        rtWaterTris_ = uint32_t(ii.size() / 3);
+        rtWaterIbo_ = ctx_->createBuffer(ii.size() * sizeof(uint32_t), asInput | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
+        ctx_->uploadBuffer(rtWaterIbo_, ii.data(), ii.size() * sizeof(uint32_t));
+        for (uint32_t s = 0; s < kFramesInFlight; ++s) {
+            rtWaterVbo_[s] = ctx_->createBuffer(VkDeviceSize(rtWaterVerts_) * sizeof(Vertex), asInput, true);
+            fillRtWaterMesh(s);
+        }
+        VkAccelerationStructureGeometryKHR g{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+        g.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+        g.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+        auto& t = g.geometry.triangles;
+        t.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+        t.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+        t.vertexStride = sizeof(Vertex);
+        t.maxVertex = rtWaterVerts_ - 1;
+        t.indexType = VK_INDEX_TYPE_UINT32;
+        VkAccelerationStructureBuildGeometryInfoKHR bi{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+        bi.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+        bi.flags = VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+        bi.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+        bi.geometryCount = 1;
+        bi.pGeometries = &g;
+        VkAccelerationStructureBuildSizesInfoKHR sz{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+        fn.getAccelerationStructureBuildSizes(dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bi, &rtWaterTris_, &sz);
+        waterBlas_.buf = ctx_->createBuffer(sz.accelerationStructureSize, asStorage, false);
+        createAs(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, waterBlas_.buf.buffer, 0, sz.accelerationStructureSize, waterBlas_.as,
+                 waterBlas_.addr);
+        waterScratch = alignUp(std::max(sz.buildScratchSize, sz.updateScratchSize), scratchAlign);
+        ++instances;
+    }
+
+    // ---- TLAS (rebuilt every frame) ----
+    rtMaxInstances_ = std::max(1u, instances);
+    for (uint32_t s = 0; s < kFramesInFlight; ++s) {
+        rtInstances_[s] = ctx_->createBuffer(VkDeviceSize(rtMaxInstances_) * sizeof(VkAccelerationStructureInstanceKHR),
+                                             VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+                                                 VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                                             true);
+        rtDrawInfo_[s] = ctx_->createBuffer((sc.draws.size() + 1) * sizeof(RtDrawInfo), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+        std::memset(rtDrawInfo_[s].mapped, 0, (sc.draws.size() + 1) * sizeof(RtDrawInfo));
+    }
+    {
+        VkAccelerationStructureGeometryKHR g{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+        g.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+        g.geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
+        VkAccelerationStructureBuildGeometryInfoKHR bi{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+        bi.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+        bi.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+        bi.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+        bi.geometryCount = 1;
+        bi.pGeometries = &g;
+        VkAccelerationStructureBuildSizesInfoKHR sz{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+        fn.getAccelerationStructureBuildSizes(dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bi, &rtMaxInstances_, &sz);
+        tlas_.buf = ctx_->createBuffer(sz.accelerationStructureSize, asStorage, false);
+        createAs(VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, tlas_.buf.buffer, 0, sz.accelerationStructureSize, tlas_.as, tlas_.addr);
+        VkDeviceSize tlasScratch = alignUp(sz.buildScratchSize, scratchAlign);
+        rtScratch_ = ctx_->createBuffer(waterScratch + tlasScratch + scratchAlign, scratchUsage, false);
+        VkDeviceAddress sBase = alignUp(ctx_->bufferAddress(rtScratch_), scratchAlign);
+        waterScratchAddr_ = sBase;
+        tlasScratchAddr_ = sBase + waterScratch;
+    }
+
+    // ---- Descriptors (set 1 of the RT passes) ----
+    VkShaderStageFlags stages = (caps.query ? VK_SHADER_STAGE_COMPUTE_BIT : 0) | (caps.pipeline ? VK_SHADER_STAGE_RAYGEN_BIT_KHR : 0);
+    VkDescriptorSetLayoutBinding b[10] = {
+        {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, stages, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stages, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stages, nullptr},
+        {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stages, nullptr},
+        {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, stages, nullptr},
+        {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, stages, nullptr},
+        {6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, stages, nullptr},
+        {7, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, stages, nullptr},
+        {8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stages, nullptr},
+        {9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stages, nullptr},
+    };
+    VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    lci.bindingCount = 10;
+    lci.pBindings = b;
+    D3_VK_CHECK(vkCreateDescriptorSetLayout(dev, &lci, nullptr, &rtLayout_));
+    VkDescriptorSetLayout setLayouts[2] = {globalLayout_, rtLayout_};
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    plci.setLayoutCount = 2;
+    plci.pSetLayouts = setLayouts;
+    D3_VK_CHECK(vkCreatePipelineLayout(dev, &plci, nullptr, &rtPipeLayout_));
+    VkDescriptorPoolSize ps[4] = {{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, kFramesInFlight},
+                                  {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5 * kFramesInFlight},
+                                  {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * kFramesInFlight},
+                                  {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * kFramesInFlight}};
+    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dpci.maxSets = kFramesInFlight;
+    dpci.poolSizeCount = 4;
+    dpci.pPoolSizes = ps;
+    D3_VK_CHECK(vkCreateDescriptorPool(dev, &dpci, nullptr, &rtPool_));
+    VkDescriptorSetLayout ls[kFramesInFlight];
+    for (auto& l : ls) l = rtLayout_;
+    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ai.descriptorPool = rtPool_;
+    ai.descriptorSetCount = kFramesInFlight;
+    ai.pSetLayouts = ls;
+    D3_VK_CHECK(vkAllocateDescriptorSets(dev, &ai, rtSets_.data()));
+    for (uint32_t s = 0; s < kFramesInFlight; ++s) {
+        VkWriteDescriptorSetAccelerationStructureKHR wa{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
+        wa.accelerationStructureCount = 1;
+        wa.pAccelerationStructures = &tlas_.as;
+        const bool w = rtWaterVbo_[s].buffer != VK_NULL_HANDLE;
+        VkDescriptorBufferInfo bufs[5] = {{vbo_.buffer, 0, VK_WHOLE_SIZE},
+                                          {ibo_.buffer, 0, VK_WHOLE_SIZE},
+                                          {rtDrawInfo_[s].buffer, 0, VK_WHOLE_SIZE},
+                                          {w ? rtWaterVbo_[s].buffer : vbo_.buffer, 0, VK_WHOLE_SIZE},
+                                          {w ? rtWaterIbo_.buffer : ibo_.buffer, 0, VK_WHOLE_SIZE}};
+        const uint32_t bufBinding[5] = {1, 2, 3, 8, 9};
+        VkWriteDescriptorSet wr[6]{};
+        for (auto& x : wr) {
+            x.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            x.dstSet = rtSets_[s];
+            x.descriptorCount = 1;
+        }
+        wr[0].pNext = &wa;
+        wr[0].dstBinding = 0;
+        wr[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+        for (int k = 0; k < 5; ++k) {
+            wr[k + 1].dstBinding = bufBinding[k];
+            wr[k + 1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            wr[k + 1].pBufferInfo = &bufs[k];
+        }
+        vkUpdateDescriptorSets(dev, 6, wr, 0, nullptr);
+    }
+
+    // ---- Pipelines of the available backends ----
+    if (caps.query) {
+        VkShaderModule cs[2] = {ctx_->shaderModule(rt_shadow_query_comp, sizeof rt_shadow_query_comp),
+                                ctx_->shaderModule(rt_trans_query_comp, sizeof rt_trans_query_comp)};
+        VkPipeline* out[2] = {&rtShadowComp_, &rtTransComp_};
+        bool ok = true;
+        for (int k = 0; k < 2; ++k) {
+            VkComputePipelineCreateInfo cci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+            cci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            cci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+            cci.stage.module = cs[k];
+            cci.stage.pName = "main";
+            cci.layout = rtPipeLayout_;
+            if (vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cci, nullptr, out[k]) != VK_SUCCESS) {
+                *out[k] = VK_NULL_HANDLE;
+                ok = false;
+            }
+        }
+        for (VkShaderModule m : cs) vkDestroyShaderModule(dev, m, nullptr);
+        rtQueryOk_ = ok;
+        if (!ok) logf("RT: ray query pipelines failed to compile");
+    }
+    if (caps.pipeline) {
+        VkShaderModule rgen[2] = {ctx_->shaderModule(rt_shadow_rgen, sizeof rt_shadow_rgen), ctx_->shaderModule(rt_trans_rgen, sizeof rt_trans_rgen)};
+        VkShaderModule miss = ctx_->shaderModule(rt_rmiss, sizeof rt_rmiss), missShadow = ctx_->shaderModule(rt_shadow_rmiss, sizeof rt_shadow_rmiss),
+                       chit = ctx_->shaderModule(rt_rchit, sizeof rt_rchit);
+        VkPipeline* out[2] = {&rtShadowPipe_, &rtTransPipe_};
+        bool ok = true;
+        const uint32_t hs = caps.handleSize, ha = caps.handleAlignment, ba = caps.baseAlignment;
+        const VkDeviceSize hStride = alignUp(hs, ha);
+        const VkDeviceSize rgenSize = alignUp(hs, ba), missSize = alignUp(2 * hStride, ba), hitSize = alignUp(hStride, ba);
+        for (int k = 0; k < 2 && ok; ++k) {
+            VkPipelineShaderStageCreateInfo st[4]{};
+            const VkShaderStageFlagBits stage[4] = {VK_SHADER_STAGE_RAYGEN_BIT_KHR, VK_SHADER_STAGE_MISS_BIT_KHR, VK_SHADER_STAGE_MISS_BIT_KHR,
+                                                    VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR};
+            const VkShaderModule mods[4] = {rgen[k], miss, missShadow, chit};
+            for (int i = 0; i < 4; ++i) {
+                st[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+                st[i].stage = stage[i];
+                st[i].module = mods[i];
+                st[i].pName = "main";
+            }
+            VkRayTracingShaderGroupCreateInfoKHR gr[4]{};
+            for (int i = 0; i < 4; ++i) {
+                gr[i].sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR;
+                gr[i].type = i < 3 ? VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR : VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
+                gr[i].generalShader = i < 3 ? uint32_t(i) : VK_SHADER_UNUSED_KHR;
+                gr[i].closestHitShader = i == 3 ? 3u : VK_SHADER_UNUSED_KHR;
+                gr[i].anyHitShader = VK_SHADER_UNUSED_KHR;
+                gr[i].intersectionShader = VK_SHADER_UNUSED_KHR;
+            }
+            VkRayTracingPipelineCreateInfoKHR ci{VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR};
+            ci.stageCount = 4;
+            ci.pStages = st;
+            ci.groupCount = 4;
+            ci.pGroups = gr;
+            ci.maxPipelineRayRecursionDepth = 1;
+            ci.layout = rtPipeLayout_;
+            if (fn.createRayTracingPipelines(dev, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &ci, nullptr, out[k]) != VK_SUCCESS) {
+                *out[k] = VK_NULL_HANDLE;
+                ok = false;
+                break;
+            }
+            // Shader binding table: raygen | miss, shadow miss | hit group
+            std::vector<uint8_t> handles(size_t(hs) * 4);
+            if (fn.getRayTracingShaderGroupHandles(dev, *out[k], 0, 4, handles.size(), handles.data()) != VK_SUCCESS) {
+                ok = false;
+                break;
+            }
+            const VkDeviceSize total = rgenSize + missSize + hitSize;
+            sbt_[k] = ctx_->createBuffer(total + ba, VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, true);
+            VkDeviceAddress raw = ctx_->bufferAddress(sbt_[k]), base = alignUp(raw, ba);
+            uint8_t* dst = static_cast<uint8_t*>(sbt_[k].mapped) + (base - raw);
+            std::memset(dst, 0, size_t(total));
+            std::memcpy(dst, handles.data(), hs);
+            std::memcpy(dst + rgenSize, handles.data() + hs, hs);
+            std::memcpy(dst + rgenSize + hStride, handles.data() + 2 * hs, hs);
+            std::memcpy(dst + rgenSize + missSize, handles.data() + 3 * hs, hs);
+            vmaFlushAllocation(ctx_->allocator, sbt_[k].alloc, 0, VK_WHOLE_SIZE);
+            sbtRegion_[k][0] = {base, rgenSize, rgenSize};
+            sbtRegion_[k][1] = {base + rgenSize, hStride, missSize};
+            sbtRegion_[k][2] = {base + rgenSize + missSize, hStride, hitSize};
+            sbtRegion_[k][3] = {0, 0, 0};
+        }
+        for (VkShaderModule m : {rgen[0], rgen[1], miss, missShadow, chit}) vkDestroyShaderModule(dev, m, nullptr);
+        rtPipeOk_ = ok;
+        if (!ok) logf("RT: ray tracing pipelines failed to build");
+    }
+    rtReady_ = rtQueryOk_ || rtPipeOk_;
+    rtReason_ = rtReady_ ? "" : "RT pipelines could not be created";
+    logf("RT: ready=%s (query %s, pipeline %s), %zu BLAS for %u instances, water %s", rtReady_ ? "yes" : "no", rtQueryOk_ ? "yes" : "no",
+         rtPipeOk_ ? "yes" : "no", blas_.size(), instances, waterBlas_.as ? "yes" : "no");
+}
+
+void Renderer::writeRtSizeSets() {
+    for (uint32_t s = 0; s < kFramesInFlight; ++s) {
+        VkDescriptorImageInfo im[4] = {{nearestClamp_, depth_.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
+                                       {nearestClamp_, sceneColor_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                       {VK_NULL_HANDLE, hdr_.view, VK_IMAGE_LAYOUT_GENERAL},
+                                       {VK_NULL_HANDLE, rtShadow_.view, VK_IMAGE_LAYOUT_GENERAL}};
+        VkWriteDescriptorSet w[4]{};
+        for (uint32_t k = 0; k < 4; ++k) {
+            w[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w[k].dstSet = rtSets_[s];
+            w[k].dstBinding = 4 + k;
+            w[k].descriptorCount = 1;
+            w[k].descriptorType = k < 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            w[k].pImageInfo = &im[k];
+        }
+        vkUpdateDescriptorSets(ctx_->device, 4, w, 0, nullptr);
+    }
+}
+
+void Renderer::destroyRt() {
+    VkDevice dev = ctx_->device;
+    const RtFunctions& fn = ctx_->rtfn;
+    for (VkPipeline p : {rtShadowComp_, rtTransComp_, rtShadowPipe_, rtTransPipe_})
+        if (p) vkDestroyPipeline(dev, p, nullptr);
+    rtShadowComp_ = rtTransComp_ = rtShadowPipe_ = rtTransPipe_ = VK_NULL_HANDLE;
+    if (rtPool_) vkDestroyDescriptorPool(dev, rtPool_, nullptr);
+    if (rtPipeLayout_) vkDestroyPipelineLayout(dev, rtPipeLayout_, nullptr);
+    if (rtLayout_) vkDestroyDescriptorSetLayout(dev, rtLayout_, nullptr);
+    rtPool_ = VK_NULL_HANDLE;
+    rtPipeLayout_ = VK_NULL_HANDLE;
+    rtLayout_ = VK_NULL_HANDLE;
+    if (fn.destroyAccelerationStructure) {
+        for (VkAccelerationStructureKHR a : blas_) fn.destroyAccelerationStructure(dev, a, nullptr);
+        if (waterBlas_.as) fn.destroyAccelerationStructure(dev, waterBlas_.as, nullptr);
+        if (tlas_.as) fn.destroyAccelerationStructure(dev, tlas_.as, nullptr);
+    }
+    blas_.clear();
+    blasAddr_.clear();
+    for (Buffer* b : {&blasStore_, &waterBlas_.buf, &tlas_.buf, &rtScratch_, &rtWaterIbo_, &sbt_[0], &sbt_[1]})
+        if (b->buffer) ctx_->destroyBuffer(*b);
+    for (uint32_t s = 0; s < kFramesInFlight; ++s)
+        for (Buffer* b : {&rtWaterVbo_[s], &rtInstances_[s], &rtDrawInfo_[s]})
+            if (b->buffer) ctx_->destroyBuffer(*b);
+    waterBlas_ = Accel{};
+    tlas_ = Accel{};
+    rtReady_ = false;
 }
 
 void Renderer::updateDroplets(const float* xyzr, size_t count) {
@@ -1651,6 +2346,9 @@ void Renderer::shutdown() {
     VkDevice dev = ctx_->device;
     vkDeviceWaitIdle(dev);
     destroySizeDependent();
+    destroyRt();
+    if (queryPool_) vkDestroyQueryPool(dev, queryPool_, nullptr);
+    queryPool_ = VK_NULL_HANDLE;
     for (VkFramebuffer fb : finalFbs_) vkDestroyFramebuffer(dev, fb, nullptr);
     finalFbs_.clear();
     if (shadowFb_) vkDestroyFramebuffer(dev, shadowFb_, nullptr);

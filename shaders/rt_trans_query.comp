@@ -1,0 +1,8 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_GOOGLE_include_directive : require
+// RT glass and water, ray query backend.
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "rt_backend_query.glsl"
+
+void main() { rtTransMain(ivec2(gl_GlobalInvocationID.xy)); }

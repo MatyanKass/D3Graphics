@@ -40,6 +40,19 @@ foreach(SH ${D3_SHADERS})
     VERBATIM)
   list(APPEND D3_SPV_HEADERS ${OUT})
 endforeach()
+# Ray tracing shaders (optional at runtime): SPIR-V 1.4, needs VK_KHR_spirv_1_4 on a 1.1 device.
+set(D3_RT_SHADERS rt_shadow.rgen rt_trans.rgen rt.rmiss rt_shadow.rmiss rt.rchit rt_shadow_query.comp rt_trans_query.comp)
+foreach(SH ${D3_RT_SHADERS})
+  string(REPLACE "." "_" VAR ${SH})
+  set(OUT ${D3_SPV_DIR}/${VAR}.h)
+  add_custom_command(
+    OUTPUT ${OUT}
+    COMMAND ${GLSLANG_VALIDATOR} -V --target-env spirv1.4 -I${D3_SHADER_DIR} --vn ${VAR} -o ${OUT} ${D3_SHADER_DIR}/${SH}
+    DEPENDS ${D3_SHADER_DIR}/${SH} ${D3_SHADER_INCLUDES}
+    COMMENT "SPIR-V 1.4 ${SH}"
+    VERBATIM)
+  list(APPEND D3_SPV_HEADERS ${OUT})
+endforeach()
 add_custom_target(d3_shaders DEPENDS ${D3_SPV_HEADERS})
 
 # ---- Third party --------------------------------------------------------------
