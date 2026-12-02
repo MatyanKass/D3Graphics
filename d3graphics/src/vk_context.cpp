@@ -1,5 +1,8 @@
 #include "d3/graphics/vk_context.h"
 
+#include <algorithm>
+#include <atomic>
+#include <type_traits>
 #include <cstdarg>
 #include <cstdlib>
 #include <cstring>
@@ -28,15 +31,22 @@ void fatal(const char* msg) {
     std::abort();
 }
 
+static std::atomic<uint32_t> g_validationErrors{0}, g_validationWarnings{0};
+uint32_t validationErrorCount() { return g_validationErrors.load(); }
+uint32_t validationWarningCount() { return g_validationWarnings.load(); }
+
 static VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
                                                     VkDebugUtilsMessageTypeFlagsEXT,
                                                     const VkDebugUtilsMessengerCallbackDataEXT* data, void*) {
+    if (severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) ++g_validationErrors;
+    else if (severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) ++g_validationWarnings;
     if (severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) logf("[validation] %s", data->pMessage);
     return VK_FALSE;
 }
 
 bool Context::init(const ContextDesc& desc) {
     needSwapchain_ = desc.needSwapchain;
+    wantRt_ = desc.rayTracing;
     uint32_t loaderVersion = VK_API_VERSION_1_0;
     auto enumVersion = (PFN_vkEnumerateInstanceVersion)vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceVersion");
     if (enumVersion) enumVersion(&loaderVersion);
@@ -137,6 +147,28 @@ bool Context::selectQueue(VkSurfaceKHR surface) {
 }
 
 bool Context::createDevice() {
+    {
+        uint32_t n = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(physical, &n, nullptr);
+        std::vector<VkQueueFamilyProperties> q(n);
+        vkGetPhysicalDeviceQueueFamilyProperties(physical, &n, q.data());
+        timestamps = queueFamily < n && q[queueFamily].timestampValidBits > 0 && props.limits.timestampComputeAndGraphics;
+        timestampPeriod = props.limits.timestampPeriod;
+    }
+    if (wantRt_ && createDeviceWith(true)) return true;
+    if (wantRt_) logf("RT: device creation with ray tracing failed, retrying without it");
+    rt = RtCaps{};
+    rt.reason = wantRt_ ? "device creation with ray tracing failed" : "not requested";
+    return createDeviceWith(false);
+}
+
+static bool hasExt(const std::vector<VkExtensionProperties>& list, const char* name) {
+    for (const auto& e : list)
+        if (std::strcmp(e.extensionName, name) == 0) return true;
+    return false;
+}
+
+bool Context::createDeviceWith(bool tryRt) {
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qci.queueFamilyIndex = queueFamily;
@@ -148,17 +180,126 @@ bool Context::createDevice() {
     vkGetPhysicalDeviceFeatures(physical, &supported);
     VkPhysicalDeviceFeatures feats{};
     feats.samplerAnisotropy = supported.samplerAnisotropy;
+    // Fragment shaders see the writable exposure buffer (common.glsl); the spec requires
+    // this feature for that even when they only read it.
+    feats.fragmentStoresAndAtomics = supported.fragmentStoresAndAtomics;
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
+
+    // Ray tracing: the whole set or nothing.
+    RtCaps caps;
+    VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    VkPhysicalDeviceBufferDeviceAddressFeaturesKHR bda{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_KHR};
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR asf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+    VkPhysicalDeviceRayTracingPipelineFeaturesKHR rtpf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR};
+    VkPhysicalDeviceRayQueryFeaturesKHR rqf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+    bool rtOn = false;
+    if (tryRt) {
+        uint32_t n = 0;
+        vkEnumerateDeviceExtensionProperties(physical, nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> avail(n);
+        vkEnumerateDeviceExtensionProperties(physical, nullptr, &n, avail.data());
+        const char* base[] = {VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
+                              VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME, VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME,
+                              VK_KHR_SPIRV_1_4_EXTENSION_NAME, VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME};
+        std::string missing;
+        for (const char* e : base)
+            if (!hasExt(avail, e)) missing += std::string(missing.empty() ? "" : ", ") + e;
+        bool hasQuery = hasExt(avail, VK_KHR_RAY_QUERY_EXTENSION_NAME);
+        bool hasPipe = hasExt(avail, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
+        if (!missing.empty()) {
+            rt.reason = "missing " + missing;
+        } else if (!hasQuery && !hasPipe) {
+            rt.reason = "neither VK_KHR_ray_query nor VK_KHR_ray_tracing_pipeline";
+        } else {
+            // Ask which features are really there.
+            f2.pNext = &bda;
+            bda.pNext = &asf;
+            void** tail = &asf.pNext;
+            if (hasPipe) { *tail = &rtpf; tail = &rtpf.pNext; }
+            if (hasQuery) { *tail = &rqf; tail = &rqf.pNext; }
+            vkGetPhysicalDeviceFeatures2(physical, &f2);
+            caps.pipeline = hasPipe && rtpf.rayTracingPipeline;
+            caps.query = hasQuery && rqf.rayQuery;
+            if (!bda.bufferDeviceAddress || !asf.accelerationStructure || !caps.any()) {
+                rt.reason = "ray tracing features reported false";
+            } else {
+                rtOn = true;
+                for (const char* e : base) exts.push_back(e);
+                if (caps.pipeline) exts.push_back(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
+                if (caps.query) exts.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+                // Enable exactly what is used.
+                VkPhysicalDeviceBufferDeviceAddressFeaturesKHR bda2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_KHR};
+                bda2.bufferDeviceAddress = VK_TRUE;
+                bda = bda2;
+                VkPhysicalDeviceAccelerationStructureFeaturesKHR as2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+                as2.accelerationStructure = VK_TRUE;
+                asf = as2;
+                VkPhysicalDeviceRayTracingPipelineFeaturesKHR p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR};
+                p2.rayTracingPipeline = VK_TRUE;
+                rtpf = p2;
+                VkPhysicalDeviceRayQueryFeaturesKHR q2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+                q2.rayQuery = VK_TRUE;
+                rqf = q2;
+                f2 = VkPhysicalDeviceFeatures2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+                f2.features = feats;
+                f2.pNext = &bda;
+                bda.pNext = &asf;
+                tail = &asf.pNext;
+                if (caps.pipeline) { *tail = &rtpf; tail = &rtpf.pNext; }
+                if (caps.query) { *tail = &rqf; tail = &rqf.pNext; }
+                *tail = nullptr;
+            }
+        }
+        if (!rtOn) logf("RT: unavailable (%s)", rt.reason.c_str());
+    }
     dci.enabledExtensionCount = uint32_t(exts.size());
     dci.ppEnabledExtensionNames = exts.data();
-    dci.pEnabledFeatures = &feats;
+    if (rtOn) dci.pNext = &f2;
+    else dci.pEnabledFeatures = &feats;
     if (vkCreateDevice(physical, &dci, nullptr, &device) != VK_SUCCESS) {
-        logf("vkCreateDevice failed");
+        device = VK_NULL_HANDLE;
+        if (!tryRt) logf("vkCreateDevice failed");
         return false;
     }
     vkGetDeviceQueue(device, queueFamily, 0, &queue);
+
+    if (rtOn) {
+        auto load = [&](auto& fn, const char* name) {
+            fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(vkGetDeviceProcAddr(device, name));
+            return fn != nullptr;
+        };
+        bool ok = load(rtfn.getBufferDeviceAddress, "vkGetBufferDeviceAddressKHR") &&
+                  load(rtfn.createAccelerationStructure, "vkCreateAccelerationStructureKHR") &&
+                  load(rtfn.destroyAccelerationStructure, "vkDestroyAccelerationStructureKHR") &&
+                  load(rtfn.getAccelerationStructureBuildSizes, "vkGetAccelerationStructureBuildSizesKHR") &&
+                  load(rtfn.cmdBuildAccelerationStructures, "vkCmdBuildAccelerationStructuresKHR") &&
+                  load(rtfn.getAccelerationStructureDeviceAddress, "vkGetAccelerationStructureDeviceAddressKHR");
+        if (ok && caps.pipeline)
+            caps.pipeline = load(rtfn.createRayTracingPipelines, "vkCreateRayTracingPipelinesKHR") &&
+                            load(rtfn.getRayTracingShaderGroupHandles, "vkGetRayTracingShaderGroupHandlesKHR") &&
+                            load(rtfn.cmdTraceRays, "vkCmdTraceRaysKHR");
+        if (ok && caps.any()) {
+            VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            VkPhysicalDeviceRayTracingPipelinePropertiesKHR rpp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR};
+            VkPhysicalDeviceAccelerationStructurePropertiesKHR asp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
+            p2.pNext = &asp;
+            if (caps.pipeline) asp.pNext = &rpp;
+            vkGetPhysicalDeviceProperties2(physical, &p2);
+            caps.scratchAlignment = std::max(1u, asp.minAccelerationStructureScratchOffsetAlignment);
+            caps.handleSize = rpp.shaderGroupHandleSize;
+            caps.handleAlignment = std::max(1u, rpp.shaderGroupHandleAlignment);
+            caps.baseAlignment = std::max(1u, rpp.shaderGroupBaseAlignment);
+            rt = caps;
+            logf("RT: device has ray query %s, ray tracing pipeline %s", rt.query ? "yes" : "no", rt.pipeline ? "yes" : "no");
+        } else {
+            rt = RtCaps{};
+            rt.reason = "ray tracing entry points missing";
+            rtfn = RtFunctions{};
+            logf("RT: unavailable (%s)", rt.reason.c_str());
+        }
+    }
 
     VmaVulkanFunctions vf{};
     vf.vkGetInstanceProcAddr = vkGetInstanceProcAddr;
@@ -169,6 +310,7 @@ bool Context::createDevice() {
     aci.device = device;
     aci.instance = instance;
     aci.vulkanApiVersion = VK_API_VERSION_1_1;
+    if (rtOn) aci.flags |= VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
     D3_VK_CHECK(vmaCreateAllocator(&aci, &allocator));
 
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -296,6 +438,13 @@ void Context::uploadImage(Image& dst, const void* data, VkDeviceSize size, VkIma
     imageBarrier(cmd, dst.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, finalLayout);
     endOneShot(cmd);
     destroyBuffer(staging);
+}
+
+VkDeviceAddress Context::bufferAddress(const Buffer& b) const {
+    if (!rtfn.getBufferDeviceAddress || !b.buffer) return 0;
+    VkBufferDeviceAddressInfoKHR ai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO_KHR};
+    ai.buffer = b.buffer;
+    return rtfn.getBufferDeviceAddress(device, &ai);
 }
 
 VkShaderModule Context::shaderModule(const uint32_t* code, size_t bytes) {

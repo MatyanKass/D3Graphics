@@ -28,7 +28,39 @@ struct ContextDesc {
     std::vector<const char*> instanceExtensions;  // e.g. surface extensions from the platform
     bool validation = false;
     bool needSwapchain = true;
+    // Request hardware ray tracing (acceleration structures + ray query and/or the ray
+    // tracing pipeline). Enabled only if the whole extension set and its features are
+    // present; otherwise Context::rt stays cleared and the renderer uses raster only.
+    bool rayTracing = false;
 };
+
+// What ray tracing the device was created with (all false = raster only).
+struct RtCaps {
+    bool query = false;     // VK_KHR_ray_query (compute backend)
+    bool pipeline = false;  // VK_KHR_ray_tracing_pipeline (raygen/miss/closest-hit backend)
+    bool any() const { return query || pipeline; }
+    uint32_t handleSize = 0, handleAlignment = 0, baseAlignment = 0;  // shader binding table
+    uint32_t scratchAlignment = 256;
+    std::string reason;  // why RT is unavailable (empty when available)
+};
+
+// Ray tracing entry points, loaded with vkGetDeviceProcAddr (Android's loader does not
+// export them).
+struct RtFunctions {
+    PFN_vkGetBufferDeviceAddressKHR getBufferDeviceAddress = nullptr;
+    PFN_vkCreateAccelerationStructureKHR createAccelerationStructure = nullptr;
+    PFN_vkDestroyAccelerationStructureKHR destroyAccelerationStructure = nullptr;
+    PFN_vkGetAccelerationStructureBuildSizesKHR getAccelerationStructureBuildSizes = nullptr;
+    PFN_vkCmdBuildAccelerationStructuresKHR cmdBuildAccelerationStructures = nullptr;
+    PFN_vkGetAccelerationStructureDeviceAddressKHR getAccelerationStructureDeviceAddress = nullptr;
+    PFN_vkCreateRayTracingPipelinesKHR createRayTracingPipelines = nullptr;
+    PFN_vkGetRayTracingShaderGroupHandlesKHR getRayTracingShaderGroupHandles = nullptr;
+    PFN_vkCmdTraceRaysKHR cmdTraceRays = nullptr;
+};
+
+// Validation messages seen so far (errors / warnings), for automated checks.
+uint32_t validationErrorCount();
+uint32_t validationWarningCount();
 
 struct Image {
     VkImage image = VK_NULL_HANDLE;
@@ -64,6 +96,9 @@ public:
     VkCommandBuffer beginOneShot();
     void endOneShot(VkCommandBuffer cmd);
 
+    // Device address of a buffer (ray tracing only: needs bufferDeviceAddress).
+    VkDeviceAddress bufferAddress(const Buffer& b) const;
+
     VkShaderModule shaderModule(const uint32_t* code, size_t bytes);
     bool formatSupports(VkFormat fmt, VkFormatFeatureFlags features) const;
     VkFormat pickDepthFormat() const;
@@ -78,12 +113,18 @@ public:
     VkPhysicalDeviceProperties props{};
     uint32_t apiVersion = VK_API_VERSION_1_1;
     std::string deviceName;
+    RtCaps rt;
+    RtFunctions rtfn;
+    bool timestamps = false;      // graphics queue supports timestamps
+    float timestampPeriod = 1.0f; // ns per tick
 
 private:
     VkDebugUtilsMessengerEXT messenger_ = VK_NULL_HANDLE;
     bool needSwapchain_ = true;
+    bool wantRt_ = false;
     bool deviceCreated_ = false;
     bool createDevice();
+    bool createDeviceWith(bool tryRt);
 };
 
 // Global memory barrier between everything before and after (cheap enough at pass
