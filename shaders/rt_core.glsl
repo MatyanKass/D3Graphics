@@ -75,6 +75,13 @@ float rtRand(ivec2 px, uint salt) {
     return float(h >> 8) * (1.0 / 16777216.0);
 }
 
+// Prepass depth (reverse-Z, 0 = sky). Anything outside [0, 1] (NaN, garbage) counts as sky so
+// it can never turn into a NaN ray direction.
+float rtDepthAt(ivec2 q) {
+    float dz = texelFetch(uRtDepth, q, 0).r;
+    return dz >= 0.0 && dz <= 1.0 ? dz : 0.0;
+}
+
 vec3 rtWorldFromDepth(ivec2 q, float dz) {
     vec2 uv = (vec2(q) + 0.5) * F.screen.zw;
     vec4 w = F.invViewProj * vec4(uv * 2.0 - 1.0, dz, 1.0);
@@ -303,7 +310,7 @@ bool rtScreenFetch(vec3 P, float lo, float hi, out vec3 L) {
     if (any(lessThan(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0)))) return false;
     ivec2 sz = textureSize(uRtDepth, 0);
     ivec2 q = clamp(ivec2(uv * vec2(sz)), ivec2(0), sz - 1);
-    float dz = texelFetch(uRtDepth, q, 0).r;
+    float dz = rtDepthAt(q);
     float a = distance(P, F.camPos.xyz);
     float b = dz > 0.0 ? distance(rtWorldFromDepth(q, dz), F.camPos.xyz) : 1e30;  // sky: infinitely far
     if (b < a * (1.0 - lo) || b > a * (1.0 + hi)) return false;
@@ -500,14 +507,14 @@ void rtPath(vec3 o, vec3 d, Hit first, int ch, bool wantRefl, bool diff, ivec2 p
 void rtShadowMain(ivec2 px) {
     ivec2 sz = imageSize(uRtShadowOut);
     if (any(greaterThanEqual(px, sz))) return;
-    float dz = texelFetch(uRtDepth, px, 0).r;
+    float dz = rtDepthAt(px);
     if (dz <= 0.0 || F.sunDir.y < -0.02) { imageStore(uRtShadowOut, px, vec4(1.0)); return; }
     vec3 P = rtWorldFromDepth(px, dz);
     // Geometric normal from the depth buffer (the neighbour on the nearer side per axis).
     ivec2 xl = max(px - ivec2(1, 0), ivec2(0)), xr = min(px + ivec2(1, 0), sz - 1);
     ivec2 yd = max(px - ivec2(0, 1), ivec2(0)), yu = min(px + ivec2(0, 1), sz - 1);
-    float dl = texelFetch(uRtDepth, xl, 0).r, dr = texelFetch(uRtDepth, xr, 0).r;
-    float dd = texelFetch(uRtDepth, yd, 0).r, du = texelFetch(uRtDepth, yu, 0).r;
+    float dl = rtDepthAt(xl), dr = rtDepthAt(xr);
+    float dd = rtDepthAt(yd), du = rtDepthAt(yu);
     vec3 dx = abs(dl - dz) < abs(dr - dz) ? P - rtWorldFromDepth(xl, dl) : rtWorldFromDepth(xr, dr) - P;
     vec3 dy = abs(dd - dz) < abs(du - dz) ? P - rtWorldFromDepth(yd, dd) : rtWorldFromDepth(yu, du) - P;
     vec3 N = cross(dx, dy);
@@ -528,11 +535,12 @@ void rtShadowMain(ivec2 px) {
 void rtTransMain(ivec2 px) {
     ivec2 sz = imageSize(uRtOut);
     if (any(greaterThanEqual(px, sz))) return;
-    float dz = texelFetch(uRtDepth, px, 0).r;
+    float dz = rtDepthAt(px);
     vec3 o = F.camPos.xyz;
     vec3 P = rtWorldFromDepth(px, dz > 0.0 ? dz : 0.5);
     vec3 d = normalize(P - o);
     float tMax = dz > 0.0 ? length(P - o) * 1.001 : 1e4;
+    if (any(isnan(d)) || any(isinf(d)) || !(tMax > 0.0)) return;
     Hit h;
     if (!rtTraceClosest(o, d, 0.0, tMax, RT_MASK_TRANSMISSIVE, h)) return;
     int mode = int(F.rt.y + 0.5);

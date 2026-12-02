@@ -193,8 +193,10 @@ VkRenderPass makeMainPass(VkDevice dev, VkFormat color, VkFormat depth, bool col
     att[0].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     att[1].format = depth;
     att[1].samples = VK_SAMPLE_COUNT_1_BIT;
+    // STORE although the pass only reads it: DONT_CARE leaves the contents undefined after
+    // the pass, and the RT glass/water pass and later passes sample this depth.
     att[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-    att[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    att[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     att[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     att[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     att[1].initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
