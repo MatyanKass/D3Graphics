@@ -24,6 +24,9 @@ constexpr float WX0 = 1.30f, WX1 = 3.50f, WY0 = 0.86f, WY1 = 2.36f;
 constexpr float DX0 = 3.05f, DX1 = 3.90f, DY1 = 2.05f;
 // Lab table with the water tray: near the window, in the sun patch
 constexpr float kLabTableX = 7.0f, kLabTableZ = 7.5f;
+// Glass set (sphere, prism, tumbler): on the same table top, between the tray and the
+// table's -X end, front towards the default camera
+constexpr float kGlassSetX = 6.64f, kGlassSetZ = 7.56f;
 
 Material mat(const char* name, vec3 albedo, float rough, float metal = 0.0f) {
     Material m;
@@ -73,6 +76,9 @@ void buildVoid(Scene& sc) {
     b.box({-200, FY - 0.6f, SD + t}, {200, FY - 0.5f, 400}); sc.add(b, groundM, DrawKind::Opaque, false);
     placeModel(sc, "lab_table", trs({kLabTableX, 0, kLabTableZ}, 0.0f), 1);
     placeModel(sc, "water_tank", trs({kLabTableX, 0.75f + 0.0016f, kLabTableZ}, 0.0f), 2);
+    // Refraction showcase on the same table, left of the tray (right of it on screen from
+    // the default camera): glass sphere, flint prism and a thick tumbler on a checker card.
+    placeModel(sc, "glass_set", trs({kGlassSetX, 0.75f, kGlassSetZ}, 180.0f), 3);
     sc.shadowCenter = vec3(kLabTableX, 0.75f, kLabTableZ);
     sc.shadowRadius = 1.6f;
 }
@@ -97,7 +103,10 @@ void buildModelStudio(Scene& sc, const std::string& model) {
     uint32_t floorM = sc.addMaterial(mat("studio/floor", srgb(150, 150, 146), 0.6f));
     uint32_t wallM = sc.addMaterial(mat("studio/wall", srgb(205, 205, 200), 0.9f));
     uint32_t lampM = sc.addMaterial(mat("studio/lamp", srgb(250, 248, 240), 0.5f));
-    uint32_t glassM = sc.addMaterial(mat("studio/glass", vec3(1.0f), 0.0f));
+    Material paneM = mat("studio/glass", vec3(1.0f), 0.0f);
+    paneM.ior = 1.52f;
+    paneM.thinGlass = true;  // a single quad: thin slab, no bending
+    uint32_t glassM = sc.addMaterial(paneM);
     R.lampMaterial = lampM;
     const float t = 0.2f;
     b.box({-t, -0.2f, -t}, {SW + t, 0, SD + t}); sc.add(b, floorM);
