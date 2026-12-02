@@ -154,6 +154,10 @@ void onCmd(android_app* app, int32_t cmd) {
             if (!e.ctxReady) {
                 ContextDesc cd;
                 cd.instanceExtensions = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME};
+                // Ask for ray tracing so a GPU with VK_KHR_ray_query (Adreno 740+) gets the
+                // compute backend; enabled only if the whole set is there, else raster only.
+                // Using it stays an option: RenderSettings::rayTracing defaults to off.
+                cd.rayTracing = true;
                 if (!e.ctx.init(cd)) { logf("Vulkan init failed"); break; }
                 e.ctxReady = true;
             }

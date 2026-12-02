@@ -3,6 +3,15 @@
 
 #include <vulkan/vulkan.h>
 
+// The ray tracing code (types, PFNs, structs) is compiled unconditionally and only used when
+// the device reports it. The KHR ray tracing extensions are in vulkan_core.h since header
+// 1.2.162 (not behind VK_ENABLE_BETA_EXTENSIONS): every desktop Vulkan SDK we build with and
+// the NDK r26+ sysroot have them. Older headers (NDK r21 and earlier) fail here, clearly.
+#if !defined(VK_KHR_acceleration_structure) || !defined(VK_KHR_ray_query) || !defined(VK_KHR_ray_tracing_pipeline) || \
+    !defined(VK_KHR_deferred_host_operations)
+#error "Vulkan headers older than 1.2.162 (no KHR ray tracing): use NDK r23+ / a current Vulkan SDK"
+#endif
+
 #include <cstdint>
 #include <cstdio>
 #include <string>
