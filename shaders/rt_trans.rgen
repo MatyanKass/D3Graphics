@@ -4,4 +4,4 @@
 // RT glass and water, ray tracing pipeline backend.
 #include "rt_backend_pipeline.glsl"
 
-void main() { rtTransMain(ivec2(gl_LaunchIDEXT.xy)); }
+void main() { rtTransMain(ivec2(gl_LaunchIDEXT.xy) + ivec2(F.rtRect.xy)); }

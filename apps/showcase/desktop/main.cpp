@@ -197,7 +197,7 @@ int runHeadless(const Options& o) {
     // --bench N: warm up, then N more frames; GPU timestamps from the renderer.
     const int warmup = 30;
     const int frames = o.bench > 0 ? warmup + o.bench : o.frames;
-    std::vector<float> gpuMs, rtMs;
+    std::vector<float> gpuMs, rtMs, asMs, shMs, trMs;
     auto t0 = std::chrono::steady_clock::now();
     for (int view = 0; view < views; ++view) {
     if (sheet) {
@@ -228,6 +228,9 @@ int runHeadless(const Options& o) {
         if (o.bench > 0 && f >= warmup + Renderer::kFramesInFlight) {  // stats lag one slot cycle
             gpuMs.push_back(app.stats().gpuMs);
             rtMs.push_back(app.stats().rtMs);
+            asMs.push_back(app.stats().rtAsMs);
+            shMs.push_back(app.stats().rtShadowMs);
+            trMs.push_back(app.stats().rtTransMs);
         }
         if (f == frames - 1) {  // last frame of this view
             fullBarrier(cmd);
@@ -255,6 +258,9 @@ int runHeadless(const Options& o) {
     if (o.bench > 0)
         logf("BENCH %s %ux%u, %zu frames: GPU total mean %.3f ms median %.3f ms; RT mean %.3f ms median %.3f ms; backend %s",
              ctx.deviceName.c_str(), pw, ph, gpuMs.size(), mean(gpuMs), median(gpuMs), mean(rtMs), median(rtMs), app.rtBackendName());
+    if (o.bench > 0)
+        logf("BENCH RT parts (median): AS build %.3f ms, shadow pass %.3f ms, glass/water pass %.3f ms", median(asMs), median(shMs),
+             median(trMs));
     vmaInvalidateAllocation(ctx.allocator, readback.alloc, 0, VK_WHOLE_SIZE);
     std::vector<unsigned char> px(size_t(pw) * ph * 4);
     std::memcpy(px.data(), readback.mapped, px.size());

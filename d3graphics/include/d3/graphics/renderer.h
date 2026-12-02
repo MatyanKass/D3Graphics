@@ -88,6 +88,7 @@ struct FrameStats {
     // GPU time of a recent frame (timestamp queries; 0 when unsupported), ms
     float gpuMs = 0;
     float rtMs = 0;               // part of gpuMs spent in RT work (AS builds + RT passes)
+    float rtAsMs = 0, rtShadowMs = 0, rtTransMs = 0;  // its parts: AS builds, shadow pass, glass/water pass
     bool rtActive = false;        // RT was used in the frame being recorded
 };
 
@@ -262,6 +263,7 @@ private:
     std::vector<VkAccelerationStructureKHR> blas_;
     std::vector<VkDeviceAddress> blasAddr_;
     std::vector<int> drawBlas_;        // per draw: BLAS index, -1 = not ray traced
+    std::vector<std::pair<vec3, vec3>> rtBounds_;  // per draw: local bounds if transmissive (else empty)
     Accel waterBlas_, tlas_;
     Buffer rtScratch_;                 // water BLAS and TLAS build scratch
     VkDeviceAddress waterScratchAddr_ = 0, tlasScratchAddr_ = 0;

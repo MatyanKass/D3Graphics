@@ -64,6 +64,7 @@ struct FrameUBO {
     vec4 reflPlane;
     vec4 bloom;
     vec4 rt;  // x RT shadow mask on, y dispersion mode, z max interfaces, w water instance (-1 none)
+    vec4 rtRect;  // RT glass/water pass: first pixel xy, size zw
 };
 
 // Matches `DrawInfo` in shaders/rt_core.glsl (std430).
@@ -1313,7 +1314,43 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     rtActiveBackend_ = rtBackend;
     stats_.rtActive = rtOn;
 
+    // Screen box of everything transmissive (the RT glass/water pass covers only that).
+    uint32_t rtX0 = 0, rtY0 = 0, rtX1 = 0, rtY1 = 0;
+    if (rtOn) {
+        const mat4 vpJ = proj * view;
+        float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+        bool full = false;
+        auto addBox = [&](const mat4& m, vec3 mn, vec3 mx) {
+            if (mx.x < mn.x) return;
+            for (int k = 0; k < 8; ++k) {
+                vec3 p((k & 1) ? mx.x : mn.x, (k & 2) ? mx.y : mn.y, (k & 4) ? mx.z : mn.z);
+                vec4 c = vpJ * (m * vec4(p, 1.0f));
+                if (c.w <= 1e-3f) { full = true; return; }
+                float sx = (c.x / c.w * 0.5f + 0.5f) * float(renderW_), sy = (c.y / c.w * 0.5f + 0.5f) * float(renderH_);
+                x0 = std::fmin(x0, sx); x1 = std::fmax(x1, sx);
+                y0 = std::fmin(y0, sy); y1 = std::fmax(y1, sy);
+            }
+        };
+        for (size_t i = 0; i < scene_->draws.size() && i < rtBounds_.size(); ++i)
+            addBox(scene_->draws[i].model, rtBounds_[i].first, rtBounds_[i].second);
+        if (hasWaterBody && waterBlas_.as) {
+            const WaterBody& wb = scene_->waters[0];
+            float hmax = 0.0f;
+            for (float h : waterDepth_) hmax = std::fmax(hmax, h);
+            addBox(wb.placement, vec3(-wb.sizeX * 0.5f, 0.0f, -wb.sizeZ * 0.5f), vec3(wb.sizeX * 0.5f, hmax + 0.01f, wb.sizeZ * 0.5f));
+        }
+        if (full) { x0 = 0; y0 = 0; x1 = float(renderW_); y1 = float(renderH_); }
+        rtX0 = uint32_t(clampf(std::floor(x0) - 2.0f, 0.0f, float(renderW_)));
+        rtY0 = uint32_t(clampf(std::floor(y0) - 2.0f, 0.0f, float(renderH_)));
+        rtX1 = uint32_t(clampf(std::ceil(x1) + 2.0f, 0.0f, float(renderW_)));
+        rtY1 = uint32_t(clampf(std::ceil(y1) + 2.0f, 0.0f, float(renderH_)));
+        if (rtX1 < rtX0) rtX1 = rtX0;
+        if (rtY1 < rtY0) rtY1 = rtY0;
+    }
+    const bool rtTransOn = rtOn && rtX1 > rtX0 && rtY1 > rtY0;
+
     FrameUBO u{};
+    u.rtRect = vec4(float(rtX0), float(rtY0), float(rtX1 - rtX0), float(rtY1 - rtY0));
     u.rt = rtOn ? vec4(rtShadowOn ? 1.0f : 0.0f, float(std::clamp(s.rtDispersion, 0, 2)), float(std::clamp(s.rtMaxBounces, 1, 32)),
                        hasWaterBody ? float(scene_->draws.size()) : -1.0f)
                 : vec4(0.0f, 0.0f, 0.0f, -1.0f);
@@ -1494,7 +1531,10 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         };
         if ((ok & 3u) == 3u) {
             stats_.gpuMs = span(kTsFrameBegin, kTsFrameEnd);
-            stats_.rtMs = span(kTsAsBegin, kTsAsEnd) + span(kTsShadowBegin, kTsShadowEnd) + span(kTsTransBegin, kTsTransEnd);
+            stats_.rtAsMs = span(kTsAsBegin, kTsAsEnd);
+            stats_.rtShadowMs = span(kTsShadowBegin, kTsShadowEnd);
+            stats_.rtTransMs = span(kTsTransBegin, kTsTransEnd);
+            stats_.rtMs = stats_.rtAsMs + stats_.rtShadowMs + stats_.rtTransMs;
         }
         vkCmdResetQueryPool(cmd, queryPool_, frameSlot * kTsCount, kTsCount);
         queryWritten_[frameSlot] = 0;
@@ -1562,12 +1602,14 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         if (rtBackend == 1) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, which ? rtTransComp_ : rtShadowComp_);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rtPipeLayout_, 0, 2, sets, 0, nullptr);
-            vkCmdDispatch(cmd, (renderW_ + 7) / 8, (renderH_ + 7) / 8, 1);
+            uint32_t w = which ? rtX1 - rtX0 : renderW_, h = which ? rtY1 - rtY0 : renderH_;
+            vkCmdDispatch(cmd, (w + 7) / 8, (h + 7) / 8, 1);
         } else {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, which ? rtTransPipe_ : rtShadowPipe_);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, rtPipeLayout_, 0, 2, sets, 0, nullptr);
             const VkStridedDeviceAddressRegionKHR* r = sbtRegion_[which];
-            ctx_->rtfn.cmdTraceRays(cmd, &r[0], &r[1], &r[2], &r[3], renderW_, renderH_, 1);
+            uint32_t w = which ? rtX1 - rtX0 : renderW_, h = which ? rtY1 - rtY0 : renderH_;
+            ctx_->rtfn.cmdTraceRays(cmd, &r[0], &r[1], &r[2], &r[3], w, h, 1);
         }
     };
     // Previous resolved frame for SSR: TAA wrote taa_[taaCur_ ^ 1] last frame.
@@ -1752,7 +1794,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         if (!rtOn) drawMeshes(glassPipe_, DrawKind::Glass, false);  // RT draws glass below
         vkCmdEndRenderPass(cmd);
     }
-    if (hasWater || rtOn) {
+    if (hasWater || rtTransOn) {
         // The water refracts what is behind it: copy the lit scene, then draw the water
         // and the container's outer shell on top. With RT the copy is what the ray traced
         // glass and water reuse where a path ends on a visible opaque surface.
@@ -1765,7 +1807,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         imageBarrier(cmd, hdr_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         imageBarrier(cmd, sceneColor_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
-    if (rtOn) {
+    if (rtTransOn) {
         // Ray traced glass and water written straight into the HDR target.
         ts(kTsTransBegin);
         imageBarrier(cmd, hdr_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
@@ -1986,6 +2028,20 @@ void Renderer::createRt() {
         }
         drawBlas_[i] = it->second;
         ++instances;
+    }
+    // Local bounds of the transmissive draws: the glass/water pass only covers their
+    // screen box.
+    rtBounds_.assign(sc.draws.size(), {vec3(0.0f), vec3(-1.0f)});
+    for (size_t i = 0; i < sc.draws.size(); ++i) {
+        const DrawItem& d = sc.draws[i];
+        if (d.kind == DrawKind::Opaque || drawBlas_[i] < 0) continue;
+        vec3 mn(1e30f), mx(-1e30f);
+        for (uint32_t k = 0; k < d.indexCount; ++k) {
+            const Vertex& v = sc.vertices[size_t(d.vertexOffset) + sc.indices[d.firstIndex + k]];
+            mn = vmin(mn, vec3(v.px, v.py, v.pz));
+            mx = vmax(mx, vec3(v.px, v.py, v.pz));
+        }
+        rtBounds_[i] = {mn, mx};
     }
     const size_t n = ins.size();
     const VkDeviceAddress vAddr = ctx_->bufferAddress(vbo_), iAddr = ctx_->bufferAddress(ibo_);
