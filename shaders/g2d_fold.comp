@@ -1,0 +1,19 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// d3graphics2d: adds one batch of fixed-point light into the float running sum and
+// clears the fixed-point buffer (keeps the uint32 atomics far from overflow).
+#include "g2d_common.glsl"
+
+layout(local_size_x = 256) in;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(pc.acc_size.x * pc.acc_size.y)) return;
+    uvec3 q = uvec3(accU[i * 3u], accU[i * 3u + 1u], accU[i * 3u + 2u]);
+    if (q.x != 0u || q.y != 0u || q.z != 0u) {
+        accF[i] += vec4(vec3(q) / pc.fp_scale, 0.0);
+        accU[i * 3u] = 0u;
+        accU[i * 3u + 1u] = 0u;
+        accU[i * 3u + 2u] = 0u;
+    }
+}

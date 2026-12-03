@@ -1,0 +1,255 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// d3graphics2d: one thread per light ray. Emits, bounces (mirror/glass/diffuse), and
+// rasterises every path segment into the fixed-point accumulator (light in the haze),
+// plus the rounded bevel of opaque shapes at each hit ("looks 3D").
+// Mirrors optics.cpp: emit_ray, trace_path, raster_segment, render_reference.
+#include "g2d_common.glsl"
+
+layout(local_size_x = 64) in;
+
+const uint R2A = 3242174889u, R2B = 2447445413u;
+
+uint g_ray;  // ray index of this thread (rounding noise depends on it, not on timing)
+uint g_dep = 0u;
+
+void add_px(int x, int y, vec3 v) {
+    bool ok = x >= 0 && y >= 0 && x < pc.acc_size.x && y < pc.acc_size.y;
+    uint base = ok ? uint(y * pc.acc_size.x + x) * 3u : 0xFFFFFFFFu;
+    // Unbiased stochastic rounding to fixed point per ray (plain rounding loses dim deposits).
+    float u = u01(hash_u32(g_ray * 0x9E3779B1u + (g_dep++)));
+    uvec3 q = ok ? uvec3(max(v, vec3(0.0)) * pc.fp_scale + u) : uvec3(0u);
+    if (!ok) return;
+    if (q.x != 0u) atomicAdd(accU[base], q.x);
+    if (q.y != 0u) atomicAdd(accU[base + 1u], q.y);
+    if (q.z != 0u) atomicAdd(accU[base + 2u], q.z);
+}
+void add_px_axis(bool xmajor, int c, int r, vec3 v) {
+    if (xmajor) add_px(c, r, v);
+    else add_px(r, c, v);
+}
+
+bool clip_seg(inout vec2 a, inout vec2 b, float W, float H) {
+    float t0 = 0.0, t1 = 1.0;
+    vec2 d = b - a;
+    float p[4] = float[4](-d.x, d.x, -d.y, d.y);
+    float q[4] = float[4](a.x, W - a.x, a.y, H - a.y);
+    for (int i = 0; i < 4; ++i) {
+        if (p[i] == 0.0) {
+            if (q[i] < 0.0) return false;
+            continue;
+        }
+        float r = q[i] / p[i];
+        if (p[i] < 0.0) t0 = max(t0, r);
+        else t1 = min(t1, r);
+        if (t0 > t1) return false;
+    }
+    vec2 a2 = a + d * t0, b2 = a + d * t1;
+    a = a2;
+    b = b2;
+    return true;
+}
+
+void raster_segment(vec2 a, vec2 b, vec3 w) {
+    if (!clip_seg(a, b, float(pc.acc_size.x), float(pc.acc_size.y))) return;
+    vec2 d = b - a;
+    bool xmajor = abs(d.x) >= abs(d.y);
+    if (!xmajor) {
+        a = a.yx;
+        b = b.yx;
+        d = d.yx;
+    }
+    if (a.x > b.x) {
+        vec2 t = a;
+        a = b;
+        b = t;
+        d = -d;
+    }
+    if (d.x < 1e-6) return;
+    float slope = d.y / d.x, sec = sqrt(1.0 + slope * slope);
+    int lim = xmajor ? pc.acc_size.x : pc.acc_size.y;
+    int c0 = max(int(floor(a.x)), 0), c1 = min(int(floor(b.x)), lim - 1);
+    bool wu = (pc.flags & 1u) != 0u;
+    for (int c = c0; c <= c1; ++c) {
+        float lo = max(float(c), a.x), hi = min(float(c + 1), b.x);
+        float ov = hi - lo;
+        if (ov <= 0.0) continue;
+        float y = a.y + (0.5 * (lo + hi) - a.x) * slope;
+        vec3 v = w * (ov * sec);
+        if (wu) {
+            float yy = y - 0.5, r0 = floor(yy), f = yy - r0;
+            add_px_axis(xmajor, c, int(r0), v * (1.0 - f));
+            add_px_axis(xmajor, c, int(r0) + 1, v * f);
+        } else {
+            add_px_axis(xmajor, c, int(floor(y)), v);
+        }
+    }
+}
+
+vec2 to_px(vec2 p) { return vec2((p.x - pc.view_lt.x) * pc.ka, (pc.view_lt.y - p.y) * pc.ka); }
+
+// Lights the rounded rim of the shape inward from a hit (optics.cpp: render_reference).
+void deposit_bevel(vec2 p, vec2 nf, vec2 d, int shape, int kind, vec3 deposit) {
+    Shape sh = shapes[shape];
+    if (sh.meta.x == 2) return;  // thin segments have no rim
+    float bevel = sh.geo.x, height = sh.geo.y;
+    int steps = bevel * pc.ka >= 1.0 ? min(int(ceil(bevel * pc.ka)), 64) : 2;
+    vec2 pp = to_px(p);
+    vec2 inw = vec2(-nf.x, nf.y);
+    for (int j = 0; j < steps; ++j) {
+        float spx = float(j) + 0.5;
+        vec2 q = pp + inw * spx;
+        int x = int(floor(q.x)), y = int(floor(q.y));
+        if (x < 0 || y < 0 || x >= pc.acc_size.x || y >= pc.acc_size.y) break;
+        // Inside test from the mask (output resolution) at this accumulation pixel's centre.
+        int fx = min(int((float(x) + 0.5) * float(pc.div)), pc.out_size.x - 1);
+        int fy = min(int((float(y) + 0.5) * float(pc.div)), pc.out_size.y - 1);
+        vec4 mk = mask[fy * pc.out_size.x + fx];
+        if (int(mk.x) != shape || mk.y < 0.0) {
+            if (j == 0) continue;
+            break;
+        }
+        vec3 v = bevel_response(sh.meta.y, kind, deposit, nf, d, spx / pc.ka, bevel, height);
+        add_px(x, y, v * pc.surface_gain);
+    }
+}
+
+void main() {
+    uint gi = gl_GlobalInvocationID.x;
+    if (gi >= pc.batch_rays) return;
+    // Natural order: neighbouring threads carry neighbouring rays, so their deposits land on
+    // the same pixels (stratified emission order).
+    uint index = pc.first_ray + gi;
+    g_ray = hash_u32(index ^ pc.seed);
+
+    // ---- emit (optics.cpp: emit_ray) ----
+    int li = -1;
+    for (uint i = 0u; i < pc.n_lights; ++i) {
+        uvec4 rg = lights[i].range;
+        if (index >= rg.x && index < rg.x + rg.y) li = int(i);
+    }
+    if (li < 0) return;
+    Light L = lights[li];
+    uint k = index - L.range.x;
+    float u0 = (float(k) + 0.5) / float(L.range.y);
+    uint off = hash3(pc.seed, uint(li), 0x51EDu);
+    float u1 = u01(k * R2A + off);
+    float u2 = u01(k * R2B + hash_u32(off));
+    vec2 dir = L.pos_dir.zw;
+    float base = atan(dir.y, dir.x);
+    int kind = int(L.col_spec.w + 0.5);
+    vec2 o = L.pos_dir.xy;
+    float ang;
+    if (kind == 0) {
+        ang = 2.0 * PI * u0;
+    } else if (kind == 2) {
+        ang = base + L.params.y * (2.0 * u0 - 1.0);
+        o = L.pos_dir.xy + perp2(dir) * (L.params.x * (u1 - 0.5));
+    } else {
+        o = L.pos_dir.xy + perp2(dir) * (L.params.x * (u0 - 0.5));
+        ang = base + L.params.y * (2.0 * u1 - 1.0);
+    }
+    vec2 d = vec2(cos(ang), sin(ang));
+    float lambda = 0.0;
+    vec3 w;
+    if (L.col_rgb.w > 0.5) {
+        lambda = LAMBDA_MIN + (LAMBDA_MAX - LAMBDA_MIN) * u2;
+        w = L.col_spec.rgb * wavelength_rgb_raw(lambda) * planck_relative(lambda, L.params.z);
+    } else {
+        w = L.col_rgb.rgb;
+    }
+    w *= L.params.w;
+
+    // ---- trace (optics.cpp: trace_path) ----
+    int st[4] = int[4](-1, -1, -1, -1);
+    int sn = int(min(L.range.z, 4u));
+    for (int i = 0; i < sn; ++i) st[i] = L.media[i];
+    d = safe_normalize(d);
+    for (uint b = 0u; b <= pc.max_bounces; ++b) {
+        Hit h;
+        bool hit = intersect(o, d, pc.tfar, h);
+        float t = hit ? h.t : pc.tfar;
+        if (pc.haze > 0.0) raster_segment(to_px(o), to_px(o + d * t), w * pc.haze);
+        if (!hit || b == pc.max_bounces) break;
+        vec2 p = o + d * t;
+        Material m = materials[h.material];
+        int mk = int(m.albedo.w + 0.5);
+        vec2 nf = h.inside ? -h.n : h.n;
+        float r0 = u01(hash3(pc.seed ^ 0xA511E9B3u, index, b));
+        vec3 dep = vec3(0.0);
+        int dep_kind = 0;
+        bool stop = false;
+        vec2 din = d;
+        if (mk == 4 || mk == 3) {  // absorber, emissive
+            stop = true;
+        } else if (mk == 0) {      // diffuse
+            dep = w * m.albedo.rgb;
+            dep_kind = 0;
+            float sn_ = 2.0 * r0 - 1.0;
+            float cs = sqrt(max(0.0, 1.0 - sn_ * sn_));
+            d = safe_normalize(nf * cs + perp2(nf) * sn_);
+            w *= m.albedo.rgb;
+            o = p + nf * RAY_EPS;
+        } else if (mk == 1) {      // mirror / metal
+            dep = w * m.albedo.rgb;
+            dep_kind = 1;
+            vec2 nr = safe_normalize(nf + perp2(nf) * (m.emission.w * (2.0 * r0 - 1.0)));
+            vec2 nd = reflect(d, nr);
+            if (dot(nd, nf) <= 1e-4) nd = reflect(d, nf);
+            d = safe_normalize(nd);
+            w *= m.albedo.rgb;
+            o = p + nf * RAY_EPS;
+        } else {                   // glass
+            dep_kind = 2;
+            float cos_i = clamp(-dot(d, nf), 0.0, 1.0);
+            if (prims[h.prim].meta.x == 2) {
+                float F = fresnel_dielectric(cos_i, 1.0, ior_at(h.material, lambda));
+                F = 1.0 - (1.0 - F) * (1.0 - F);
+                dep = w * F;
+                if (r0 < F) {
+                    d = reflect(d, nf);
+                    o = p + nf * RAY_EPS;
+                } else {
+                    w *= m.albedo.rgb;
+                    o = p - nf * RAY_EPS;
+                }
+            } else {
+                bool entering = !h.inside;
+                int idx = -1;
+                for (int i = 0; i < sn; ++i)
+                    if (st[i] == h.material) idx = i;
+                float n1, n2;
+                if (entering) {
+                    n1 = sn > 0 ? ior_at(st[sn - 1], lambda) : 1.0;
+                    n2 = ior_at(h.material, lambda);
+                } else {
+                    n1 = ior_at(h.material, lambda);
+                    int top = -1;
+                    for (int i = 0; i < sn; ++i)
+                        if (i != idx) top = st[i];
+                    n2 = top >= 0 ? ior_at(top, lambda) : 1.0;
+                }
+                float F = fresnel_dielectric(cos_i, n1, n2);
+                if (entering) dep = w * F;
+                vec2 outd;
+                if (r0 < F || !refract2(d, nf, n1 / n2, outd)) {
+                    d = safe_normalize(reflect(d, nf));
+                    o = p + nf * RAY_EPS;
+                } else {
+                    d = outd;
+                    o = p - nf * RAY_EPS;
+                    if (entering) {
+                        if (sn < 4) st[sn++] = h.material;
+                        w *= m.albedo.rgb;
+                    } else if (idx >= 0) {
+                        for (int i = idx; i + 1 < sn; ++i) st[i] = st[i + 1];
+                        --sn;
+                    }
+                }
+            }
+        }
+        if (dep.x > 0.0 || dep.y > 0.0 || dep.z > 0.0) deposit_bevel(p, nf, din, h.shape, dep_kind, dep);
+        if (stop) break;
+        if (max(w.x, max(w.y, w.z)) < 1e-4) break;
+    }
+}

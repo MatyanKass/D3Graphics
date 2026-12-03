@@ -27,7 +27,8 @@ set(D3_SHADER_DIR ${CMAKE_CURRENT_SOURCE_DIR}/shaders)
 set(D3_SPV_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated/spv)
 file(MAKE_DIRECTORY ${D3_SPV_DIR})
 file(GLOB D3_SHADER_INCLUDES ${D3_SHADER_DIR}/*.glsl)
-set(D3_SHADERS mesh.vert shadow.vert fullscreen.vert opaque.frag glass.frag sky.frag skylut.frag post.frag exposure.comp ssao.frag rsm.vert rsm.frag gi.frag taa.frag strand.vert strand.frag lampshadow.vert masked.frag shadowmasked.vert refl.vert refl.frag bloomdown.frag bloomup.frag giblur.frag water.vert water.frag drop.vert drop.frag)
+set(D3_SHADERS mesh.vert shadow.vert fullscreen.vert opaque.frag glass.frag sky.frag skylut.frag post.frag exposure.comp ssao.frag rsm.vert rsm.frag gi.frag taa.frag strand.vert strand.frag lampshadow.vert masked.frag shadowmasked.vert refl.vert refl.frag bloomdown.frag bloomup.frag giblur.frag water.vert water.frag drop.vert drop.frag
+  g2d_trace.comp g2d_fold.comp g2d_mask.comp g2d_resolve.comp)
 set(D3_SPV_HEADERS)
 foreach(SH ${D3_SHADERS})
   string(REPLACE "." "_" VAR ${SH})
@@ -87,12 +88,29 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 # ---- d3graphics2d: 2D light transport (CPU reference + Vulkan compute) ---------------
-add_library(d3graphics2d STATIC d3graphics2d/src/optics.cpp)
-target_include_directories(d3graphics2d PUBLIC d3graphics2d/include PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
-target_link_libraries(d3graphics2d PUBLIC d3core)
+# stb_truetype for text outlines, pinned to one commit of github.com/nothings/stb.
+# Offline: -DFETCHCONTENT_SOURCE_DIR_STB_PINNED=D:/Projects/_deps/stb
+include(FetchContent)
+FetchContent_Declare(stb_pinned
+  URL https://github.com/nothings/stb/archive/6b5799bae8a1fe3792691ef4b72ae26434c3e799.tar.gz)
+FetchContent_GetProperties(stb_pinned)
+if(NOT stb_pinned_POPULATED)
+  FetchContent_Populate(stb_pinned)
+endif()
+add_library(d3graphics2d STATIC d3graphics2d/src/optics.cpp d3graphics2d/src/renderer2d.cpp
+  d3graphics2d/src/text_outline.cpp d3graphics2d/src/demo_scenes.cpp)
+add_dependencies(d3graphics2d d3_shaders)
+target_include_directories(d3graphics2d PUBLIC d3graphics2d/include
+  PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated ${stb_pinned_SOURCE_DIR})
+target_link_libraries(d3graphics2d PUBLIC d3core d3graphics)
 if(MSVC)
   target_compile_options(d3graphics2d PRIVATE /W4 /wd4324)
+  target_compile_definitions(d3graphics2d PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
+
+add_executable(d3_g2d apps/g2d/main.cpp)
+target_include_directories(d3_g2d PRIVATE third_party/stb)
+target_link_libraries(d3_g2d PRIVATE d3graphics2d)
 
 # ---- Showcase -----------------------------------------------------------------
 # Models register themselves through static objects, so the showcase is an OBJECT
@@ -131,4 +149,11 @@ if(D3_BUILD_TESTS AND NOT ANDROID)
   add_executable(test_g2d tests/test_g2d_optics.cpp)
   target_link_libraries(test_g2d PRIVATE d3graphics2d)
   add_test(NAME g2d COMMAND test_g2d)
+  add_executable(test_g2d_gpu tests/test_g2d_gpu.cpp)
+  target_include_directories(test_g2d_gpu PRIVATE third_party/stb)
+  target_link_libraries(test_g2d_gpu PRIVATE d3graphics2d)
+  add_test(NAME g2d_gpu COMMAND test_g2d_gpu)
+  add_executable(test_g2d_text tests/test_g2d_text.cpp)
+  target_link_libraries(test_g2d_text PRIVATE d3graphics2d)
+  add_test(NAME g2d_text COMMAND test_g2d_text)
 endif()

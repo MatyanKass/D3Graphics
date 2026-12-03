@@ -1,0 +1,65 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// d3graphics2d: per output pixel, the topmost shape near it with the signed depth
+// (m, > 0 inside) and the outward normal of the nearest boundary. Cached until the scene
+// or the camera changes. Used for antialiased fills, the "3D" bevel and to stop bevel
+// light at the shape's edge.
+#include "g2d_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= pc.out_size.x || px.y >= pc.out_size.y) return;
+    vec2 p = vec2(pc.view_lt.x + (float(px.x) + 0.5) / pc.k, pc.view_lt.y - (float(px.y) + 0.5) / pc.k);
+    float aa = 1.5 / pc.k;  // keep shapes whose edge is within 1.5 px (antialiasing)
+    vec4 best = vec4(-1.0, 0.0, 0.0, 0.0);
+    for (uint si = 0u; si < pc.n_shapes; ++si) {
+        Shape sh = shapes[si];
+        float pad = max(aa, sh.geo.z);
+        if (p.x < sh.box.x - pad || p.y < sh.box.y - pad || p.x > sh.box.z + pad || p.y > sh.box.w + pad) continue;
+        float sd;
+        vec2 n;
+        if (sh.meta.x == 1) {
+            Prim c = prims[sh.meta.z];
+            vec2 v = p - c.ab.xy;
+            float l = length(v);
+            n = l > 0.0 ? v / l : vec2(0.0, 1.0);
+            sd = c.ab.z - l;
+        } else if (sh.meta.x == 2) {
+            Prim s = prims[sh.meta.z];
+            vec2 e = s.ab.zw - s.ab.xy;
+            float t = clamp(dot(p - s.ab.xy, e) / max(dot(e, e), 1e-12), 0.0, 1.0);
+            vec2 v = p - (s.ab.xy + e * t);
+            float l = length(v);
+            n = l > 0.0 ? v / l : safe_normalize(vec2(e.y, -e.x));
+            sd = 0.5 * sh.geo.z - l;
+        } else {
+            bool in_ = false;
+            float dmin = 1e30;
+            vec2 nn = vec2(0.0, 1.0);
+            for (int i = sh.meta.z; i < sh.meta.z + sh.meta.w; ++i) {
+                vec2 a = prims[i].ab.xy, b = prims[i].ab.zw;
+                if ((a.y > p.y) != (b.y > p.y)) {
+                    float x = a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x);
+                    if (p.x < x) in_ = !in_;
+                }
+                vec2 e = b - a;
+                float t = clamp(dot(p - a, e) / max(dot(e, e), 1e-12), 0.0, 1.0);
+                vec2 q = a + e * t;
+                float dd = length(p - q);
+                if (dd < dmin) {
+                    dmin = dd;
+                    // Outward: from the inside point towards the boundary; fall back to the edge normal.
+                    vec2 en = safe_normalize(vec2(e.y, -e.x));
+                    nn = dd > 1e-7 ? (q - p) / dd : en;
+                }
+            }
+            sd = in_ ? dmin : -dmin;
+            n = in_ ? nn : -nn;
+        }
+        // Later shapes draw on top; a shape's antialiased margin does not hide one we are inside.
+        if (sd > 0.0 || (sd > -aa && best.y <= 0.0)) best = vec4(float(si), sd, n);
+    }
+    mask[px.y * pc.out_size.x + px.x] = best;
+}
