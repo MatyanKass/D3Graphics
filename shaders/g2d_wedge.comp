@@ -30,7 +30,7 @@ layout(local_size_x = 64) in;
 const int MAXS = 32;   // segments per traced path (all branches; glass letters add 2 per crossing)
 const int MAXB = 6;    // pending branches (Fresnel, diffuse fan)
 const int DIFF_K = 4;  // directions of the first diffuse bounce
-const float BRANCH_MIN = 5e-3;  // Fresnel branches weaker than this (relative to the ray) are dropped
+const float BRANCH_MIN = 1e-3;  // Fresnel branches weaker than this (relative to the ray) are dropped
 
 // ---- wedge BVH (without opaque relief edges), in shared memory when it fits ----------
 //
