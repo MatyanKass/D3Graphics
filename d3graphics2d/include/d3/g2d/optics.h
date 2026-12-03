@@ -184,6 +184,13 @@ struct Camera2 {
 
 enum class Quality { Realtime, Offline };
 
+// How the GPU renderer carries light from the lights into the haze (CPU reference: Rays).
+//   Wedge: neighbouring rays of the same topology bound thin beams that are rasterised as
+//          a whole (noise free, a few thousand rays per light; default).
+//   Rays:  every ray's segments rasterised one by one with atomics (the original method;
+//          noisy, slow; kept for comparisons and the CPU-reference tests).
+enum class Method { Wedge, Rays };
+
 struct RenderSettings2 {
     int width = 1280, height = 720;
     int rays_per_frame = 1 << 18;
@@ -196,6 +203,10 @@ struct RenderSettings2 {
     float ambient = 0.03f;      // fill light for shapes (so unlit letters still read)
     float surface_gain = 1.0f;  // brightness of lit surfaces/bevels relative to haze
     float glow = 0.0f;          // soft halo around bright light (blurred light added back); 0 = off
+    Method method = Method::Wedge;
+    // Wedge method (0 = automatic by quality): layers (wavelengths) of spectral lights,
+    // rays per layer before refinement, bisection depth at topology changes.
+    int wedge_layers = 0, wedge_samples = 0, wedge_refine = -1;
 };
 
 // Path of one ray as straight segments with the weight carried along each.

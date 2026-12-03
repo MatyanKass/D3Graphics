@@ -82,6 +82,9 @@ G2D_TEST(gpu_matches_cpu_reference) {
     rs.rays_per_frame = 1 << 16;
     rs.quality = Quality::Offline;
     rs.seed = 42;
+    // The CPU reference is the ray method (the wedge method is checked against the GPU ray
+    // method in test_g2d_wedge.cpp; this scene's diffuse ceiling makes the two differ in noise).
+    rs.method = Method::Rays;
     std::vector<float> cpu = render_reference(s, cam, rs), gpu;
     G2D_CHECK(gpu_render(s, cam, rs, &gpu, nullptr));
     // Ceiling at y = 3..3.5 m -> rows 0..22 at 22.5 px/m (top edge is y = 4).

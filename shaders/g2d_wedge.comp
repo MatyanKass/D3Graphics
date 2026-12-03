@@ -1,0 +1,869 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// d3graphics2d wedge method: light as thin beams between neighbouring rays.
+//
+// A light is cut into layers (one wavelength and one secondary sample each: beam angle,
+// spot emitter offset). In a layer, rays are a 1D family over u in [0, 1] (beam: offset
+// across the emitter, spot/point: angle). Rays are traced deterministically (glass: both
+// Fresnel branches with their weights instead of a random choice); a pair of neighbouring
+// rays (u_k, u_k+1) matches their segments by topology key (the chain of surfaces hit and
+// events). Matched segments bound a wedge: the quad between the
+// two rays carries the light of all rays in between (noise free). Where the topology
+// differs (different edge, a vertex, TIR on one side) the interval is bisected up to
+// pc.refine times; what is still unmatched at the end is drawn as single rays (lines)
+// carrying half the interval each. Segments after a diffuse or rough bounce are incoherent
+// (random direction per ray) and are drawn as lines.
+//
+// Tracing and refinement run in rounds, all rays / intervals of a round in parallel (see
+// below); the order of wedges is fixed (blending in primitive order: the same seed gives
+// the same image bit for bit).
+//
+// Wedge record (4 x vec4, accumulation pixels, y down):
+//   haze : r0 = a0, b0   r1 = a1, b1 (ray A from a0 to a1, ray B from b0 to b1)
+//          r2 = weight at A (per unit length), 0   r3 = weight at B, 0
+//   bevel: r0 = hit A, hit B   r1 = outward normal (world), incoming direction (world)
+//          r2 = deposit at A, 1   r3 = deposit at B, bits(shape * 4 + kind)
+#include "g2d_common.glsl"
+
+layout(local_size_x = 64) in;
+
+const int MAXS = 32;   // segments per traced path (all branches; glass letters add 2 per crossing)
+const int MAXB = 6;    // pending branches (Fresnel, diffuse fan)
+const int DIFF_K = 4;  // directions of the first diffuse bounce
+const float BRANCH_MIN = 5e-3;  // Fresnel branches weaker than this (relative to the ray) are dropped
+
+// ---- wedge BVH (without opaque relief edges), in shared memory when it fits ----------
+//
+// Tracing here is latency bound (few threads, long dependent chains of BVH loads), so the
+// workgroup first copies the small wedge BVH and its edges into shared memory and visits
+// children nearest first.
+const uint SH_NODES = 384u, SH_PRIMS = 768u;
+shared vec4 sh_box[SH_NODES];
+shared ivec2 sh_child[SH_NODES];  // left_or_first, count
+shared vec4 sh_ab[SH_PRIMS];      // prims in wprim_index order
+shared ivec4 sh_meta[SH_PRIMS];   // kind, shape, original prim index
+bool g_shared = false;
+
+void load_shared_bvh() {
+    uint nn = draw_args[12], np = draw_args[13];
+    g_shared = nn <= SH_NODES && np <= SH_PRIMS;
+    if (g_shared) {
+        for (uint i = gl_LocalInvocationID.x; i < nn; i += gl_WorkGroupSize.x) {
+            sh_box[i] = wnodes[i].box;
+            sh_child[i] = wnodes[i].meta.xy;
+        }
+        for (uint i = gl_LocalInvocationID.x; i < np; i += gl_WorkGroupSize.x) {
+            uint pi = wprim_index[i];
+            sh_ab[i] = prims[pi].ab;
+            sh_meta[i] = ivec4(prims[pi].meta.xy, int(pi), 0);
+        }
+    }
+    barrier();
+}
+
+// Entry distance of the ray into box b (1e30: missed or beyond tmax).
+float box_entry(vec4 b, vec2 o, vec2 inv, float tmax) {
+    float tx1 = (b.x - o.x) * inv.x, tx2 = (b.z - o.x) * inv.x;
+    float ty1 = (b.y - o.y) * inv.y, ty2 = (b.w - o.y) * inv.y;
+    float t0 = max(min(tx1, tx2), min(ty1, ty2));
+    float t1 = min(max(tx1, tx2), max(ty1, ty2));
+    bool hit = b.x <= b.z && b.y <= b.w && t1 >= max(t0, 0.0) && t0 < tmax;
+    return hit ? max(t0, 0.0) : 1e30;
+}
+
+// intersect() of g2d_common.glsl on the wedge BVH: the same closest hit.
+bool intersect_w(vec2 o, vec2 d, float tmax, out Hit h) {
+    h.t = tmax;
+    h.n = vec2(0.0, 1.0);
+    h.material = -1;
+    h.shape = -1;
+    h.prim = -1;
+    h.inside = false;
+    vec2 inv = vec2(d.x != 0.0 ? 1.0 / d.x : 1e30, d.y != 0.0 ? 1.0 / d.y : 1e30);
+    float best = tmax;
+    int best_prim = -1;
+    vec2 best_n = vec2(0.0, 1.0);
+    int stack[32];
+    float stack_t[32];
+    int sp = 0;
+    vec4 b0 = g_shared ? sh_box[0] : wnodes[0].box;
+    float t0 = box_entry(b0, o, inv, best);
+    if (t0 < 1e30) {
+        stack[0] = 0;
+        stack_t[0] = t0;
+        sp = 1;
+    }
+    while (sp > 0) {
+        --sp;
+        if (stack_t[sp] >= best) continue;
+        int ni = stack[sp];
+        ivec2 ch = g_shared ? sh_child[ni] : wnodes[ni].meta.xy;
+        if (ch.y > 0) {
+            for (int i = ch.x; i < ch.x + ch.y; ++i) {
+                Prim pr;
+                int pi;
+                if (g_shared) {
+                    pr.ab = sh_ab[i];
+                    pr.meta = ivec4(sh_meta[i].xy, 0, 0);
+                    pi = sh_meta[i].z;
+                } else {
+                    pi = int(wprim_index[i]);
+                    pr = prims[pi];
+                }
+                vec2 n;
+                float t = hit_prim(pr, o, d, n);
+                if (t > 0.0 && t < best) {
+                    best = t;
+                    best_prim = pi;
+                    best_n = n;
+                }
+            }
+        } else if (sp < 30) {
+            int l = ch.x;
+            float tl = box_entry(g_shared ? sh_box[l] : wnodes[l].box, o, inv, best);
+            float tr = box_entry(g_shared ? sh_box[l + 1] : wnodes[l + 1].box, o, inv, best);
+            // Push the farther child first: the nearer one is visited next and shrinks best.
+            if (tl <= tr) {
+                if (tr < 1e30) stack[sp] = l + 1, stack_t[sp++] = tr;
+                if (tl < 1e30) stack[sp] = l, stack_t[sp++] = tl;
+            } else {
+                if (tl < 1e30) stack[sp] = l, stack_t[sp++] = tl;
+                if (tr < 1e30) stack[sp] = l + 1, stack_t[sp++] = tr;
+            }
+        }
+    }
+    if (best_prim < 0) return false;
+    Prim p = prims[best_prim];
+    h.t = best;
+    h.prim = best_prim;
+    h.shape = p.meta.y;
+    h.material = shapes[p.meta.y].meta.y;
+    if (p.meta.x == 2) {
+        if (dot(best_n, d) > 0.0) best_n = -best_n;
+        h.inside = false;
+    } else {
+        h.inside = dot(best_n, d) > 0.0;
+    }
+    h.n = best_n;
+    return true;
+}
+
+// Two traced paths (slot 0: ray A, slot 1: ray B).
+vec4 S_ab[2][MAXS];   // segment start, end (world)
+vec4 S_w[2][MAXS];    // weight rgb (haze per unit length), key bits
+vec4 S_dep[2][MAXS];  // deposit at the end hit rgb, bits(shape * 4 + kind) (or -1)
+vec4 S_nd[2][MAXS];   // outward normal facing the ray, incoming direction (world)
+uint S_flags[2][MAXS];  // 1: incoherent
+int S_n[2];
+
+uint g_written = 0u;  // records of this pair so far
+uint g_base = 0u;
+
+vec2 to_px(vec2 p) { return vec2((p.x - pc.view_lt.x) * pc.ka, (pc.view_lt.y - p.y) * pc.ka); }
+
+void put(vec4 r0, vec4 r1, vec4 r2, vec4 r3) {
+    if ((pc.wedge_mode & 15u) == 1u) {  // emit pass (low bits: mode, high bits: round)
+        uint i = g_base + g_written;
+        if (i < pc.wedge_cap) {
+            wedges[i * 4u] = r0;
+            wedges[i * 4u + 1u] = r1;
+            wedges[i * 4u + 2u] = r2;
+            wedges[i * 4u + 3u] = r3;
+        }
+    }
+    ++g_written;
+}
+
+// Parameter range [s0, s1] of segment p0 -> p1 inside the rectangle grown by m.
+bool clip_range(vec2 p0, vec2 p1, float m, out float s0, out float s1) {
+    s0 = 0.0;
+    s1 = 1.0;
+    vec2 d = p1 - p0;
+    float W = float(pc.acc_size.x), H = float(pc.acc_size.y);
+    float p[4] = float[4](-d.x, d.x, -d.y, d.y);
+    float q[4] = float[4](p0.x + m, W + m - p0.x, p0.y + m, H + m - p0.y);
+    for (int i = 0; i < 4; ++i) {
+        if (p[i] == 0.0) {
+            if (q[i] < 0.0) return false;
+            continue;
+        }
+        float r = q[i] / p[i];
+        if (p[i] < 0.0) s0 = max(s0, r);
+        else s1 = min(s1, r);
+        if (s0 > s1) return false;
+    }
+    return true;
+}
+
+// Haze wedge between ray A (a0 -> a1) and ray B (b0 -> b1), positions in world units.
+void emit_haze(vec2 wa0, vec2 wa1, vec2 wb0, vec2 wb1, vec3 wA, vec3 wB) {
+    if (max(max(wA.x, wA.y), max(max(wA.z, wB.x), max(wB.y, wB.z))) <= 0.0) return;
+    vec2 a0 = to_px(wa0), a1 = to_px(wa1), b0 = to_px(wb0), b1 = to_px(wb1);
+    vec2 m0 = 0.5 * (a0 + b0), m1 = 0.5 * (a1 + b1);
+    // Part of the wedge near the view: the union of where ray A, ray B and the middle ray
+    // are on screen (+ the filter). Escaping rays end ~1e5 px away, far beyond float
+    // precision for the per-pixel inversion, so this also keeps coordinates small.
+    float s0 = 2.0, s1 = -1.0, q0, q1;
+    if (clip_range(a0, a1, 4.0, q0, q1)) s0 = min(s0, q0), s1 = max(s1, q1);
+    if (clip_range(b0, b1, 4.0, q0, q1)) s0 = min(s0, q0), s1 = max(s1, q1);
+    if (clip_range(m0, m1, 4.0, q0, q1)) s0 = min(s0, q0), s1 = max(s1, q1);
+    if (s0 > s1) return;
+    if (s0 > 0.0 || s1 < 1.0) {
+        vec2 na0 = mix(a0, a1, s0), na1 = mix(a0, a1, s1), nb0 = mix(b0, b1, s0), nb1 = mix(b0, b1, s1);
+        a0 = na0, a1 = na1, b0 = nb0, b1 = nb1;
+    }
+    // Rays crossing inside (a focus): split where the wedge pinches (no bow-tie quads).
+    vec2 r = 0.5 * ((a1 - a0) + (b1 - b0));
+    vec2 e0 = b0 - a0, e1 = b1 - a1;
+    float c0 = cross2(r, e0), c1 = cross2(r, e1);
+    if (c0 * c1 < 0.0) {
+        float sx = c0 / (c0 - c1);
+        vec2 xa = mix(a0, a1, sx), xb = mix(b0, b1, sx);
+        put(vec4(a0, b0), vec4(xa, xb), vec4(wA, 0.0), vec4(wB, 0.0));
+        put(vec4(xa, xb), vec4(a1, b1), vec4(wA, 0.0), vec4(wB, 0.0));
+    } else {
+        put(vec4(a0, b0), vec4(a1, b1), vec4(wA, 0.0), vec4(wB, 0.0));
+    }
+}
+
+// Bevel glint strip between the hits of A and B on the same shape.
+void emit_bevel(vec2 pa, vec2 pb, vec4 ndA, vec4 ndB, vec3 dA, vec3 dB, uint meta) {
+    if (max(max(dA.x, dA.y), max(max(dA.z, dB.x), max(dB.y, dB.z))) <= 0.0) return;
+    vec2 qa = to_px(pa), qb = to_px(pb);
+    float m = 70.0;
+    if (max(qa.x, qb.x) < -m || max(qa.y, qb.y) < -m || min(qa.x, qb.x) > float(pc.acc_size.x) + m ||
+        min(qa.y, qb.y) > float(pc.acc_size.y) + m)
+        return;
+    vec2 n = safe_normalize(ndA.xy + ndB.xy), d = safe_normalize(ndA.zw + ndB.zw);
+    put(vec4(qa, qb), vec4(n, d), vec4(dA, 1.0), vec4(dB, uintBitsToFloat(meta)));
+}
+
+// ---- deterministic path tracing of one ray (all Fresnel branches) ---------------------
+
+uint hash2(uint a, uint b) { return hash_u32(a ^ hash_u32(b + 0x9e3779b9u)); }
+
+// Branch stack (per trace).
+vec4 B_od[MAXB];
+vec4 B_w[MAXB];  // weight, bits(chain)
+ivec4 B_st[MAXB];
+ivec2 B_misc[MAXB];  // medium count, bounce
+
+// Beam emitter: rays are spaced evenly across the emitter (x in [-0.5, 0.5]) and weighted by
+// the profile density there, so the light varies linearly inside a wedge (exact for the
+// flat/triangular profile) instead of being spread evenly over the outer wedges.
+// The stratified u of offset x (beam_offset is its inverse CDF), by bisection.
+float beam_u(float x, float soft) {
+    float lo = 0.0, hi = 1.0;
+    for (int i = 0; i < 24; ++i) {
+        float m = 0.5 * (lo + hi);
+        if (beam_offset(m, soft) < x) lo = m;
+        else hi = m;
+    }
+    return 0.5 * (lo + hi);
+}
+float beam_pdf(float x, float soft) {
+    float u = beam_u(x, soft);
+    float tri_d = 0.5 * inversesqrt(max(2.0 * min(u, 1.0 - u), 1e-12));
+    return 1.0 / (1.0 + (tri_d - 1.0) * clamp(soft, 0.0, 1.0));
+}
+
+void trace_ray(int slot, int li, uint layer, float u, float lambda, float sec, vec3 col) {
+    Light L = lights[li];
+    vec2 dir = L.pos_dir.zw;
+    float base = atan(dir.y, dir.x);
+    int kind = int(L.col_spec.w + 0.5);
+    vec2 o = L.pos_dir.xy;
+    float ang;
+    if (kind == 0) {
+        ang = 2.0 * PI * (u + sec / float(L.wedge.z));
+    } else if (kind == 2) {
+        ang = base + L.params.y * (2.0 * u - 1.0);
+        o = L.pos_dir.xy + perp2(dir) * (L.params.x * beam_offset(sec, uintBitsToFloat(L.range.w)));
+    } else {
+        float soft = uintBitsToFloat(L.range.w);
+        o = L.pos_dir.xy + perp2(dir) * (L.params.x * (u - 0.5));
+        col *= beam_pdf(u - 0.5, soft);
+        ang = base + L.params.y * (2.0 * sec - 1.0);
+    }
+    vec2 d = safe_normalize(vec2(cos(ang), sin(ang)));
+    // Diffuse and rough bounces use the same random numbers for every ray of a layer (per
+    // bounce), so neighbours stay coherent and still form wedges; layers differ.
+    uint layer_rng = hash3(pc.seed, uint(li) * 0x10001u + layer, 0xC0E7u);
+
+    const float wref = max(col.r, max(col.g, col.b));
+    int bs = 0;
+    B_od[0] = vec4(o, d);
+    B_w[0] = vec4(col, uintBitsToFloat(hash2(uint(li) + 1u, layer) & ~1u));
+    int sn0 = int(min(L.range.z, 4u));
+    B_st[0] = L.media;
+    B_misc[0] = ivec2(sn0, 0);
+    bs = 1;
+    int ns = 0;
+    while (bs > 0 && ns < MAXS) {
+        --bs;
+        o = B_od[bs].xy;
+        d = B_od[bs].zw;
+        vec3 w = B_w[bs].rgb;
+        uint chain = floatBitsToUint(B_w[bs].w);
+        int st[4] = int[4](B_st[bs].x, B_st[bs].y, B_st[bs].z, B_st[bs].w);
+        int sn = B_misc[bs].x;
+        uint b = uint(B_misc[bs].y) & 0xFFFFu;
+        bool fanned = (B_misc[bs].y & 0x10000) != 0;  // a diffuse fan happened on this path
+        uint incoh = (chain & 1u);
+        vec2 seg_a = o;
+        int crossings = 0;
+        while (ns < MAXS) {
+            Hit h;
+            bool hit = intersect_w(o, d, pc.tfar, h);
+            vec2 p = o + d * (hit ? h.t : pc.tfar);
+            if (hit && shapes[h.shape].geo.w > 0.0) {  // relief: light passes over it
+                bool glass_rel = int(materials[h.material].albedo.w + 0.5) == 2;
+                if (!glass_rel) {
+                    o = p + d * RAY_EPS;
+                    if (++crossings > 64) break;
+                    continue;
+                }
+                // Thin glass relief bends a little: a vertex of the path, keyed by the shape
+                // (not the edge) so a whole letter stays one wedge; the bend is small.
+                uint key = (hash2(chain, uint(h.shape) + 0x40000001u) & ~1u) | incoh;
+                S_ab[slot][ns] = vec4(seg_a, p);
+                S_w[slot][ns] = vec4(w * pc.haze, uintBitsToFloat(key));
+                S_dep[slot][ns] = vec4(0.0, 0.0, 0.0, uintBitsToFloat(0xFFFFFFFFu));
+                S_nd[slot][ns] = vec4(0.0);
+                S_flags[slot][ns] = incoh;
+                ++ns;
+                chain = (hash2(key, 3u) & ~1u) | incoh;
+                float nr = 1.0 + (ior_at(h.material, lambda) - 1.0) * 0.12;
+                vec2 nf = h.inside ? -h.n : h.n, outd;
+                if (refract2(d, nf, h.inside ? nr : 1.0 / nr, outd)) d = outd;
+                o = p + d * RAY_EPS;
+                seg_a = o;
+                if (++crossings > 64) break;
+                continue;
+            }
+            uint key = hash2(chain, hit ? uint(h.prim) + 1u : 0u);
+            key = (key & ~1u) | incoh;
+            S_ab[slot][ns] = vec4(seg_a, p);
+            S_w[slot][ns] = vec4(w * pc.haze, uintBitsToFloat(key));
+            S_dep[slot][ns] = vec4(0.0, 0.0, 0.0, uintBitsToFloat(0xFFFFFFFFu));
+            S_nd[slot][ns] = vec4(0.0);
+            S_flags[slot][ns] = incoh;
+            int cur = ns;
+            ++ns;
+            if (!hit || b >= pc.max_bounces) break;
+            Material m = materials[h.material];
+            int mk = int(m.albedo.w + 0.5);
+            vec2 nf = h.inside ? -h.n : h.n;
+            vec2 din = d;
+            vec3 dep = vec3(0.0);
+            int dep_kind = 0;
+            if (mk == 4 || mk == 3) break;  // absorber, emissive
+            if (mk == 0) {  // diffuse: cosine lobe (sin uniform), stratified, the same for the layer
+                dep = w * m.albedo.rgb;
+                dep_kind = 0;
+                float jit = u01(hash3(layer_rng, b, 0xD1FFu));
+                int K = fanned ? 1 : DIFF_K;  // the first diffuse bounce fans out into K beams
+                vec3 wk = w * m.albedo.rgb / float(K);
+                for (int kk = K - 1; kk >= 0; --kk) {
+                    float s_ = 2.0 * (float(kk) + jit) / float(K) - 1.0;
+                    float cs = sqrt(max(0.0, 1.0 - s_ * s_));
+                    vec2 dk = safe_normalize(nf * cs + perp2(nf) * s_);
+                    uint kc = (hash2(key, 0x100u + uint(kk)) & ~1u) | incoh;
+                    if (kk == 0) {
+                        d = dk;
+                        w = wk;
+                        chain = kc;
+                    } else if (bs < MAXB && max(wk.x, max(wk.y, wk.z)) > BRANCH_MIN * wref) {
+                        B_od[bs] = vec4(p + nf * RAY_EPS, dk);
+                        B_w[bs] = vec4(wk, uintBitsToFloat(kc));
+                        B_st[bs] = ivec4(st[0], st[1], st[2], st[3]);
+                        B_misc[bs] = ivec2(sn, int(b + 1u) | 0x10000);
+                        ++bs;
+                    }
+                }
+                fanned = true;
+                o = p + nf * RAY_EPS;
+            } else if (mk == 1) {  // mirror / metal
+                dep = w * m.albedo.rgb;
+                dep_kind = 1;
+                vec2 nr = nf;
+                if (m.emission.w > 0.0) {  // rough: a perturbed normal, the same for the layer
+                    float r0 = u01(hash3(layer_rng, b, 0x5106u));
+                    nr = safe_normalize(nf + perp2(nf) * (m.emission.w * (2.0 * r0 - 1.0)));
+                }
+                vec2 nd = reflect(d, nr);
+                if (dot(nd, nf) <= 1e-4) nd = reflect(d, nf);
+                d = safe_normalize(nd);
+                w *= m.albedo.rgb;
+                o = p + nf * RAY_EPS;
+                chain = (hash2(key, 1u) & ~1u) | incoh;
+            } else {  // glass: both branches, weighted by Fresnel
+                dep_kind = 2;
+                float cos_i = clamp(-dot(d, nf), 0.0, 1.0);
+                vec3 wr, wt;
+                vec2 dr = safe_normalize(reflect(d, nf)), dt = d;
+                bool can_t;
+                int st_t[4] = st;
+                int sn_t = sn;
+                if (prims[h.prim].meta.x == 2) {
+                    float F = fresnel_dielectric(cos_i, 1.0, ior_at(h.material, lambda));
+                    F = 1.0 - (1.0 - F) * (1.0 - F);
+                    dep = w * F;
+                    wr = w * F;
+                    wt = w * (1.0 - F) * m.albedo.rgb;
+                    can_t = true;
+                } else {
+                    bool entering = !h.inside;
+                    int idx = -1;
+                    for (int i = 0; i < sn; ++i)
+                        if (st[i] == h.material) idx = i;
+                    float n1, n2;
+                    if (entering) {
+                        n1 = sn > 0 ? ior_at(st[sn - 1], lambda) : 1.0;
+                        n2 = ior_at(h.material, lambda);
+                    } else {
+                        n1 = ior_at(h.material, lambda);
+                        int top = -1;
+                        for (int i = 0; i < sn; ++i)
+                            if (i != idx) top = st[i];
+                        n2 = top >= 0 ? ior_at(top, lambda) : 1.0;
+                    }
+                    float F = fresnel_dielectric(cos_i, n1, n2);
+                    if (entering) dep = w * F;
+                    can_t = refract2(d, nf, n1 / n2, dt);
+                    if (!can_t) F = 1.0;
+                    wr = w * F;
+                    wt = w * (1.0 - F);
+                    if (can_t) {
+                        if (entering) {
+                            if (sn_t < 4) st_t[sn_t++] = h.material;
+                            wt *= m.albedo.rgb;
+                        } else if (idx >= 0) {
+                            for (int i = idx; i + 1 < sn_t; ++i) st_t[i] = st_t[i + 1];
+                            --sn_t;
+                        }
+                    }
+                }
+                float mr = max(wr.x, max(wr.y, wr.z)), mt = can_t ? max(wt.x, max(wt.y, wt.z)) : 0.0;
+                uint kr = (hash2(key, 1u) & ~1u) | incoh, kt = (hash2(key, 2u) & ~1u) | incoh;
+                // Continue with the stronger branch, keep the other for later.
+                bool refl_main = mr >= mt;
+                vec3 wo = refl_main ? wt : wr;
+                float mo = refl_main ? mt : mr;
+                if (mo > BRANCH_MIN * wref && bs < MAXB) {
+                    B_od[bs] = refl_main ? vec4(p - nf * RAY_EPS, dt) : vec4(p + nf * RAY_EPS, dr);
+                    B_w[bs] = vec4(wo, uintBitsToFloat(refl_main ? kt : kr));
+                    B_st[bs] = refl_main ? ivec4(st_t[0], st_t[1], st_t[2], st_t[3]) : ivec4(st[0], st[1], st[2], st[3]);
+                    B_misc[bs] = ivec2(refl_main ? sn_t : sn, (int(b) + 1) | (fanned ? 0x10000 : 0));
+                    ++bs;
+                }
+                if (refl_main) {
+                    d = dr;
+                    w = wr;
+                    o = p + nf * RAY_EPS;
+                    chain = kr;
+                } else {
+                    d = dt;
+                    w = wt;
+                    o = p - nf * RAY_EPS;
+                    chain = kt;
+                    st = st_t;
+                    sn = sn_t;
+                }
+            }
+            if (shapes[h.shape].meta.x != 2 && (dep.x > 0.0 || dep.y > 0.0 || dep.z > 0.0)) {
+                S_dep[slot][cur] = vec4(dep, uintBitsToFloat(uint(h.shape) * 4u + uint(dep_kind)));
+                S_nd[slot][cur] = vec4(nf, din);
+            }
+            if (max(w.x, max(w.y, w.z)) < 1e-4 * wref) break;
+            seg_a = o;
+            ++b;
+        }
+    }
+    S_n[slot] = ns;
+}
+
+// ---- rays, intervals, refinement rounds --------------------------------------------------
+//
+// Every ray is traced once, by its own thread (wedge_mode 2), into a pool of paths. A round
+// then processes all open intervals (neighbouring ray pairs) in parallel, reading the two
+// paths from the pool: wedge_mode 0 counts (wedges, children) per interval,
+// g2d_scan.comp turns them into offsets, wedge_mode 1 writes the wedges and, for an
+// interval that needs refinement, two children plus a request for the midpoint ray, which
+// the next round traces first. Round 0 starts from the base rays and pairs of every light.
+// Everything happens in a fixed order: the same seed gives the same image bit for bit.
+//
+// State (draw_args, uints): [0..3] draw command, [4] wedges wanted, [5..7] diagnostics,
+// [8] wedges of earlier rounds, [9] intervals this round, [10] interval list capacity,
+// [11] intervals of the next round, [12] / [13] wedge BVH nodes / edges, [14] rays so far,
+// [15] id of the first ray requested by this round, [16] path pool cursor (segments),
+// [17] path pool capacity, [18] ray table capacity, [19] segments wanted (pool overflow),
+// [32 + 8 r] interval dispatch of round r, [36 + 8 r] trace dispatch of round r.
+//
+// Interval record (IV_WORDS uints): pair, bits(ua), bits(ub), depth, ray A, ray B, key
+// count, keys (what ancestors already drew for their whole interval; children skip them).
+// Path pool: ray_tab[id] = (first segment, segment count; ~0u: not traced), 3 x uvec4 per
+// segment (see pack_seg).
+
+const int IV_KEYS = MAXS;  // every segment of a path can be inherited
+const uint IV_WORDS = 40u;
+uint IKEY[IV_KEYS];
+int IKEYN = 0;
+bool inherited(uint key) {
+    for (int i = 0; i < IKEYN; ++i)
+        if (IKEY[i] == key) return true;
+    return false;
+}
+
+// Segment i of slot -> 3 x uvec4: start/end, weight + key, deposit (half) + bevel meta +
+// normal and incoming direction (snorm16).
+void pack_seg(uint at, int slot, int i) {
+    segpool[at] = floatBitsToUint(S_ab[slot][i]);
+    segpool[at + 1u] = floatBitsToUint(S_w[slot][i]);
+    uint meta = floatBitsToUint(S_dep[slot][i].w);
+    uint m16 = meta == 0xFFFFFFFFu ? 0xFFFFu : min(meta, 0xFFFEu);
+    vec3 dep = S_dep[slot][i].rgb;
+    segpool[at + 2u] = uvec4(packHalf2x16(dep.rg), (packHalf2x16(vec2(dep.b, 0.0)) & 0xFFFFu) | (m16 << 16),
+                             packSnorm2x16(S_nd[slot][i].xy), packSnorm2x16(S_nd[slot][i].zw));
+}
+uint g_pool[2];  // first pool segment of the loaded rays
+// Loads ray `id` into slot (start/end, weight, key); false when it was not traced (pool full).
+bool load_ray(uint id, int slot) {
+    if (id >= draw_args[18]) return false;
+    uvec2 t = ray_tab[id];
+    if (t.y == 0xFFFFFFFFu) return false;
+    int n = int(min(t.y, uint(MAXS)));
+    for (int i = 0; i < n; ++i) {
+        uint at = (t.x + uint(i)) * 3u;
+        S_ab[slot][i] = uintBitsToFloat(segpool[at]);
+        S_w[slot][i] = uintBitsToFloat(segpool[at + 1u]);
+        S_flags[slot][i] = floatBitsToUint(S_w[slot][i].w) & 1u;
+    }
+    S_n[slot] = n;
+    g_pool[slot] = t.x;
+    return true;
+}
+// Deposit (rgb, bits(meta)) and normal / incoming direction of a loaded segment, read from
+// the pool only when a bevel is drawn.
+vec4 seg_dep(int slot, int i) {
+    uvec4 q = segpool[(g_pool[slot] + uint(i)) * 3u + 2u];
+    uint m16 = q.y >> 16;
+    return vec4(unpackHalf2x16(q.x), unpackHalf2x16(q.y & 0xFFFFu).x, uintBitsToFloat(m16 == 0xFFFFu ? 0xFFFFFFFFu : m16));
+}
+uint seg_meta(int slot, int i) {
+    uint m16 = segpool[(g_pool[slot] + uint(i)) * 3u + 2u].y >> 16;
+    return m16 == 0xFFFFu ? 0xFFFFFFFFu : m16;
+}
+vec4 seg_nd(int slot, int i) {
+    uvec4 q = segpool[(g_pool[slot] + uint(i)) * 3u + 2u];
+    return vec4(unpackSnorm2x16(q.z), unpackSnorm2x16(q.w));
+}
+
+// Light index of pair p (-1: none).
+int light_of_pair(uint p) {
+    int li = -1;
+    for (uint i = 0u; i < pc.n_lights; ++i) {
+        uvec4 wg = lights[i].wedge;
+        if (p >= wg.x && p < wg.x + wg.y * wg.w) li = int(i);
+    }
+    return li;
+}
+// Base rays: per light layers x samples, in light order. First base ray of light li.
+uint first_ray_of(int li) {
+    uint r = 0u;
+    for (int i = 0; i < li; ++i) r += lights[i].wedge.y * lights[i].wedge.z;
+    return r;
+}
+float u_of(Light L, uint k) {
+    int kind = int(L.col_spec.w + 0.5);
+    return kind == 0 ? float(k) / float(L.wedge.z) : float(k) / float(max(L.wedge.z, 2u) - 1u);
+}
+
+// Wavelength, secondary sample and light per unit of u of a layer.
+void layer_setup(int li, uint layer, out float lambda, out float sec, out vec3 col) {
+    Light L = lights[li];
+    uint ls = hash3(pc.seed, uint(li), 0x1A7E5u);
+    lambda = 0.0;
+    if (L.col_rgb.w > 0.5 && L.col_rgb.w < 1.5) {  // jittered strata of the spectrum (2: average colour)
+        lambda = LAMBDA_MIN + (LAMBDA_MAX - LAMBDA_MIN) * (float(layer) + u01(hash2(ls, layer))) / float(L.wedge.y);
+        col = L.col_spec.rgb * wavelength_rgb_raw(lambda) * planck_relative(lambda, L.params.z);
+    } else {
+        col = L.col_rgb.rgb;
+    }
+    sec = fract(float(layer) * 0.61803398875 + u01(hash_u32(ls)));  // golden ratio sequence
+    // The light's share of the frame's rays (ray units), per unit of u.
+    col *= L.params.w * float(L.range.y) / float(L.wedge.y) * (1024.0 / float(pc.total_rays));
+}
+
+// wedge_mode 2: trace ray requests of this round (round 0: all base rays) into the pool.
+void trace_pass(uint round_) {
+    uint t = gl_GlobalInvocationID.x;
+    uint id, p;
+    float u;
+    int li;
+    uint layer;
+    if (round_ == 0u) {
+        id = t;
+        li = -1;
+        uint first = 0u;
+        for (uint i = 0u; i < pc.n_lights; ++i) {
+            uint n = lights[i].wedge.y * lights[i].wedge.z;
+            if (id >= first && id < first + n) li = int(i);
+            first += n;
+        }
+        if (li < 0) return;
+        uint local = id - first_ray_of(li);
+        layer = local / lights[li].wedge.z;
+        u = u_of(lights[li], local % lights[li].wedge.z);
+    } else {
+        if (t >= draw_args[9] / 2u) return;
+        id = draw_args[15] + t;
+        uvec2 rq = ray_req[t];
+        p = rq.x;
+        u = uintBitsToFloat(rq.y);
+        li = light_of_pair(p);
+        if (li < 0) return;
+        layer = (p - lights[li].wedge.x) / lights[li].wedge.w;
+    }
+    if (id >= draw_args[18]) return;
+    float lambda, sec;
+    vec3 col;
+    layer_setup(li, layer, lambda, sec, col);
+    trace_ray(0, li, layer, u, lambda, sec, col);
+    atomicAdd(draw_args[5], 1u);  // diagnostics: rays traced
+    if (S_n[0] >= MAXS) atomicAdd(draw_args[7], 1u);
+    uint n = uint(S_n[0]);
+    uint at = atomicAdd(draw_args[16], n);  // where in the pool does not matter (only order of wedges does)
+    if (at + n > draw_args[17]) {
+        atomicMax(draw_args[19], at + n);
+        ray_tab[id] = uvec2(0u, 0xFFFFFFFFu);
+        return;
+    }
+    for (uint i = 0u; i < n; ++i) pack_seg((at + i) * 3u, 0, int(i));
+    ray_tab[id] = uvec2(at, n);
+}
+
+void main() {
+    const uint round_ = pc.wedge_mode >> 4u, mode = pc.wedge_mode & 15u;
+    load_shared_bvh();  // all invocations (barrier) before any returns
+    if (mode == 2u) {
+        trace_pass(round_);
+        return;
+    }
+    uint iv = gl_GlobalInvocationID.x;
+    uint n_cur = round_ == 0u ? pc.n_pairs : draw_args[9];
+    if (iv >= n_cur) return;
+    const uint cap = draw_args[10];
+    const uint cur_base = (round_ & 1u) * cap, next_base = ((round_ + 1u) & 1u) * cap;
+
+    // The interval.
+    uint p, depth, ra, rb;
+    float ua, ub;
+    IKEYN = 0;
+    int li;
+    if (round_ == 0u) {
+        p = iv;
+        depth = 0u;
+        li = light_of_pair(p);
+        if (li < 0) {
+            if (mode == 0u) pair_count[iv * 2u] = pair_count[iv * 2u + 1u] = 0u;
+            return;
+        }
+        Light L = lights[li];
+        uint local = p - L.wedge.x;
+        uint layer = local / L.wedge.w, k = local % L.wedge.w;
+        uint k1 = k + 1u == L.wedge.z ? 0u : k + 1u;  // point lights wrap around
+        uint fr = first_ray_of(li) + layer * L.wedge.z;
+        ra = fr + k;
+        rb = fr + k1;
+        ua = u_of(L, k);
+        ub = u_of(L, k + 1u);
+    } else {
+        uint b = (cur_base + iv) * IV_WORDS;
+        p = intervals[b];
+        ua = uintBitsToFloat(intervals[b + 1u]);
+        ub = uintBitsToFloat(intervals[b + 2u]);
+        depth = intervals[b + 3u];
+        ra = intervals[b + 4u];
+        rb = intervals[b + 5u];
+        IKEYN = int(min(intervals[b + 6u], uint(IV_KEYS)));
+        for (int i = 0; i < IKEYN; ++i) IKEY[i] = intervals[b + 7u + uint(i)];
+        li = light_of_pair(p);
+    }
+    if (mode == 1u) g_base = draw_args[8] + pair_count[iv * 2u];  // wedges before this round + offset
+    if (li < 0 || !load_ray(ra, 0) || !load_ray(rb, 1)) {  // pool full: this interval is lost
+        if (mode == 0u) pair_count[iv * 2u] = pair_count[iv * 2u + 1u] = 0u;
+        return;
+    }
+
+    // pc.refine: bits 0-7 depth for topology changes (a binary search: only the half with the
+    // change goes deeper), 8-15 depth for spreading beams (a full subdivision while
+    // neighbours end more than bits 16-31 pixels apart, so curved mirrors stay smooth).
+    const int depth_topo = int(pc.refine & 0xFFu), depth_geo = int((pc.refine >> 8u) & 0xFFu);
+    const float thr = float(pc.refine >> 16u);
+    float span = ub - ua;
+    if (int(lights[li].col_spec.w + 0.5) == 1) {
+        // Beam: the wedge's light varies linearly between the profile densities at its rays;
+        // scale it so it carries exactly the emitter's share between them (the CDF
+        // difference), not the trapezoid estimate (which misses the peak of a soft profile).
+        float soft = uintBitsToFloat(lights[li].range.w);
+        float pa = beam_pdf(ua - 0.5, soft), pb = beam_pdf(ub - 0.5, soft);
+        float trap = 0.5 * (pa + pb) * span;
+        float exact = beam_u(ub - 0.5, soft) - beam_u(ua - 0.5, soft);
+        if (trap > 1e-12) span *= exact / trap;
+    }
+
+    // Segments whose keys ancestors already drew (bit i: segment i), computed once.
+    uint inh[2] = uint[2](0u, 0u);
+    if (IKEYN > 0)
+        for (int sl = 0; sl < 2; ++sl)
+            for (int i = 0; i < S_n[sl]; ++i)
+                if (inherited(floatBitsToUint(S_w[sl][i].w))) inh[sl] |= 1u << i;
+    // Match coherent segments by key.
+    uint matchedA = 0u, matchedB = 0u;
+    int partner[MAXS];
+    for (int i = 0; i < S_n[0]; ++i) {
+        partner[i] = -1;
+        if (S_flags[0][i] != 0u) continue;
+        uint ka = floatBitsToUint(S_w[0][i].w);
+        // Neighbours usually have the same segment at the same index (same branch order).
+        if (i < S_n[1] && S_flags[1][i] == 0u && (matchedB & (1u << i)) == 0u && floatBitsToUint(S_w[1][i].w) == ka) {
+            partner[i] = i;
+            matchedA |= 1u << i;
+            matchedB |= 1u << i;
+            continue;
+        }
+        for (int j = 0; j < S_n[1]; ++j)
+            if (S_flags[1][j] == 0u && (matchedB & (1u << j)) == 0u && floatBitsToUint(S_w[1][j].w) == ka) {
+                partner[i] = j;
+                matchedA |= 1u << i;
+                matchedB |= 1u << j;
+                break;
+            }
+    }
+    // Unmatched light relative to the ray's own: faint branches (a few % Fresnel) need a
+    // shallower search for the same error (the leftover lines carry f x the interval).
+    bool clean = true;
+    float f = 0.0;
+    for (int sl = 0; sl < 2; ++sl) {
+        uint mm = sl == 0 ? matchedA : matchedB;
+        float ref = S_n[sl] > 0 ? max(S_w[sl][0].r, max(S_w[sl][0].g, S_w[sl][0].b)) : 0.0;
+        for (int i = 0; i < S_n[sl]; ++i)
+            if (S_flags[sl][i] == 0u && ((mm | inh[sl]) & (1u << i)) == 0u) {
+                clean = false;
+                vec3 w = S_w[sl][i].rgb;
+                f = max(f, max(w.r, max(w.g, w.b)) / max(ref, 1e-30));
+            }
+    }
+    int topo_here = depth_topo + int(floor(log2(clamp(f, 1e-6, 1.0))));
+    // Where the rays part (the first unmatched segment of A against the unmatched segment of
+    // B that starts nearest to it): once they are within half a pixel there, single rays are
+    // exact enough. If they
+    // leave that point in clearly different directions (refraction at a polygon vertex),
+    // the gap between them is real and only the start points count; otherwise (one hits an
+    // edge, the other passes it) also how far A's end is from B, up to a screen diagonal.
+    if (!clean) {
+        float gap = 1e30;
+        const float diag = float(pc.acc_size.x + pc.acc_size.y);
+        for (int i = 0; i < S_n[0]; ++i) {
+            if (S_flags[0][i] != 0u || ((matchedA | inh[0]) & (1u << i)) != 0u) continue;
+            vec2 a0 = to_px(S_ab[0][i].xy), a1 = to_px(S_ab[0][i].zw);
+            int j = -1;
+            float dj = 1e30;
+            for (int k = 0; k < S_n[1]; ++k) {
+                if (S_flags[1][k] != 0u || (matchedB & (1u << k)) != 0u) continue;
+                float dk = length(to_px(S_ab[1][k].xy) - a0);
+                if (dk < dj) dj = dk, j = k;
+            }
+            if (j >= 0) {
+                vec2 b0 = to_px(S_ab[1][j].xy), b1 = to_px(S_ab[1][j].zw);
+                float la = length(a1 - a0);
+                vec2 ae = la > diag ? a0 + (a1 - a0) * (diag / la) : a1;
+                vec2 bd = b1 - b0;
+                float bl = length(bd);
+                float off = bl > 1e-6 ? abs(cross2(bd / bl, ae - b0)) : length(ae - b0);
+                float turn = la > 1e-6 && bl > 1e-6 ? abs(cross2((a1 - a0) / la, bd / bl)) : 0.0;
+                gap = turn * diag > 2.0 ? length(a0 - b0) : max(length(a0 - b0), off);
+            }
+            break;
+        }
+        if (gap < 0.5) topo_here = min(topo_here, int(depth));
+    }
+    bool spread = false;
+    if (int(depth) < depth_geo) {
+        for (int i = 0; i < S_n[0] && !spread; ++i) {
+            int j = partner[i];
+            if (j < 0 || (inh[0] & (1u << i)) != 0u) continue;
+            vec2 a0 = to_px(S_ab[0][i].xy), a1 = to_px(S_ab[0][i].zw);
+            vec2 b0 = to_px(S_ab[1][j].xy), b1 = to_px(S_ab[1][j].zw);
+            vec2 m0 = 0.5 * (a0 + b0), m1 = 0.5 * (a1 + b1);
+            float s0, s1;
+            if (!clip_range(m0, m1, 4.0, s0, s1)) continue;  // off screen
+            if (length(mix(a0, a1, s1) - mix(b0, b1, s1)) > thr || length(mix(a0, a1, s0) - mix(b0, b1, s0)) > thr)
+                spread = true;
+        }
+    }
+    bool split = (spread && int(depth) < depth_geo) || (!clean && int(depth) < topo_here);
+    // Below the full-subdivision levels a split only resolves the topology change: the keys
+    // both rays share are drawn here for the whole interval, children skip them.
+    bool emit_matched = !split || int(depth) >= depth_geo;
+    uint child_keys[IV_KEYS];
+    int nck = 0;
+    for (int i = 0; i < IKEYN; ++i) child_keys[nck++] = IKEY[i];
+    if (emit_matched) {
+        for (int i = 0; i < S_n[0]; ++i) {
+            int j = partner[i];
+            if (j < 0) continue;
+            uint key = floatBitsToUint(S_w[0][i].w);
+            if ((inh[0] & (1u << i)) != 0u) continue;
+            if (split && nck < IV_KEYS) child_keys[nck++] = key;
+            emit_haze(S_ab[0][i].xy, S_ab[0][i].zw, S_ab[1][j].xy, S_ab[1][j].zw, S_w[0][i].rgb * span,
+                      S_w[1][j].rgb * span);
+            uint ma = seg_meta(0, i);
+            if (ma != 0xFFFFFFFFu && ma == seg_meta(1, j))
+                emit_bevel(S_ab[0][i].zw, S_ab[1][j].zw, seg_nd(0, i), seg_nd(1, j), seg_dep(0, i).rgb * span,
+                           seg_dep(1, j).rgb * span, ma);
+        }
+    }
+    if (!split) {
+        if (!clean && mode == 0u) atomicAdd(draw_args[6], 1u);  // unresolved at the depth limit
+        // Unmatched or incoherent: single rays carrying half the interval each.
+        for (int sl = 0; sl < 2; ++sl) {
+            uint mm = sl == 0 ? matchedA : matchedB;
+            for (int i = 0; i < S_n[sl]; ++i) {
+                if (((mm | inh[sl]) & (1u << i)) != 0u) continue;
+                vec3 wv = S_w[sl][i].rgb * (0.5 * span);
+                emit_haze(S_ab[sl][i].xy, S_ab[sl][i].zw, S_ab[sl][i].xy, S_ab[sl][i].zw, wv, wv);
+                uint ma = seg_meta(sl, i);
+                if (ma != 0xFFFFFFFFu) {
+                    vec3 dv = seg_dep(sl, i).rgb * (0.5 * span);
+                    vec4 nd = seg_nd(sl, i);
+                    emit_bevel(S_ab[sl][i].zw, S_ab[sl][i].zw, nd, nd, dv, dv, ma);
+                }
+            }
+        }
+    }
+    if (mode == 0u) {
+        pair_count[iv * 2u] = g_written;
+        pair_count[iv * 2u + 1u] = split ? 2u : 0u;
+    } else if (split) {
+        uint c0 = pair_count[iv * 2u + 1u];  // children offset in the next list (even)
+        if (c0 + 2u <= cap) {
+            uint rq = c0 / 2u;              // the midpoint ray: request rq, id = first id + rq
+            uint rm = draw_args[15] + rq;
+            float um = 0.5 * (ua + ub);
+            ray_req[rq] = uvec2(p, floatBitsToUint(um));
+            for (uint c = 0u; c < 2u; ++c) {
+                uint b = (next_base + c0 + c) * IV_WORDS;
+                intervals[b] = p;
+                intervals[b + 1u] = floatBitsToUint(c == 0u ? ua : um);
+                intervals[b + 2u] = floatBitsToUint(c == 0u ? um : ub);
+                intervals[b + 3u] = depth + 1u;
+                intervals[b + 4u] = c == 0u ? ra : rm;
+                intervals[b + 5u] = c == 0u ? rm : rb;
+                intervals[b + 6u] = uint(nck);
+                for (int i = 0; i < nck; ++i) intervals[b + 7u + uint(i)] = child_keys[i];
+            }
+        }
+    }
+}

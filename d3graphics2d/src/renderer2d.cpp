@@ -10,8 +10,14 @@
 #include "spv/g2d_fold_comp.h"
 #include "spv/g2d_glow_comp.h"
 #include "spv/g2d_mask_comp.h"
+#include "spv/g2d_relief_comp.h"
 #include "spv/g2d_resolve_comp.h"
+#include "spv/g2d_scan_comp.h"
 #include "spv/g2d_trace_comp.h"
+#include "spv/g2d_wedge_comp.h"
+#include "spv/g2d_wedge_frag.h"
+#include "spv/g2d_wedge_vert.h"
+#include "spv/g2d_wfold_comp.h"
 
 namespace d3::g2d {
 
@@ -29,8 +35,9 @@ struct Renderer2D::PC {
     float glow;
     uint32_t glow_pass;  // g2d_glow.comp: 0 downsample, 1 horizontal blur, 2 vertical blur
     int32_t glow_size[2];
+    uint32_t n_pairs, wedge_cap, refine, wedge_mode;
 };
-static_assert(sizeof(float) * 28 == 112, "push constant layout");
+
 
 namespace {
 struct GPrim {
@@ -58,8 +65,56 @@ struct GLight {
     float col_rgb[4];
     uint32_t range[4];
     int32_t media[4];
+    uint32_t wedge[4];  // first pair, layers, samples per layer, pairs per layer
 };
-constexpr float kFpScale = 256.0f;  // per unit of ray weight x pixel length; 2^20 rays/batch stay < 2^32
+constexpr VkShaderStageFlags kStages = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+constexpr uint32_t kBindings = 23;
+
+// Wedge sampling of one light: layers (wavelength / secondary sample) x rays per layer.
+struct WedgeCfg {
+    uint32_t layers, samples;
+};
+// px_per_m: output pixels per metre (a beam gets about one ray per 3 px of its width;
+// refinement adds rays where the beam spreads or changes topology).
+// Below this dispersion ((n_d - 1) / Abbe, reliefs x 0.12) the colours of a spectral light
+// separate by well under a pixel: the wedge method draws it with its average colour instead
+// of wavelength layers (discrete layers would only add coloured fringes).
+constexpr float kMinDispersion = 0.005f;
+// Base rays (layers x rays per layer, all lights) per frame: keeps any scene's frame bounded.
+constexpr uint64_t kWedgeBudgetRealtime = 8192, kWedgeBudgetOffline = 32768;
+constexpr uint32_t kMaxWedges = 1u << 21;  // wedge buffer limit (64 bytes each)
+
+// dispersion: strongest (n_d - 1) / Abbe of the scene's glass (spectral layers follow it).
+// scatter: the scene has diffuse or rough surfaces (their bounces differ per layer, so more
+// layers give a smoother glow).
+WedgeCfg wedge_cfg(const Light2& l, const RenderSettings2& rs, float px_per_m, float dispersion, bool scatter) {
+    const bool off = rs.quality == Quality::Offline;
+    uint32_t layers = scatter ? (off ? 64u : 16u) : 1u;
+    if (l.kind == Light2::Spot && l.width > 0) {
+        // Soft edges: positions across the emitter, about one per 2.5 px of its width.
+        float w_px = std::isfinite(px_per_m) ? std::fabs(l.width) * px_per_m : 0.0f;
+        uint32_t soft = uint32_t(std::clamp(std::ceil(w_px / 2.5f), 1.0f, off ? 64.0f : 16.0f));
+        layers = std::max(layers, soft);
+    }
+    else if (l.kind == Light2::Beam && l.spread > 0) layers = std::max(layers, off ? 8u : 2u);  // divergence
+    if (l.spectral && dispersion >= kMinDispersion) {
+        uint32_t spec = uint32_t(std::clamp(dispersion * (off ? 4000.0f : 1500.0f), 8.0f, off ? 384.0f : 128.0f));
+        layers = rs.wedge_layers > 0 ? uint32_t(rs.wedge_layers) : std::max(layers, spec);
+    }
+    uint32_t samples;
+    if (rs.wedge_samples > 0) samples = uint32_t(rs.wedge_samples);
+    else if (l.kind == Light2::Beam) {
+        // px_per_m is in accumulation pixels: about one ray per 2 px across the emitter.
+        float w_px = std::isfinite(px_per_m) ? std::fabs(l.width) * px_per_m : 0.0f;
+        samples = uint32_t(std::clamp(w_px / 2.0f, 0.0f, 64.0f)) + 3u;
+    } else if (l.kind == Light2::Spot) samples = off ? 128u : 48u;
+    else samples = off ? 512u : 192u;
+    layers = std::clamp(layers, 1u, 4096u);
+    samples = std::clamp(samples, 2u, 65536u);
+    return {layers, samples};
+}
+constexpr float kFpScale = 256.0f;
+constexpr float kWedgeUnit = 1024.0f;  // wedge light per ray unit x N: keeps half floats in range  // per unit of ray weight x pixel length; 2^20 rays/batch stay < 2^32
 constexpr VkBufferUsageFlags kSsbo = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
 void destroy(Context& c, Buffer& b) {
@@ -93,18 +148,20 @@ Buffer make_readback(Context& c, VkDeviceSize size) {
 
 bool Renderer2D::init(Context& ctx) {
     ctx_ = &ctx;
-    VkDescriptorSetLayoutBinding b[12]{};
-    for (uint32_t i = 0; i < 12; ++i) {
+    VkDescriptorSetLayoutBinding b[kBindings]{};
+    for (uint32_t i = 0; i < kBindings; ++i) {
         b[i].binding = i;
-        b[i].descriptorType = i == 9 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        b[i].descriptorType = i == 9    ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                              : i == 15 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                                        : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         b[i].descriptorCount = 1;
-        b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        b[i].stageFlags = kStages;
     }
     VkDescriptorSetLayoutCreateInfo dli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    dli.bindingCount = 12;
+    dli.bindingCount = kBindings;
     dli.pBindings = b;
     D3_VK_CHECK(vkCreateDescriptorSetLayout(ctx.device, &dli, nullptr, &dsl_));
-    VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PC)};
+    VkPushConstantRange pcr{kStages, 0, sizeof(PC)};
     VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pli.setLayoutCount = 1;
     pli.pSetLayouts = &dsl_;
@@ -112,10 +169,12 @@ bool Renderer2D::init(Context& ctx) {
     pli.pPushConstantRanges = &pcr;
     D3_VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout_));
 
-    VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 11}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}};
+    VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 21},
+                                  {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1},
+                                  {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1}};
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpi.maxSets = 1;
-    dpi.poolSizeCount = 2;
+    dpi.poolSizeCount = 3;
     dpi.pPoolSizes = ps;
     D3_VK_CHECK(vkCreateDescriptorPool(ctx.device, &dpi, nullptr, &dpool_));
     VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -142,11 +201,125 @@ bool Renderer2D::init(Context& ctx) {
     mask_ = make(g2d_mask_comp, sizeof(g2d_mask_comp));
     resolve_ = make(g2d_resolve_comp, sizeof(g2d_resolve_comp));
     glow_ = make(g2d_glow_comp, sizeof(g2d_glow_comp));
+    wedge_ = make(g2d_wedge_comp, sizeof(g2d_wedge_comp));
+    scan_ = make(g2d_scan_comp, sizeof(g2d_scan_comp));
+    wfold_ = make(g2d_wfold_comp, sizeof(g2d_wfold_comp));
+    relief_ = make(g2d_relief_comp, sizeof(g2d_relief_comp));
+
+    // Wedge light targets: half float (Realtime) and 32-bit float when it can blend (Offline).
+    const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+    wformat_[0] = VK_FORMAT_R16G16B16A16_SFLOAT;
+    wformat_[1] = ctx.formatSupports(VK_FORMAT_R32G32B32A32_SFLOAT, need) ? VK_FORMAT_R32G32B32A32_SFLOAT
+                                                                           : VK_FORMAT_R16G16B16A16_SFLOAT;
+    for (int fi = 0; fi < 2; ++fi) {
+        VkAttachmentDescription at{};
+        at.format = wformat_[fi];
+        at.samples = VK_SAMPLE_COUNT_1_BIT;
+        at.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        at.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        at.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        at.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        at.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        at.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription sub{};
+        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sub.colorAttachmentCount = 1;
+        sub.pColorAttachments = &ref;
+        VkSubpassDependency dep[2]{};
+        dep[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+        dep[0].dstSubpass = 0;
+        dep[0].srcStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        dep[0].dstStageMask = VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dep[0].srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        dep[0].dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT |
+                               VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        dep[1].srcSubpass = 0;
+        dep[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+        dep[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dep[1].dstStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        dep[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        dep[1].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+        VkRenderPassCreateInfo rpi{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+        rpi.attachmentCount = 1;
+        rpi.pAttachments = &at;
+        rpi.subpassCount = 1;
+        rpi.pSubpasses = &sub;
+        rpi.dependencyCount = 2;
+        rpi.pDependencies = dep;
+        D3_VK_CHECK(vkCreateRenderPass(ctx.device, &rpi, nullptr, &wpass_[fi]));
+
+        VkShaderModule vm = ctx.shaderModule(g2d_wedge_vert, sizeof(g2d_wedge_vert));
+        VkShaderModule fm = ctx.shaderModule(g2d_wedge_frag, sizeof(g2d_wedge_frag));
+        VkPipelineShaderStageCreateInfo st[2]{};
+        st[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        st[0].module = vm;
+        st[0].pName = "main";
+        st[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        st[1].module = fm;
+        st[1].pName = "main";
+        VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+        ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+        vp.viewportCount = 1;
+        vp.scissorCount = 1;
+        VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        rs.polygonMode = VK_POLYGON_MODE_FILL;
+        rs.cullMode = VK_CULL_MODE_NONE;
+        rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rs.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineColorBlendAttachmentState ba{};
+        ba.blendEnable = VK_TRUE;
+        ba.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        ba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        ba.colorBlendOp = VK_BLEND_OP_ADD;
+        ba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        ba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        ba.alphaBlendOp = VK_BLEND_OP_ADD;
+        ba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT |
+                            VK_COLOR_COMPONENT_A_BIT;
+        VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        cb.attachmentCount = 1;
+        cb.pAttachments = &ba;
+        VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+        ds.dynamicStateCount = 2;
+        ds.pDynamicStates = dyn;
+        VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        gp.stageCount = 2;
+        gp.pStages = st;
+        gp.pVertexInputState = &vi;
+        gp.pInputAssemblyState = &ia;
+        gp.pViewportState = &vp;
+        gp.pRasterizationState = &rs;
+        gp.pMultisampleState = &ms;
+        gp.pColorBlendState = &cb;
+        gp.pDynamicState = &ds;
+        gp.layout = layout_;
+        gp.renderPass = wpass_[fi];
+        D3_VK_CHECK(vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &gp, nullptr, &wdraw_[fi]));
+        vkDestroyShaderModule(ctx.device, vm, nullptr);
+        vkDestroyShaderModule(ctx.device, fm, nullptr);
+    }
+    {
+        VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        si.magFilter = si.minFilter = VK_FILTER_NEAREST;
+        si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        D3_VK_CHECK(vkCreateSampler(ctx.device, &si, nullptr, &sampler_));
+    }
+    ensure_wedge_buffers(1024);
 
     if (ctx.timestamps) {
         VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
-        qi.queryCount = 2;
+        qi.queryCount = kMaxQueries;
         D3_VK_CHECK(vkCreateQueryPool(ctx.device, &qi, nullptr, &queries_));
     }
     Scene2 empty;
@@ -158,10 +331,26 @@ void Renderer2D::shutdown() {
     if (!ctx_) return;
     Context& c = *ctx_;
     vkDeviceWaitIdle(c.device);
-    for (Buffer* b : {&prims_, &nodes_, &index_, &shapes_, &materials_, &lights_, &accU_, &accF_, &mask_buf_, &glowA_, &glowB_}) destroy(c, *b);
+    for (Buffer* b : {&prims_, &nodes_, &index_, &shapes_, &materials_, &lights_, &accU_, &accF_, &mask_buf_, &glowA_,
+                      &glowB_, &wedges_, &pair_counts_, &draw_args_, &wnodes_, &windex_, &intervals_, &wanted_host_,
+                      &ray_tab_, &segpool_, &ray_req_, &reliefs_})
+        destroy(c, *b);
     if (out_.image) c.destroyImage(out_);
-    for (VkPipeline p : {trace_, fold_, mask_, resolve_, glow_})
+    if (wimg_.image) c.destroyImage(wimg_);
+    if (wfb_) vkDestroyFramebuffer(c.device, wfb_, nullptr);
+    for (int fi = 0; fi < 2; ++fi) {
+        if (wpass_[fi]) vkDestroyRenderPass(c.device, wpass_[fi], nullptr);
+        if (wdraw_[fi]) vkDestroyPipeline(c.device, wdraw_[fi], nullptr);
+        wpass_[fi] = VK_NULL_HANDLE;
+        wdraw_[fi] = VK_NULL_HANDLE;
+    }
+    if (sampler_) vkDestroySampler(c.device, sampler_, nullptr);
+    wfb_ = VK_NULL_HANDLE;
+    sampler_ = VK_NULL_HANDLE;
+    wedge_cap_ = iv_cap_ = ray_cap_ = seg_cap_ = 0;
+    for (VkPipeline p : {trace_, fold_, mask_, resolve_, glow_, wedge_, scan_, wfold_, relief_})
         if (p) vkDestroyPipeline(c.device, p, nullptr);
+    wedge_ = scan_ = wfold_ = relief_ = glow_ = VK_NULL_HANDLE;
     if (queries_) vkDestroyQueryPool(c.device, queries_, nullptr);
     if (dpool_) vkDestroyDescriptorPool(c.device, dpool_, nullptr);
     if (layout_) vkDestroyPipelineLayout(c.device, layout_, nullptr);
@@ -185,7 +374,14 @@ void Renderer2D::upload(const Scene2& scene_in) {
     std::vector<GPrim> gp(s.prims.size());
     for (size_t i = 0; i < s.prims.size(); ++i) {
         const Prim2& p = s.prims[i];
-        gp[i] = {{p.a.x, p.a.y, p.b.x, p.b.y}, {int32_t(p.kind), p.shape, 0, 0}};
+        int32_t opaque_relief = 0;
+        if (p.shape >= 0 && size_t(p.shape) < s.shapes.size()) {
+            const Shape2& sh = s.shapes[size_t(p.shape)];
+            bool glass = sh.material >= 0 && size_t(sh.material) < s.materials.size() &&
+                         s.materials[size_t(sh.material)].kind == Surf::Glass;
+            opaque_relief = sh.relief > 0 && !glass ? 1 : 0;
+        }
+        gp[i] = {{p.a.x, p.a.y, p.b.x, p.b.y}, {int32_t(p.kind), p.shape, opaque_relief, 0}};
     }
     std::vector<GNode> gn(std::max<size_t>(s.nodes.size(), 1));
     if (s.nodes.empty() || s.prims.empty()) {
@@ -217,25 +413,96 @@ void Renderer2D::upload(const Scene2& scene_in) {
                  {m.emission.x, m.emission.y, m.emission.z, m.roughness},
                  {m.ior_d, m.abbe, A, B}};
     }
+    // Second BVH for the wedge tracer: without the edges of opaque reliefs.
+    {
+        Scene2 t;
+        std::vector<uint32_t> orig;
+        for (size_t i = 0; i < s.prims.size(); ++i)
+            if (gp[i].meta[2] == 0) {
+                t.prims.push_back(s.prims[i]);
+                orig.push_back(uint32_t(i));
+            }
+        // Empty: one leaf that is never hit (an internal node with count 0 would loop).
+        std::vector<GNode> wn(1, GNode{{1e30f, 1e30f, -1e30f, -1e30f}, {0, 1, 0, 0}});
+        std::vector<uint32_t> wi(1, 0);
+        if (!t.prims.empty()) {
+            t.build();
+            wn.resize(t.nodes.size());
+            for (size_t i = 0; i < t.nodes.size(); ++i) {
+                const BvhNode2& n = t.nodes[i];
+                wn[i] = {{n.bmin.x, n.bmin.y, n.bmax.x, n.bmax.y}, {n.left_or_first, n.count, 0, 0}};
+            }
+            wi.resize(t.prim_index.size());
+            for (size_t i = 0; i < wi.size(); ++i) wi[i] = orig[t.prim_index[i]];
+        }
+        wnode_count_ = uint32_t(wn.size());
+        wprim_count_ = uint32_t(wi.size());
+        upload_vec(c, wnodes_, wn.data(), wn.size() * sizeof(GNode));
+        upload_vec(c, windex_, wi.data(), wi.size() * sizeof(uint32_t));
+    }
     upload_vec(c, prims_, gp.data(), gp.size() * sizeof(GPrim));
     upload_vec(c, nodes_, gn.data(), gn.size() * sizeof(GNode));
     upload_vec(c, index_, s.prim_index.data(), s.prim_index.size() * sizeof(uint32_t));
     upload_vec(c, shapes_, gs.data(), gs.size() * sizeof(GShape));
     upload_vec(c, materials_, gm.data(), gm.size() * sizeof(GMaterial));
     n_shapes_ = uint32_t(s.shapes.size());
+    dispersion_ = 0;
+    for (const Shape2& sh : s.shapes) {
+        if (sh.material < 0 || size_t(sh.material) >= s.materials.size()) continue;
+        const Material2& m = s.materials[size_t(sh.material)];
+        if (m.kind != Surf::Glass || !(m.abbe > 0)) continue;
+        float d = (m.ior_d - 1.0f) / m.abbe * (sh.relief > 0 ? 0.12f : 1.0f);  // reliefs bend 12%
+        if (std::isfinite(d)) dispersion_ = std::max(dispersion_, std::fabs(d));
+    }
+    scatter_ = false;
+    for (const Shape2& sh : s.shapes) {
+        if (sh.relief > 0 || sh.material < 0 || size_t(sh.material) >= s.materials.size()) continue;
+        const Material2& m = s.materials[size_t(sh.material)];
+        scatter_ |= m.kind == Surf::Diffuse || (m.kind == Surf::Mirror && m.roughness > 0);
+    }
     lights_for_rays_ = 0;
-    upload_lights(1u << 18);
+    lights_cfg_ = ~0ull;
+    upload_lights(1u << 18, RenderSettings2{}, 100.0f);
     scene_dirty_ = true;
     mask_dirty_ = true;
     if (W_ > 0) write_descriptors();
 }
 
-void Renderer2D::upload_lights(uint32_t total_rays) {
-    if (lights_for_rays_ == total_rays && lights_.buffer) return;
+// Wedge sampling of all lights within a per-frame budget of base ray pairs (refinement adds
+// rays only where needed): over budget, every light's rays per layer and layers shrink by
+// the same factor. Keeps the work (and the time of one submit) bounded for any scene.
+static std::vector<WedgeCfg> wedge_cfgs(const Scene2& s, const RenderSettings2& rs, float px_per_m, float dispersion,
+                                        bool scatter) {
+    std::vector<WedgeCfg> out;
+    uint64_t pairs = 0;
+    for (const Light2& l : s.lights) {
+        out.push_back(wedge_cfg(l, rs, px_per_m, dispersion, scatter));
+        pairs += uint64_t(out.back().layers) * out.back().samples;
+    }
+    const uint64_t budget = rs.quality == Quality::Offline ? kWedgeBudgetOffline : kWedgeBudgetRealtime;
+    if (pairs > budget) {
+        const double f = std::sqrt(double(budget) / double(pairs));
+        for (WedgeCfg& c : out) {
+            c.layers = std::max(1u, uint32_t(c.layers * f));
+            c.samples = std::max(3u, uint32_t(c.samples * f));
+        }
+    }
+    return out;
+}
+
+void Renderer2D::upload_lights(uint32_t total_rays, const RenderSettings2& rs, float px_per_m) {
+    const std::vector<WedgeCfg> cfgs = wedge_cfgs(scene_, rs, px_per_m, dispersion_, scatter_);
+    uint64_t cfg = 1469598103934665603ull;
+    for (const WedgeCfg& wc : cfgs) {
+        cfg = (cfg ^ wc.layers) * 1099511628211ull;
+        cfg = (cfg ^ wc.samples) * 1099511628211ull;
+    }
+    if (lights_for_rays_ == total_rays && lights_cfg_ == cfg && lights_.buffer) return;
     Context& c = *ctx_;
     vkQueueWaitIdle(c.queue);
     auto ls = setup_lights(scene_, total_rays, total_power_);
     std::vector<GLight> gl(ls.size());
+    uint32_t pairs = 0, rays = 0;
     for (size_t i = 0; i < ls.size(); ++i) {
         const Light2& l = scene_.lights[i];
         const LightSetup2& o = ls[i];
@@ -247,15 +514,28 @@ void Renderer2D::upload_lights(uint32_t total_rays) {
         g.col_spec[0] = o.color_spectral.x, g.col_spec[1] = o.color_spectral.y, g.col_spec[2] = o.color_spectral.z;
         g.col_spec[3] = float(uint32_t(l.kind));
         g.col_rgb[0] = o.color_rgb.x, g.col_rgb[1] = o.color_rgb.y, g.col_rgb[2] = o.color_rgb.z;
-        g.col_rgb[3] = l.spectral ? 1.0f : 0.0f;
+        // 1: spectral; 2: spectral, but the wedge method uses the average colour (no dispersion).
+        g.col_rgb[3] = l.spectral ? (dispersion_ >= kMinDispersion ? 1.0f : 2.0f) : 0.0f;
         g.range[0] = o.first_ray, g.range[1] = o.ray_count, g.range[2] = uint32_t(o.media_count);
         std::memcpy(&g.range[3], &l.softness, sizeof(float));  // beam profile softness (float bits)
         for (int k = 0; k < 4; ++k) g.media[k] = o.media[k];
+        const WedgeCfg& wc = cfgs[i];
+        uint32_t ppl = l.kind == Light2::Point ? wc.samples : wc.samples - 1;  // points wrap around
+        g.wedge[0] = pairs;
+        g.wedge[1] = o.ray_count > 0 ? wc.layers : 0;
+        g.wedge[2] = wc.samples;
+        g.wedge[3] = ppl;
+        pairs += g.wedge[1] * ppl;
+        rays += g.wedge[1] * g.wedge[2];
         gl[i] = g;
     }
+    n_pairs_ = pairs;
+    n_base_rays_ = rays;
     n_lights_ = uint32_t(gl.size());
     upload_vec(c, lights_, gl.data(), gl.size() * sizeof(GLight));
     lights_for_rays_ = total_rays;
+    lights_cfg_ = cfg;
+    ensure_wedge_buffers(n_pairs_);
     if (W_ > 0) write_descriptors();
 }
 
@@ -268,7 +548,11 @@ void Renderer2D::ensure_targets(int W, int H, int div) {
     destroy(c, mask_buf_);
     destroy(c, glowA_);
     destroy(c, glowB_);
+    destroy(c, reliefs_);
     if (out_.image) c.destroyImage(out_);
+    if (wimg_.image) c.destroyImage(wimg_);
+    if (wfb_) vkDestroyFramebuffer(c.device, wfb_, nullptr);
+    wfb_ = VK_NULL_HANDLE;
     W_ = W, H_ = H, div_ = div;
     Wa_ = (W + div - 1) / div, Ha_ = (H + div - 1) / div;
     accU_ = c.createBuffer(VkDeviceSize(Wa_) * Ha_ * 3 * 4, kSsbo | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false);
@@ -280,7 +564,21 @@ void Renderer2D::ensure_targets(int W, int H, int div) {
     out_ = c.createImage(uint32_t(W), uint32_t(H), VK_FORMAT_R8G8B8A8_UNORM,
                          VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                          VK_IMAGE_ASPECT_COLOR_BIT);
+    reliefs_ = c.createBuffer(VkDeviceSize(Wa_) * Ha_ * 16, kSsbo, false);
+    wq_ = div == 1 ? 1 : 0;  // Offline (full resolution) blends in 32-bit float when it can
+    wimg_ = c.createImage(uint32_t(Wa_), uint32_t(Ha_), wformat_[wq_],
+                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+    VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+    fi.renderPass = wpass_[wq_];
+    fi.attachmentCount = 1;
+    fi.pAttachments = &wimg_.view;
+    fi.width = uint32_t(Wa_);
+    fi.height = uint32_t(Ha_);
+    fi.layers = 1;
+    D3_VK_CHECK(vkCreateFramebuffer(c.device, &fi, nullptr, &wfb_));
     VkCommandBuffer cmd = c.beginOneShot();
+    imageBarrier(cmd, wimg_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     vkCmdFillBuffer(cmd, accU_.buffer, 0, VK_WHOLE_SIZE, 0);
     vkCmdFillBuffer(cmd, accF_.buffer, 0, VK_WHOLE_SIZE, 0);
     imageBarrier(cmd, out_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
@@ -291,12 +589,15 @@ void Renderer2D::ensure_targets(int W, int H, int div) {
 }
 
 void Renderer2D::write_descriptors() {
-    VkDescriptorBufferInfo bi[11];
-    Buffer* bufs[11] = {&prims_, &nodes_,   &index_,    &shapes_, &materials_, &lights_,
-                        &accU_,  &accF_,    &mask_buf_, &glowA_,  &glowB_};
-    VkWriteDescriptorSet w[12]{};
-    for (uint32_t i = 0; i < 11; ++i) {
-        uint32_t binding = i < 9 ? i : i + 1;  // 9 is the output image
+    constexpr uint32_t NB = 21;
+    VkDescriptorBufferInfo bi[NB];
+    Buffer* bufs[NB] = {&prims_,  &nodes_,  &index_,      &shapes_,    &materials_, &lights_,  &accU_,
+                        &accF_,   &mask_buf_, &glowA_,    &glowB_,     &wedges_,    &pair_counts_, &draw_args_,
+                        &wnodes_, &windex_, &intervals_, &ray_tab_, &segpool_, &ray_req_, &reliefs_};
+    static const uint32_t kBufBinding[NB] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22};
+    VkWriteDescriptorSet w[NB + 2]{};
+    for (uint32_t i = 0; i < NB; ++i) {
+        uint32_t binding = kBufBinding[i];  // 9: output image, 15: wedge light
         bi[i] = {bufs[i]->buffer, 0, VK_WHOLE_SIZE};
         w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w[i].dstSet = set_;
@@ -306,16 +607,152 @@ void Renderer2D::write_descriptors() {
         w[i].pBufferInfo = &bi[i];
     }
     VkDescriptorImageInfo ii{VK_NULL_HANDLE, out_.view, VK_IMAGE_LAYOUT_GENERAL};
-    w[11] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    w[11].dstSet = set_;
-    w[11].dstBinding = 9;
-    w[11].descriptorCount = 1;
-    w[11].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    w[11].pImageInfo = &ii;
-    vkUpdateDescriptorSets(ctx_->device, 12, w, 0, nullptr);
+    w[NB] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w[NB].dstSet = set_;
+    w[NB].dstBinding = 9;
+    w[NB].descriptorCount = 1;
+    w[NB].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    w[NB].pImageInfo = &ii;
+    VkDescriptorImageInfo wi{sampler_, wimg_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    w[NB + 1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w[NB + 1].dstSet = set_;
+    w[NB + 1].dstBinding = 15;
+    w[NB + 1].descriptorCount = 1;
+    w[NB + 1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w[NB + 1].pImageInfo = &wi;
+    vkUpdateDescriptorSets(ctx_->device, NB + 2, w, 0, nullptr);
+}
+
+void Renderer2D::ensure_wedge_buffers(uint32_t n_pairs) {
+    Context& c = *ctx_;
+    // Interval lists of the refinement rounds (a round refines 4 levels in-thread, so a pair
+    // can hand up to 16 intervals to the next round; topology changes hand on 2).
+    const uint32_t want_iv = uint32_t(std::clamp<uint64_t>(uint64_t(n_pairs) * 8 + 16384, 16384u, 1u << 17));
+    // ~24 wedges per pair on average is generous (refined pairs make more, most make a few).
+    const uint32_t want_cap = uint32_t(std::clamp<uint64_t>(uint64_t(n_pairs) * 24, 1u << 16, 1u << 20));
+    bool changed = false;
+    if (iv_cap_ < want_iv) {
+        vkDeviceWaitIdle(c.device);
+        destroy(c, pair_counts_);
+        destroy(c, intervals_);
+        destroy(c, ray_req_);
+        iv_cap_ = want_iv;
+        pair_counts_ = c.createBuffer(VkDeviceSize(iv_cap_) * 8, kSsbo, false);
+        intervals_ = c.createBuffer(VkDeviceSize(iv_cap_) * 2 * 40 * 4, kSsbo, false);  // 40 words each (g2d_wedge.comp)
+        ray_req_ = c.createBuffer(VkDeviceSize(iv_cap_ / 2 + 1) * 8, kSsbo, false);
+        changed = true;
+    }
+    // Ray table: the base rays plus the midpoints of a few rounds of splits.
+    const uint32_t want_rays = uint32_t(std::min<uint64_t>(uint64_t(n_base_rays_) + 2ull * want_iv, 1u << 20));
+    if (ray_cap_ < want_rays) {
+        vkDeviceWaitIdle(c.device);
+        destroy(c, ray_tab_);
+        ray_cap_ = want_rays;
+        ray_tab_ = c.createBuffer(VkDeviceSize(ray_cap_) * 8, kSsbo, false);
+        changed = true;
+    }
+    if (seg_cap_ == 0) {  // path pool (48 bytes per segment); grows after an overflow
+        seg_cap_ = 1u << 17;
+        segpool_ = c.createBuffer(VkDeviceSize(seg_cap_) * 48, kSsbo, false);
+        changed = true;
+    }
+    if (wedge_cap_ < want_cap) {
+        vkDeviceWaitIdle(c.device);
+        destroy(c, wedges_);
+        wedge_cap_ = want_cap;
+        wedges_ = c.createBuffer(VkDeviceSize(wedge_cap_) * 64, kSsbo, false);
+        changed = true;
+    }
+    if (!draw_args_.buffer) {
+        // Device local (shaders read it all the time); the wanted wedge count is copied to a
+        // small host-visible buffer at the end of each frame for the capacity check.
+        draw_args_ = c.createBuffer(2048, kSsbo | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false);
+        wanted_host_ = make_readback(c, 128);
+        std::memset(wanted_host_.mapped, 0, 128);
+        changed = true;
+    }
+    if (changed && W_ > 0) write_descriptors();
+}
+
+// Wedge method: count -> scan -> emit -> rasterise -> fold (see g2d_wedge.comp).
+void Renderer2D::record_wedges(VkCommandBuffer cmd, PC& pc) {
+    if (n_pairs_ == 0 || n_lights_ == 0 || total_power_ <= 0) return;
+    const uint32_t groups = (n_pairs_ + 63) / 64;
+    pc.n_pairs = n_pairs_;
+    pc.wedge_cap = wedge_cap_;
+    // State words (g2d_scan.comp): draw args, totals, diagnostics, list capacity.
+    uint32_t hdr[20] = {6, 0, 0, 0, 0, 0, 0, 0, 0, 0, iv_cap_, 0, wnode_count_, wprim_count_, n_base_rays_, 0,
+                        0, seg_cap_, ray_cap_, 0};
+    vkCmdUpdateBuffer(cmd, draw_args_.buffer, 0, sizeof hdr, hdr);
+    fullBarrier(cmd);
+    // Rounds: trace the round's rays (round 0: all base rays), then count, scan and write
+    // the wedges of its intervals (round 0: the base pairs). Later rounds are indirect
+    // dispatches sized by the previous scan (usually small or empty).
+    const uint32_t rounds = refine_rounds_;
+    for (uint32_t r = 0; r < rounds; ++r) {
+        const VkDeviceSize args = VkDeviceSize(32 + 8 * r) * 4, targs = args + 16;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, wedge_);
+        pc.wedge_mode = (r << 4) | 2u;
+        vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof pc, &pc);
+        if (r == 0) vkCmdDispatch(cmd, (n_base_rays_ + 63) / 64, 1, 1);
+        else vkCmdDispatchIndirect(cmd, draw_args_.buffer, targs);
+        fullBarrier(cmd);
+        for (uint32_t mode = 0; mode < 2; ++mode) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, wedge_);
+            pc.wedge_mode = (r << 4) | mode;
+            vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof pc, &pc);
+            if (r == 0) vkCmdDispatch(cmd, groups, 1, 1);
+            else vkCmdDispatchIndirect(cmd, draw_args_.buffer, args);
+            fullBarrier(cmd);
+            if (mode == 0) {
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, scan_);
+                vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof pc, &pc);
+                vkCmdDispatch(cmd, 1, 1, 1);
+                fullBarrier(cmd);
+            }
+        }
+        VkBufferCopy next{11 * 4, 9 * 4, 4};  // the next round's interval count
+        vkCmdCopyBuffer(cmd, draw_args_.buffer, draw_args_.buffer, 1, &next);
+        fullBarrier(cmd);
+    }
+    {
+        VkBufferCopy hc{0, 0, 128};  // draw args + wanted counts -> host (capacity checks)
+        vkCmdCopyBuffer(cmd, draw_args_.buffer, wanted_host_.buffer, 1, &hc);
+        fullBarrier(cmd);
+    }
+    mark(cmd, "wedges");
+
+    VkClearValue clear{};
+    VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    rb.renderPass = wpass_[wq_];
+    rb.framebuffer = wfb_;
+    rb.renderArea = {{0, 0}, {uint32_t(Wa_), uint32_t(Ha_)}};
+    rb.clearValueCount = 1;
+    rb.pClearValues = &clear;
+    vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
+    VkViewport vp{0, 0, float(Wa_), float(Ha_), 0, 1};
+    VkRect2D sc{{0, 0}, {uint32_t(Wa_), uint32_t(Ha_)}};
+    vkCmdSetViewport(cmd, 0, 1, &vp);
+    vkCmdSetScissor(cmd, 0, 1, &sc);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, wdraw_[wq_]);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &set_, 0, nullptr);
+    vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof pc, &pc);
+    vkCmdDrawIndirect(cmd, draw_args_.buffer, 0, 1, sizeof(VkDrawIndirectCommand));
+    vkCmdEndRenderPass(cmd);
+    fullBarrier(cmd);
+    mark(cmd, "raster");
+
+    PC fp = pc;
+    fp.fp_scale = float(double(lights_for_rays_) / kWedgeUnit);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, wfold_);
+    vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof fp, &fp);
+    vkCmdDispatch(cmd, uint32_t(Wa_ + 7) / 8, uint32_t(Ha_ + 7) / 8, 1);
+    fullBarrier(cmd);
+    mark(cmd, "fold");
 }
 
 void Renderer2D::fill_pc(PC& pc, const Camera2& cam, const RenderSettings2& rs) const {
+    static_assert(sizeof(PC) == 128, "push constant layout (128 bytes: the guaranteed minimum)");
     const float k = float(rs.height) / std::fmax(cam.height_m, 1e-6f);
     pc = PC{};
     pc.view_lt[0] = cam.center.x - 0.5f * float(rs.width) / k;
@@ -340,6 +777,14 @@ void Renderer2D::fill_pc(PC& pc, const Camera2& cam, const RenderSettings2& rs) 
     pc.div = uint32_t(div_);
     pc.glow = std::fmax(rs.glow, 0.0f);
     pc.glow_size[0] = Wg_, pc.glow_size[1] = Hg_;
+    pc.n_pairs = n_pairs_;
+    pc.wedge_cap = wedge_cap_;
+    const bool off = rs.quality == Quality::Offline;
+    const uint32_t topo = uint32_t(rs.wedge_refine >= 0 ? std::min(rs.wedge_refine, 16) : (off ? 12 : 4));
+    const uint32_t geo = std::min(topo, off ? 6u : 3u);
+    const uint32_t spread_px = off ? 6u : 8u;  // accumulation px between neighbouring rays
+    pc.refine = topo | (geo << 8) | (spread_px << 16);
+    const_cast<Renderer2D*>(this)->refine_rounds_ = topo + 1;  // one level per round (g2d_wedge.comp LEVELS)
 }
 
 static bool same_view(const Camera2& a, const Camera2& b) {
@@ -348,17 +793,33 @@ static bool same_view(const Camera2& a, const Camera2& b) {
 static bool same_light(const RenderSettings2& a, const RenderSettings2& b) {
     return a.width == b.width && a.height == b.height && a.rays_per_frame == b.rays_per_frame &&
            a.max_bounces == b.max_bounces && a.haze == b.haze && a.seed == b.seed && a.quality == b.quality &&
-           a.surface_gain == b.surface_gain;
+           a.surface_gain == b.surface_gain && a.method == b.method && a.wedge_layers == b.wedge_layers &&
+           a.wedge_samples == b.wedge_samples && a.wedge_refine == b.wedge_refine;
 }
 
 void Renderer2D::fetch_timestamps() {
-    if (!queries_ || !queries_pending_) return;
-    uint64_t ts[2];
-    if (vkGetQueryPoolResults(ctx_->device, queries_, 0, 2, sizeof ts, ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) ==
-        VK_SUCCESS) {
-        gpu_ms_ = double(ts[1] - ts[0]) * ctx_->timestampPeriod * 1e-6;
+    if (!queries_ || !queries_pending_ || n_queries_ < 2) return;
+    uint64_t ts[kMaxQueries];
+    if (vkGetQueryPoolResults(ctx_->device, queries_, 0, n_queries_, sizeof(uint64_t) * n_queries_, ts, sizeof(uint64_t),
+                              VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+        const double k = ctx_->timestampPeriod * 1e-6;
+        gpu_ms_ = double(ts[n_queries_ - 1] - ts[0]) * k;
+        pass_ms_.clear();
+        for (uint32_t i = 1; i < n_queries_; ++i) {
+            double ms = double(ts[i] - ts[i - 1]) * k;
+            bool found = false;
+            for (auto& p : pass_ms_)
+                if (std::strcmp(p.name, query_names_[i]) == 0) p.ms += ms, found = true;
+            if (!found) pass_ms_.push_back({query_names_[i], ms});
+        }
         queries_pending_ = false;
     }
+}
+
+void Renderer2D::mark(VkCommandBuffer cmd, const char* name) {
+    if (!queries_ || n_queries_ >= kMaxQueries - 1) return;
+    query_names_[n_queries_] = name;
+    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries_, n_queries_++);
 }
 
 void Renderer2D::record_range(const Camera2& cam, const RenderSettings2& rs, VkCommandBuffer cmd, uint32_t batch_begin,
@@ -369,35 +830,49 @@ void Renderer2D::record_range(const Camera2& cam, const RenderSettings2& rs, VkC
     fill_pc(pc, cam, rs);
     if (begin_frame) {
         if (queries_) {
-            vkCmdResetQueryPool(cmd, queries_, 0, 2);
-            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queries_, 0);
+            vkCmdResetQueryPool(cmd, queries_, 0, kMaxQueries);
+            n_queries_ = 0;
+            queries_pending_ = false;
+            query_names_[n_queries_] = "begin";
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queries_, n_queries_++);
         }
         if (frame_in_accum_ == 0) {
             vkCmdFillBuffer(cmd, accF_.buffer, 0, VK_WHOLE_SIZE, 0);
             fullBarrier(cmd);
+            mark(cmd, "clear");
         }
         if (mask_dirty_) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mask_);
-            vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+            vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof pc, &pc);
             vkCmdDispatch(cmd, uint32_t(W_ + 7) / 8, uint32_t(H_ + 7) / 8, 1);
             fullBarrier(cmd);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, relief_);  // per pixel relief data (wedges)
+            vkCmdDispatch(cmd, uint32_t(Wa_ + 7) / 8, uint32_t(Ha_ + 7) / 8, 1);
+            fullBarrier(cmd);
+            mark(cmd, "mask");
             mask_dirty_ = false;
         }
     }
     const uint32_t foldGroups = uint32_t(Wa_ * Ha_ + 255) / 256;
+    if (rs.method == Method::Wedge) {
+        if (begin_frame) record_wedges(cmd, pc);
+        batch_end = batch_begin;  // no ray batches
+    }
     for (uint32_t b = batch_begin; b < batch_end; ++b) {
         pc.first_ray = b * kBatchRays;
         pc.batch_rays = std::min(kBatchRays, N - pc.first_ray);
         if (n_lights_ > 0 && total_power_ > 0) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, trace_);
-            vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+            vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof pc, &pc);
             vkCmdDispatch(cmd, (pc.batch_rays + 63) / 64, 1, 1);
             fullBarrier(cmd);
+            mark(cmd, "trace");
         }
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fold_);
-        vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+        vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof pc, &pc);
         vkCmdDispatch(cmd, foldGroups, 1, 1);
         fullBarrier(cmd);
+        mark(cmd, "fold");
     }
     if (end_frame) {
         rays_total_ += N;
@@ -407,19 +882,18 @@ void Renderer2D::record_range(const Camera2& cam, const RenderSettings2& rs, VkC
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, glow_);
             for (uint32_t pass = 0; pass < 3; ++pass) {
                 pc.glow_pass = pass;
-                vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+                vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof pc, &pc);
                 vkCmdDispatch(cmd, uint32_t(Wg_ + 7) / 8, uint32_t(Hg_ + 7) / 8, 1);
                 fullBarrier(cmd);
             }
+            mark(cmd, "glow");
         }
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, resolve_);
-        vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+        vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof pc, &pc);
         vkCmdDispatch(cmd, uint32_t(W_ + 7) / 8, uint32_t(H_ + 7) / 8, 1);
         fullBarrier(cmd);
-        if (queries_) {
-            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries_, 1);
-            queries_pending_ = true;
-        }
+        mark(cmd, "resolve");
+        if (queries_) queries_pending_ = true;
     }
 }
 
@@ -431,7 +905,31 @@ uint32_t Renderer2D::prepare(const Camera2& cam, RenderSettings2& rs) {
     rs.width = std::max(rs.width, 1);
     rs.height = std::max(rs.height, 1);
     const uint32_t N = uint32_t(std::clamp(rs.rays_per_frame, 64, 1 << 28));
-    upload_lights(N);
+    const int div = rs.quality == Quality::Realtime ? 2 : 1;
+    upload_lights(N, rs, float(rs.height) / std::fmax(cam.height_m, 1e-6f) / float(div));
+    if (wanted_host_.mapped && wedge_cap_) {  // grow the wedge buffer after an overflow
+        vmaInvalidateAllocation(ctx_->allocator, wanted_host_.alloc, 0, VK_WHOLE_SIZE);
+        const uint32_t wanted = static_cast<const uint32_t*>(wanted_host_.mapped)[4];
+        const uint32_t segs = static_cast<const uint32_t*>(wanted_host_.mapped)[19];
+        if (segs > seg_cap_ && seg_cap_ < (1u << 21)) {  // path pool overflow: grow
+            uint32_t cap = seg_cap_;
+            while (cap < segs + segs / 4 && cap < (1u << 21)) cap *= 2;
+            vkDeviceWaitIdle(ctx_->device);
+            destroy(*ctx_, segpool_);
+            seg_cap_ = cap;
+            segpool_ = ctx_->createBuffer(VkDeviceSize(cap) * 48, kSsbo, false);
+            if (W_ > 0) write_descriptors();
+        }
+        if (wanted > wedge_cap_ && wedge_cap_ < kMaxWedges) {
+            uint32_t cap = wedge_cap_;
+            while (cap < wanted + wanted / 4 && cap < kMaxWedges) cap *= 2;
+            vkDeviceWaitIdle(ctx_->device);
+            destroy(*ctx_, wedges_);
+            wedge_cap_ = cap;
+            wedges_ = ctx_->createBuffer(VkDeviceSize(cap) * 64, kSsbo, false);
+            if (W_ > 0) write_descriptors();
+        }
+    }
     ensure_targets(rs.width, rs.height, rs.quality == Quality::Realtime ? 2 : 1);
     bool keep = rs.accumulate && have_last_ && !scene_dirty_ && same_view(cam, last_cam_) && same_light(rs, last_rs_);
     if (!have_last_ || !same_view(cam, last_cam_) || rs.width != last_rs_.width || rs.height != last_rs_.height)
@@ -459,7 +957,26 @@ void Renderer2D::render(const Camera2& cam, const RenderSettings2& rs_in, VkComm
 bool Renderer2D::render_to_rgba8(const Camera2& cam, const RenderSettings2& rs_in, std::vector<uint8_t>& out) {
     Context& c = *ctx_;
     RenderSettings2 rs = rs_in;
-    const uint32_t nb = prepare(cam, rs), chunk = 4;  // a few batches per submit: no driver timeout
+    const uint32_t nb = rs.method == Method::Wedge ? 1 : prepare(cam, rs), chunk = 4;  // a few batches per submit: no driver timeout
+    if (rs.method == Method::Wedge) {
+        // One frame; if the wedge buffer overflowed, prepare() grows it and we render again.
+        const int attempts = 4;
+        for (int attempt = 0; attempt < attempts; ++attempt) {
+            prepare(cam, rs);
+            VkCommandBuffer cmd = c.beginOneShot();
+            record_range(cam, rs, cmd, 0, 1, true, true);
+            c.endOneShot(cmd);
+            vmaInvalidateAllocation(c.allocator, wanted_host_.alloc, 0, VK_WHOLE_SIZE);
+            const uint32_t wanted = static_cast<const uint32_t*>(wanted_host_.mapped)[4];
+            const uint32_t segs = static_cast<const uint32_t*>(wanted_host_.mapped)[19];
+            if ((wanted <= wedge_cap_ || wedge_cap_ >= kMaxWedges) && (segs <= seg_cap_ || seg_cap_ >= (1u << 21))) break;
+            if (attempt + 1 == attempts) break;  // keep what fitted
+            frame_in_accum_ = 0;  // redo this frame from scratch
+            rays_total_ = 0;
+            have_last_ = false;
+        }
+        return readback_rgba8(out);
+    }
     for (uint32_t b = 0; b < nb; b += chunk) {
         VkCommandBuffer cmd = c.beginOneShot();
         record_range(cam, rs, cmd, b, std::min(nb, b + chunk), b == 0, b + chunk >= nb);
@@ -486,6 +1003,32 @@ bool Renderer2D::readback_rgba8(std::vector<uint8_t>& out) {
     c.destroyBuffer(rb);
     fetch_timestamps();
     return true;
+}
+
+Renderer2D::WedgeStats Renderer2D::wedge_stats() {
+    WedgeStats st;
+    st.pairs = n_pairs_;
+    st.bvh_nodes = wnode_count_;
+    st.bvh_prims = wprim_count_;
+    if (!draw_args_.buffer) return st;
+    Context& c = *ctx_;
+    Buffer rb = make_readback(c, 2048);
+    VkCommandBuffer cmd = c.beginOneShot();
+    fullBarrier(cmd);
+    VkBufferCopy region{0, 0, 2048};
+    vkCmdCopyBuffer(cmd, draw_args_.buffer, rb.buffer, 1, &region);
+    fullBarrier(cmd);
+    c.endOneShot(cmd);
+    vmaInvalidateAllocation(c.allocator, rb.alloc, 0, VK_WHOLE_SIZE);
+    const uint32_t* a = static_cast<const uint32_t*>(rb.mapped);
+    st.drawn = a[1];
+    st.wanted = a[4];
+    st.traces = a[5];
+    st.unresolved = a[6];
+    st.full_paths = a[7];
+    for (uint32_t r = 0; r < refine_rounds_; ++r) st.intervals_per_round.push_back(a[200 + r]);
+    c.destroyBuffer(rb);
+    return st;
 }
 
 bool Renderer2D::readback_linear(std::vector<float>& rgb) {

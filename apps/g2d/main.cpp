@@ -1,9 +1,11 @@
 // d3_g2d: demo / benchmark front-end of d3graphics2d (headless, no window needed).
 //
 //   d3_g2d --bench-g2d [--scene prism] [--size 1920x1080] [--rays N] [--frames N]
-//       Realtime GPU time (median gpu_ms), then one Offline frame at 2560x1440.
+//       Realtime GPU time (median gpu_ms, per pass), then one Offline frame at 2560x1440
+//       (--no-offline: skip it).
 //   d3_g2d --g2d-shot <scene> out.png [--size WxH] [--rays N] [--quality realtime|offline]
 //          [--time T] [--bounces N] [--seed S] [--ev EV] [--haze H] [--cpu]
+//          [--method wedge|rays]  (light transport of the GPU renderer, default wedge)
 //       Renders a built-in scene (prism, mirror, glass, kinex) to a PNG. --cpu: CPU reference.
 //   d3_g2d --g2d-seq <scene> <dir> [--fps 120] [--frames 300] [--from I] [--to J] [--size WxH]
 //          [--rays N] [--quality realtime|offline]
@@ -29,7 +31,7 @@ using Clock = std::chrono::steady_clock;
 
 namespace {
 struct Options {
-    bool bench = false, cpu = false, validation = false, seq = false;
+    bool bench = false, no_offline = false, cpu = false, validation = false, seq = false;
     std::string scene = "prism", out;
     float fps = 120;
     int from = 0, to = -1;
@@ -37,6 +39,8 @@ struct Options {
     float time = 0, ev = -100, haze = -1;
     uint32_t seed = 1;
     int quality = -1;  // 0 realtime, 1 offline
+    int method = 0;    // 0 wedge, 1 rays
+    int wlayers = 0, wsamples = 0, wrefine = -1;
 };
 
 double ms_since(Clock::time_point t0) { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); }
@@ -63,6 +67,9 @@ int run_bench(Renderer2D& r, d3::gfx::Context& ctx, const DemoScene& ds, RenderS
     rs.rays_per_frame = o.rays > 0 ? o.rays : 1 << 18;
     rs.quality = Quality::Realtime;
     if (o.bounces >= 0) rs.max_bounces = o.bounces;
+    rs.wedge_layers = o.wlayers;
+    rs.wedge_samples = o.wsamples;
+    rs.wedge_refine = o.wrefine;
     VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     ai.commandPool = ctx.pool;
     ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
@@ -92,6 +99,17 @@ int run_bench(Renderer2D& r, d3::gfx::Context& ctx, const DemoScene& ds, RenderS
     std::printf("BENCH g2d %s scene=%s Realtime %dx%d rays=%d bounces=%d: gpu_ms median %.3f mean %.3f min %.3f max %.3f\n",
                 ctx.deviceName.c_str(), o.scene.c_str(), rs.width, rs.height, rs.rays_per_frame, rs.max_bounces,
                 ms[ms.size() / 2], mean, ms.front(), ms.back());
+    std::printf("  passes (last frame):");
+    for (auto& p : r.pass_times()) std::printf(" %s %.3f", p.name, p.ms);
+    if (rs.method == Method::Wedge) {
+        auto ws = r.wedge_stats();
+        std::printf(" | pairs %u wedges %u (wanted %u) traces %u unresolved %u full %u bvh %u/%u", ws.pairs, ws.drawn,
+                    ws.wanted, ws.traces, ws.unresolved, ws.full_paths, ws.bvh_nodes, ws.bvh_prims);
+        std::printf(" | intervals/round");
+        for (uint32_t v : ws.intervals_per_round) std::printf(" %u", v);
+    }
+    std::printf("\n");
+    if (o.no_offline) return 0;
     RenderSettings2 off = rs;  // one Offline frame in the splash format
     off.width = 2560;
     off.height = 1440;
@@ -136,6 +154,11 @@ int main(int argc, char** argv) {
         else if (a == "--seed") o.seed = uint32_t(std::strtoul(next(), nullptr, 10));
         else if (a == "--quality") o.quality = std::string(next()) == "offline" ? 1 : 0;
         else if (a == "--cpu") o.cpu = true;
+        else if (a == "--no-offline") o.no_offline = true;
+        else if (a == "--wlayers") o.wlayers = std::clamp(std::atoi(next()), 0, 4096);
+        else if (a == "--wsamples") o.wsamples = std::clamp(std::atoi(next()), 0, 65536);
+        else if (a == "--wrefine") o.wrefine = std::clamp(std::atoi(next()), -1, 16);
+        else if (a == "--method") o.method = std::string(next()) == "rays" ? 1 : 0;
         else if (a == "--validation") o.validation = true;
         else {
             std::fprintf(stderr, "unknown option %s\n", a.c_str());
@@ -160,6 +183,10 @@ int main(int argc, char** argv) {
     rs.surface_gain = ds.surface_gain;
     rs.glow = ds.glow;
     rs.seed = o.seed;
+    rs.method = o.method == 1 ? Method::Rays : Method::Wedge;
+    rs.wedge_layers = o.wlayers;
+    rs.wedge_samples = o.wsamples;
+    rs.wedge_refine = o.wrefine;
 
     if (o.cpu) {
         rs.width = o.w > 0 ? o.w : 640;
@@ -243,6 +270,11 @@ int main(int argc, char** argv) {
             std::printf("g2d shot %s -> %s (%dx%d, %s, %d rays): %.1f ms wall, gpu %.1f ms\n", o.scene.c_str(),
                         o.out.c_str(), rs.width, rs.height, rs.quality == Quality::Offline ? "offline" : "realtime",
                         rs.rays_per_frame, wall, r.last_gpu_ms());
+            if (rs.method == Method::Wedge) {
+                auto ws = r.wedge_stats();
+                std::printf("  wedge: pairs %u wedges %u (wanted %u) rays %u unresolved %u\n", ws.pairs, ws.drawn, ws.wanted,
+                            ws.traces, ws.unresolved);
+            }
         }
         r.shutdown();
     }

@@ -1,0 +1,59 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// d3graphics2d wedge method, after the counting pass of a refinement round: per interval
+// (wedges, children) counts -> exclusive offsets (in place). Then the round's wedges are
+// added to the running total, the children become the next round's intervals (and half as
+// many midpoint rays to trace), with their dispatch sizes, and the draw arguments are
+// updated (6 vertices per wedge, capped). State words: see g2d_wedge.comp.
+#include "g2d_common.glsl"
+
+layout(local_size_x = 1024) in;
+
+shared uvec2 partial[1024];
+
+void main() {
+    const uint round_ = pc.wedge_mode >> 4u;
+    uint t = gl_LocalInvocationID.x;
+    uint n = round_ == 0u ? pc.n_pairs : draw_args[9];
+    uint chunk = (n + 1023u) / 1024u;
+    uint b = t * chunk, e = min(b + chunk, n);
+    uvec2 sum = uvec2(0u);
+    for (uint i = b; i < e; ++i) sum += uvec2(pair_count[i * 2u], pair_count[i * 2u + 1u]);
+    partial[t] = sum;
+    barrier();
+    for (uint off = 1u; off < 1024u; off <<= 1u) {  // Hillis-Steele inclusive scan
+        uvec2 v = t >= off ? partial[t - off] : uvec2(0u);
+        barrier();
+        partial[t] += v;
+        barrier();
+    }
+    uvec2 run = partial[t] - sum;  // exclusive
+    for (uint i = b; i < e; ++i) {
+        uvec2 c = uvec2(pair_count[i * 2u], pair_count[i * 2u + 1u]);
+        pair_count[i * 2u] = run.x;
+        pair_count[i * 2u + 1u] = run.y;
+        run += c;
+    }
+    if (t == 1023u) {
+        uint before = round_ == 0u ? 0u : draw_args[4];
+        uint total = before + partial[1023].x;
+        uint next = min(partial[1023].y, draw_args[10]) & ~1u;  // children come in pairs
+        draw_args[8] = before;
+        draw_args[11] = next;
+        draw_args[200u + min(round_, 31u)] = n;  // diagnostics: intervals per round
+        draw_args[15] = draw_args[14];  // ids of this round's midpoint rays start here
+        draw_args[14] += next / 2u;
+        draw_args[4] = total;
+        draw_args[0] = 6u;
+        draw_args[1] = min(total, pc.wedge_cap);
+        draw_args[2] = 0u;
+        draw_args[3] = 0u;
+        uint r1 = 32u + 8u * (round_ + 1u);
+        draw_args[r1] = (next + 63u) / 64u;  // intervals of the next round
+        draw_args[r1 + 1u] = 1u;
+        draw_args[r1 + 2u] = 1u;
+        draw_args[r1 + 4u] = (next / 2u + 63u) / 64u;  // its rays to trace first
+        draw_args[r1 + 5u] = 1u;
+        draw_args[r1 + 6u] = 1u;
+    }
+}

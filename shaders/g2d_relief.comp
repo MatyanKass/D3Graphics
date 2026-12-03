@@ -1,0 +1,34 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// d3graphics2d wedge method: per accumulation pixel, the raised relief under it (from the
+// mask at the pixel's centre), packed for g2d_wedge.frag: bevel normal, face gain, glass
+// flag and specular exponent. Cached with the mask (scene / camera / size changes only).
+//   x: snorm16 N.xy (N.z = sqrt(1 - x^2 - y^2) >= 0: exactly unit, sharp highlights need it)
+//   y: half (e, 1; e < 0: glass)   z: half gain.rg   w: half (gain.b, 0)   y == 0: no relief.
+#include "g2d_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (q.x >= pc.acc_size.x || q.y >= pc.acc_size.y) return;
+    int fx = min(int((float(q.x) + 0.5) * float(pc.div)), pc.out_size.x - 1);
+    int fy = min(int((float(q.y) + 0.5) * float(pc.div)), pc.out_size.y - 1);
+    vec4 mk = mask[fy * pc.out_size.x + fx];
+    uvec4 r = uvec4(0u);
+    int si = int(mk.x);
+    if (si >= 0 && mk.y >= 0.0) {
+        Shape sh = shapes[si];
+        if (sh.geo.w > 0.0) {
+            Material m = materials[sh.meta.y];
+            vec3 gain = sh.geo.w * m.albedo.rgb;
+            bool gl = int(m.albedo.w + 0.5) == 2;
+            float rough = gl ? 0.08 : m.emission.w;
+            float e = min(256.0, 2.0 / (rough * rough + 0.004));
+            vec3 N = bevel_normal(mk.zw, mk.y, sh.geo.x, sh.geo.y);
+            r = uvec4(packSnorm2x16(N.xy), packHalf2x16(vec2(gl ? -e : e, 1.0)), packHalf2x16(gain.rg),
+                      packHalf2x16(vec2(gain.b, 0.0)));
+        }
+    }
+    reliefs[q.y * pc.acc_size.x + q.x] = r;
+}

@@ -1,0 +1,14 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// d3graphics2d wedge method: adds the light rasterised by the wedges into the float running
+// sum (pc.fp_scale: rasteriser units -> accumulator units).
+#include "g2d_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (q.x >= pc.acc_size.x || q.y >= pc.acc_size.y) return;
+    vec3 v = texelFetch(wedgeLight, q, 0).rgb;
+    if (v.x != 0.0 || v.y != 0.0 || v.z != 0.0) accF[q.y * pc.acc_size.x + q.x] += vec4(v * pc.fp_scale, 0.0);
+}

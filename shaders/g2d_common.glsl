@@ -3,7 +3,7 @@
 
 struct Prim {
     vec4 ab;     // a.xy, b.xy (circle: centre, radius in b.x)
-    ivec4 meta;  // kind (0 edge, 1 circle, 2 two-sided segment), shape
+    ivec4 meta;  // kind (0 edge, 1 circle, 2 two-sided segment), shape, 1: edge of an opaque relief
 };
 struct Node {
     vec4 box;    // bmin.xy, bmax.xy
@@ -26,20 +26,43 @@ struct Light {
     vec4 col_rgb;    // rgb, spectral flag
     uvec4 range;     // first ray, ray count, media count, beam softness (float bits)
     ivec4 media;     // medium stack at the light, outermost first
+    uvec4 wedge;     // wedge method: first pair, layers, samples per layer, pairs per layer
 };
 
+// Raster stages (g2d_wedge.vert/.frag) define G2D_RASTER: they only read buffers.
+#ifdef G2D_RASTER
+#define G2D_RW readonly
+#else
+#define G2D_RW
+#endif
 layout(std430, set = 0, binding = 0) readonly buffer Prims { Prim prims[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Nodes { Node nodes[]; };
 layout(std430, set = 0, binding = 2) readonly buffer PrimIndex { uint prim_index[]; };
 layout(std430, set = 0, binding = 3) readonly buffer Shapes { Shape shapes[]; };
 layout(std430, set = 0, binding = 4) readonly buffer Materials { Material materials[]; };
 layout(std430, set = 0, binding = 5) readonly buffer Lights { Light lights[]; };
-layout(std430, set = 0, binding = 6) buffer AccumU { uint accU[]; };   // fixed point RGB per accumulation pixel
-layout(std430, set = 0, binding = 7) buffer AccumF { vec4 accF[]; };   // float running sum per accumulation pixel
-layout(std430, set = 0, binding = 8) buffer Mask { vec4 mask[]; };     // per output pixel: shape, signed depth (m), outward normal
+layout(std430, set = 0, binding = 6) G2D_RW buffer AccumU { uint accU[]; };   // fixed point RGB per accumulation pixel
+layout(std430, set = 0, binding = 7) G2D_RW buffer AccumF { vec4 accF[]; };   // float running sum per accumulation pixel
+layout(std430, set = 0, binding = 8) G2D_RW buffer Mask { vec4 mask[]; };     // per output pixel: shape, signed depth (m), outward normal
+#ifndef G2D_RASTER
 layout(set = 0, binding = 9, rgba8) uniform writeonly image2D outImage;
-layout(std430, set = 0, binding = 10) buffer GlowA { vec4 glowA[]; };  // 1/4-res light, blurred in place via B
-layout(std430, set = 0, binding = 11) buffer GlowB { vec4 glowB[]; };
+#endif
+layout(std430, set = 0, binding = 10) G2D_RW buffer GlowA { vec4 glowA[]; };  // 1/4-res light, blurred in place via B
+layout(std430, set = 0, binding = 11) G2D_RW buffer GlowB { vec4 glowB[]; };
+// Wedge method: 4 x vec4 per wedge (see g2d_wedge.comp), per-pair counts/offsets, draw args.
+layout(std430, set = 0, binding = 12) G2D_RW buffer Wedges { vec4 wedges[]; };
+layout(std430, set = 0, binding = 13) G2D_RW buffer PairCounts { uint pair_count[]; };
+layout(std430, set = 0, binding = 14) G2D_RW buffer DrawArgs { uint draw_args[]; };  // VkDrawIndirectCommand
+layout(set = 0, binding = 15) uniform sampler2D wedgeLight;  // light rasterised by the wedges (fold)
+// BVH without the edges of opaque reliefs (the wedge tracer does not need them).
+layout(std430, set = 0, binding = 16) readonly buffer WNodes { Node wnodes[]; };
+layout(std430, set = 0, binding = 17) readonly buffer WPrimIndex { uint wprim_index[]; };
+// Wedge refinement: two interval lists (rounds ping-pong), see g2d_wedge.comp.
+layout(std430, set = 0, binding = 18) G2D_RW buffer Intervals { uint intervals[]; };
+layout(std430, set = 0, binding = 19) G2D_RW buffer RayTab { uvec2 ray_tab[]; };    // path of each ray in the pool
+layout(std430, set = 0, binding = 20) G2D_RW buffer SegPool { uvec4 segpool[]; };   // traced paths
+layout(std430, set = 0, binding = 21) G2D_RW buffer RayReq { uvec2 ray_req[]; };    // rays to trace next round
+layout(std430, set = 0, binding = 22) G2D_RW buffer Reliefs { uvec4 reliefs[]; };   // per accumulation pixel (g2d_relief.comp)
 
 layout(push_constant) uniform PC {
     vec2 view_lt;     // world x of the left edge, world y of the top edge
@@ -66,6 +89,10 @@ layout(push_constant) uniform PC {
     float glow;       // strength of the blurred light added back in resolve (0: off)
     uint glow_pass;   // g2d_glow.comp: 0 downsample, 1 horizontal, 2 vertical
     ivec2 glow_size;  // glow grid (output / 4)
+    uint n_pairs;     // wedge method: neighbouring ray pairs in the frame
+    uint wedge_cap;   // capacity of the wedge buffer (records)
+    uint refine;      // max bisection depth where neighbouring rays change topology
+    uint wedge_mode;  // g2d_wedge.comp: 0 count, 1 emit
 } pc;
 
 const float PI = 3.14159265358979323846;
@@ -151,7 +178,7 @@ bool box_hit(vec4 b, vec2 o, vec2 inv, float tmax) {
     float ty1 = (b.y - o.y) * inv.y, ty2 = (b.w - o.y) * inv.y;
     float t0 = max(min(tx1, tx2), min(ty1, ty2));
     float t1 = min(max(tx1, tx2), max(ty1, ty2));
-    return t1 >= max(t0, 0.0) && t0 < tmax;
+    return b.x <= b.z && b.y <= b.w && t1 >= max(t0, 0.0) && t0 < tmax;  // empty (inverted) boxes never hit
 }
 
 float hit_prim(Prim p, vec2 o, vec2 d, out vec2 n) {
