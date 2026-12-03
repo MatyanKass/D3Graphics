@@ -238,6 +238,51 @@ void emit_bevel(vec2 pa, vec2 pb, vec4 ndA, vec4 ndB, vec3 dA, vec3 dB, uint met
     put(vec4(qa, qb), vec4(n, d), vec4(dA, 1.0), vec4(dB, uintBitsToFloat(meta)));
 }
 
+// Bounce::Glow (pc.flags & 4): the light a beam (or single ray) leaves on a diffuse surface,
+// splatted along the hit chord into the bounce grid (accU, one cell per 8x8 output pixels,
+// fixed point; integer atomics keep the image deterministic), 1.5 cells off the surface.
+// g2d_bounce.comp spreads it into a soft pool. Emit pass only (the count pass draws nothing).
+const float BOUNCE_FP = 65536.0;  // g2d_bounce.comp
+void bounce_add(ivec2 c, vec3 e) {
+    ivec2 G = (pc.out_size + 7) / 8;
+    if (c.x < 0 || c.y < 0 || c.x >= G.x || c.y >= G.y) return;
+    uvec3 q = uvec3(min(round(max(e, vec3(0.0)) * BOUNCE_FP), vec3(2147483648.0)));
+    uint i = uint(c.y * G.x + c.x) * 3u;
+    if (q.x != 0u) atomicAdd(accU[i], q.x);
+    if (q.y != 0u) atomicAdd(accU[i + 1u], q.y);
+    if (q.z != 0u) atomicAdd(accU[i + 2u], q.z);
+}
+void deposit_bounce(vec2 pa, vec2 pb, vec4 ndA, vec4 ndB, vec3 dA, vec3 dB) {
+    if ((pc.flags & 4u) == 0u || (pc.wedge_mode & 15u) != 1u) return;
+    if (max(max(dA.x, dA.y), max(max(dA.z, dB.x), max(dB.y, dB.z))) <= 0.0) return;
+    float cell = 8.0 / float(pc.div);  // accumulation pixels per cell
+    vec2 n = safe_normalize(ndA.xy + ndB.xy);
+    vec2 off = vec2(n.x, -n.y) * 1.5 - 0.5;  // off the surface; cell centres at integers
+    vec2 ga = to_px(pa) / cell + off, gb = to_px(pb) / cell + off;
+    vec2 G = vec2((pc.out_size + 7) / 8);
+    if (max(ga.x, gb.x) < -2.0 || max(ga.y, gb.y) < -2.0 || min(ga.x, gb.x) > G.x + 1.0 || min(ga.y, gb.y) > G.y + 1.0)
+        return;
+    int ns = int(clamp(ceil(length(gb - ga)), 1.0, 64.0));
+    for (int i = 0; i < ns; ++i) {
+        float t = (float(i) + 0.5) / float(ns);
+        vec2 g = mix(ga, gb, t);
+        vec3 e = mix(dA, dB, t) / float(ns);
+        ivec2 c = ivec2(floor(g));
+        vec2 f = g - vec2(c);
+        bounce_add(c, e * ((1.0 - f.x) * (1.0 - f.y)));
+        bounce_add(c + ivec2(1, 0), e * (f.x * (1.0 - f.y)));
+        bounce_add(c + ivec2(0, 1), e * ((1.0 - f.x) * f.y));
+        bounce_add(c + ivec2(1, 1), e * (f.x * f.y));
+    }
+}
+// What a pair (or single ray) leaves on the surface it ends at: the bevel glint and, on
+// diffuse surfaces, the bounce. Kind 3: a diffuse segment (no bevel, bounce only).
+void surface(vec2 pa, vec2 pb, vec4 ndA, vec4 ndB, vec3 dA, vec3 dB, uint meta) {
+    uint kind = meta & 3u;
+    if (kind != 3u) emit_bevel(pa, pb, ndA, ndB, dA, dB, meta);
+    if (kind == 0u || kind == 3u) deposit_bounce(pa, pb, ndA, ndB, dA, dB);
+}
+
 // ---- deterministic path tracing of one ray (all Fresnel branches) ---------------------
 
 uint hash2(uint a, uint b) { return hash_u32(a ^ hash_u32(b + 0x9e3779b9u)); }
@@ -361,6 +406,14 @@ void trace_ray(int slot, int li, uint layer, float u, float lambda, float sec, v
             if (mk == 0) {  // diffuse: cosine lobe (sin uniform), stratified, the same for the layer
                 dep = w * m.albedo.rgb;
                 dep_kind = 0;
+                if ((pc.flags & 2u) != 0u) {
+                    // Bounce::Glow: the path ends here; what it leaves becomes a soft pool
+                    // (deposit_bounce) instead of a fan of beams. Segments: kind 3 (no bevel).
+                    bool seg = shapes[h.shape].meta.x == 2;
+                    S_dep[slot][cur] = vec4(dep, uintBitsToFloat(uint(h.shape) * 4u + (seg ? 3u : 0u)));
+                    S_nd[slot][cur] = vec4(nf, din);
+                    break;
+                }
                 float jit = u01(hash3(layer_rng, b, 0xD1FFu));
                 int K = fanned ? 1 : DIFF_K;  // the first diffuse bounce fans out into K beams
                 vec3 wk = w * m.albedo.rgb / float(K);
@@ -821,8 +874,8 @@ void main() {
                       S_w[1][j].rgb * span);
             uint ma = seg_meta(0, i);
             if (ma != 0xFFFFFFFFu && ma == seg_meta(1, j))
-                emit_bevel(S_ab[0][i].zw, S_ab[1][j].zw, seg_nd(0, i), seg_nd(1, j), seg_dep(0, i).rgb * span,
-                           seg_dep(1, j).rgb * span, ma);
+                surface(S_ab[0][i].zw, S_ab[1][j].zw, seg_nd(0, i), seg_nd(1, j), seg_dep(0, i).rgb * span,
+                        seg_dep(1, j).rgb * span, ma);
         }
     }
     if (!split) {
@@ -838,7 +891,7 @@ void main() {
                 if (ma != 0xFFFFFFFFu) {
                     vec3 dv = seg_dep(sl, i).rgb * (0.5 * span);
                     vec4 nd = seg_nd(sl, i);
-                    emit_bevel(S_ab[sl][i].zw, S_ab[sl][i].zw, nd, nd, dv, dv, ma);
+                    surface(S_ab[sl][i].zw, S_ab[sl][i].zw, nd, nd, dv, dv, ma);
                 }
             }
         }

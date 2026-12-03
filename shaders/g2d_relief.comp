@@ -10,7 +10,7 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 
 void main() {
-    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy) + ivec2(pc.first_ray & 0xFFFFu, pc.first_ray >> 16);  // as g2d_mask
     if (q.x >= pc.acc_size.x || q.y >= pc.acc_size.y) return;
     int fx = min(int((float(q.x) + 0.5) * float(pc.div)), pc.out_size.x - 1);
     int fy = min(int((float(q.y) + 0.5) * float(pc.div)), pc.out_size.y - 1);

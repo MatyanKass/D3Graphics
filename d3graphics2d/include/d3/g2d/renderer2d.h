@@ -30,10 +30,18 @@ public:
     void shutdown();
     ~Renderer2D() { shutdown(); }
 
-    // Geometry, materials and lights (blocking upload). Resets accumulation. An invalid
+    // Geometry, materials and lights. Does not wait for the GPU: the scene is converted and
+    // compared with the previous one on the CPU, and the next render() / render_to_rgba8()
+    // copies only the changed bytes (through a staging ring, inside its own command buffer).
+    // When only positions change (same shapes, primitives and materials, e.g. moving
+    // objects) the BVH is refitted instead of rebuilt. Resets accumulation. An invalid
     // scene (validate_scene: not finite, beyond Limits2, bad indices) is refused: false,
     // last_error() says why, and an empty scene is used instead.
+    // Frames in flight: at most kUploadRing - 1 command buffers recorded by render() may
+    // still run on the GPU when render() is called again (staging buffers are reused after
+    // kUploadRing frames). Buffers only grow; growing waits for the device once.
     bool upload(const Scene2& scene);
+    static constexpr int kUploadRing = 3;
     // Records the frame into cmd (outside a render pass). With settings.accumulate and
     // nothing changed since the last call, adds to the previous frames. Invalid settings
     // or camera (validate_settings) record nothing and set last_error().
@@ -76,7 +84,7 @@ private:
     void record_range(const Camera2& cam, const RenderSettings2& rs, VkCommandBuffer cmd, uint32_t batch_begin,
                       uint32_t batch_end, bool begin_frame, bool end_frame);
     void fill_pc(PC& pc, const Camera2& cam, const RenderSettings2& rs) const;
-    void record_wedges(VkCommandBuffer cmd, PC& pc);
+    void record_wedges(VkCommandBuffer cmd, PC& pc, const RenderSettings2& rs);
     void ensure_wedge_buffers(uint32_t n_pairs);
     void fetch_timestamps();
     void mark(VkCommandBuffer cmd, const char* name);  // timestamp after the pass just recorded
@@ -119,7 +127,33 @@ private:
     uint32_t n_lights_ = 0, n_shapes_ = 0;
     float total_power_ = 0;
     float dispersion_ = 0;  // strongest glass dispersion of the scene (wedge layers)
-    bool scatter_ = false;  // the scene has diffuse / rough surfaces (wedge layers)
+    bool diffuse_ = false;  // the scene has diffuse surfaces (wedge layers with Bounce::Beams, bounce glow)
+    bool rough_ = false;    // the scene has rough mirrors (wedge layers)
+
+    // Scene buffers: a CPU copy of what each device buffer holds and the byte range that
+    // changed since the last recorded frame (record_uploads copies it in the frame).
+    enum : int { kPrims, kNodes, kIndex, kShapes, kMaterials, kWNodes, kWIndex, kLights, kStaged };
+    struct Staged {
+        std::vector<uint8_t> host;
+        size_t lo = 0, hi = 0;  // dirty bytes [lo, hi)
+    };
+    Staged staged_[kStaged];
+    d3::gfx::Buffer upload_ring_[kUploadRing];  // host-visible staging, one per frame in flight
+    uint32_t upload_frame_ = 0;
+    struct StageResult {
+        bool changed = false, grown = false;
+    };
+    d3::gfx::Buffer& staged_buffer(int slot);
+    StageResult stage(int slot, const void* data, size_t bytes);
+    void record_uploads(VkCommandBuffer cmd);
+    Scene2 wscene_;                // wedge BVH: the scene's primitives without opaque relief edges
+    std::vector<uint32_t> worig_;  // its primitives -> scene primitives
+    uint32_t refits_ = 0;          // refits since the last full BVH build
+    // World box (min x, min y, max x, max y) where moved shapes need the mask redone (empty:
+    // min > max); mask_dirty_ redoes all of it.
+    float mask_rect_[4] = {1e30f, 1e30f, -1e30f, -1e30f};
+    float record_bounce(VkCommandBuffer cmd, const PC& pc, const RenderSettings2& rs);  // returns the fold scale
+    VkPipeline bounce_ = VK_NULL_HANDLE;
 
     // Change detection for accumulation / mask caching.
     bool scene_dirty_ = true, mask_dirty_ = true;
@@ -135,6 +169,7 @@ private:
     uint32_t lights_for_rays_ = 0;
     uint64_t lights_cfg_ = ~0ull;  // wedge layer/sample configuration of the uploaded lights
     void upload_lights(uint32_t total_rays, const RenderSettings2& rs, float px_per_m);
+    bool bounce_on(const RenderSettings2& rs) const;  // Bounce::Glow passes run this frame
 };
 
 }  // namespace d3::g2d

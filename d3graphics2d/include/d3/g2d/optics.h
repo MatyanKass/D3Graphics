@@ -181,6 +181,10 @@ public:
     void clear();
     // Builds the BVH; call after adding geometry (intersect() calls it lazily too).
     void build();
+    // After primitives moved (same count and order as at build()): recomputes the boxes of
+    // the existing tree bottom-up instead of building a new one. false when there is no tree
+    // for these primitives (nothing changed).
+    bool refit();
 
     bool contains(int shape, vec2 p) const;
     // Glass materials whose shapes contain p, outermost (largest) first: the medium stack.
@@ -217,6 +221,16 @@ enum class Quality { Realtime, Offline };
 //          noisy, slow; kept for comparisons and the CPU-reference tests).
 enum class Method { Wedge, Rays };
 
+// Wedge method: what a diffuse surface does with the light that hits it.
+//   Glow:  a soft pool of light around the hit: the light the surface scatters into the haze
+//          within bounce_radius, splatted into a low-resolution grid and spread by one blur
+//          (cost independent of the scene; default). Its energy is that of a Lambertian
+//          bounce whose rays travel bounce_radius; it is not occluded.
+//   Beams: the bounce fans out into beams that travel on until they hit something (closer to
+//          the ray method, but streaks across the view and several ms per frame).
+// The ray method (and the CPU reference) always bounce with rays.
+enum class Bounce { Glow, Beams };
+
 struct RenderSettings2 {
     int width = 1280, height = 720;
     int rays_per_frame = 1 << 18;
@@ -233,6 +247,8 @@ struct RenderSettings2 {
     // Wedge method (0 = automatic by quality): layers (wavelengths) of spectral lights,
     // rays per layer before refinement, bisection depth at topology changes.
     int wedge_layers = 0, wedge_samples = 0, wedge_refine = -1;
+    Bounce bounce = Bounce::Glow;  // wedge method: what diffuse surfaces do (see Bounce)
+    float bounce_radius = 1.2f;    // Bounce::Glow: how far the bounced light reaches (m)
 };
 
 // true when the settings and camera are finite and within Limits2 (see validate_scene).

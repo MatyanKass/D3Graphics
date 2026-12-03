@@ -183,8 +183,11 @@ bool validate_settings(const RenderSettings2& rs, const Camera2& cam, std::strin
     if (rs.max_bounces > Limits2::kMaxBounces) return fail(error, "settings: max_bounces above 64");
     if (rs.wedge_layers > 4096 || rs.wedge_samples > 65536 || rs.wedge_refine > 16)
         return fail(error, "settings: wedge sampling out of range");
-    if (uint32_t(rs.quality) > uint32_t(Quality::Offline) || uint32_t(rs.method) > uint32_t(Method::Rays))
-        return fail(error, "settings: unknown quality / method");
+    if (uint32_t(rs.quality) > uint32_t(Quality::Offline) || uint32_t(rs.method) > uint32_t(Method::Rays) ||
+        uint32_t(rs.bounce) > uint32_t(Bounce::Beams))
+        return fail(error, "settings: unknown quality / method / bounce");
+    if (!fin(rs.bounce_radius) || rs.bounce_radius < 0 || rs.bounce_radius > Limits2::kMaxCoord)
+        return fail(error, "settings: bounce_radius not finite or out of range");
     for (float v : {rs.haze, rs.exposure_ev, rs.ambient, rs.surface_gain, rs.glow})
         if (!fin(v)) return fail(error, "settings: haze / exposure / ambient / surface_gain / glow not finite");
     if (rs.haze < 0 || rs.haze > Limits2::kMaxGain || std::fabs(rs.exposure_ev) > 64 || rs.ambient < 0 ||
@@ -390,6 +393,36 @@ void Scene2::build() {
         stack.push_back({l + 1, it.first + left, it.count - left});
     }
     built = true;
+}
+
+bool Scene2::refit() {
+    if (!built || nodes.empty() || prims.empty() || prim_index.size() != prims.size()) return false;
+    const float pad = 1e-5f;  // as build()
+    // build() appends children after their parent: bottom-up is reverse order.
+    for (size_t k = nodes.size(); k-- > 0;) {
+        BvhNode2& nd = nodes[k];
+        vec2 bmin(1e30f, 1e30f), bmax(-1e30f, -1e30f);
+        if (nd.count > 0) {
+            for (int i = nd.left_or_first; i < nd.left_or_first + nd.count; ++i) {
+                vec2 mn, mx;
+                prim_bounds(prims[prim_index[size_t(i)]], mn, mx);
+                grow(bmin, bmax, mn);
+                grow(bmin, bmax, mx);
+            }
+            nd.bmin = bmin - vec2(pad, pad);
+            nd.bmax = bmax + vec2(pad, pad);
+        } else {
+            const BvhNode2& l = nodes[size_t(nd.left_or_first)];
+            const BvhNode2& r = nodes[size_t(nd.left_or_first) + 1];
+            grow(bmin, bmax, l.bmin);
+            grow(bmin, bmax, l.bmax);
+            grow(bmin, bmax, r.bmin);
+            grow(bmin, bmax, r.bmax);
+            nd.bmin = bmin;
+            nd.bmax = bmax;
+        }
+    }
+    return true;
 }
 
 bool Scene2::contains(int shape, vec2 p) const {

@@ -11,9 +11,16 @@
 #include "d3/g2d/renderer2d.h"
 #include "g2d_test.h"
 
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "stb_image_write.h"
+
 using namespace d3::g2d;
 
 static Renderer2D* g_r = nullptr;
+
+static bool write_png(const char* path, int W, int H, const std::vector<uint8_t>& px) {
+    return stbi_write_png(path, W, H, 4, px.data(), W * 4) != 0;
+}
 
 static bool render_linear(const Scene2& s, const Camera2& cam, const RenderSettings2& rs, std::vector<float>& lin) {
     g_r->upload(s);
@@ -132,8 +139,10 @@ G2D_TEST(wedge_energy_matches_rays_per_feature) {
         }
         s.build();
         std::vector<float> ref, w;
+        RenderSettings2 wrs = settings(W, H, Method::Wedge);
+        wrs.bounce = Bounce::Beams;  // the same transport as the rays (the glow: bounce_glow_* below)
         G2D_CHECK(render_linear(s, cam, settings(W, H, Method::Rays), ref));
-        G2D_CHECK(render_linear(s, cam, settings(W, H, Method::Wedge), w));
+        G2D_CHECK(render_linear(s, cam, wrs, w));
         Diff d = compare(ref, w, W, H, 8);
         std::printf("  %-24s energy wedge/rays %.4f, block L1 %.2f%%\n", name, d.energy, 100 * d.rel_l1);
         G2D_CHECK(d.finite);
@@ -325,6 +334,111 @@ G2D_TEST(wedge_same_seed_same_image) {
     auto ws = g_r->wedge_stats();
     std::printf("  %u wedges, %u rays\n", ws.drawn, ws.traces);
     G2D_CHECK(ws.traces > ws.pairs);  // refinement rounds ran
+}
+
+// Bounce::Glow against the CPU reference. A narrow beam falls straight down onto a diffuse
+// floor; in the reference an absorbing half ring of radius R around the hit stops every
+// bounced ray after exactly R, which is the light the glow stands for (a Lambertian bounce
+// whose rays travel R). Energy of the bounce = image(diffuse floor) - image(absorbing floor),
+// with bevel glints off (surface_gain 0). Also: the glow stays a pool (no light beyond 2.5 R
+// apart from the beam itself), and it costs no extra wedges.
+static double total(const std::vector<float>& img) {
+    double s = 0;
+    for (float v : img) s += v;
+    return s;
+}
+static Scene2 floor_scene(Surf floor_kind, float R, bool ring) {
+    Scene2 s;
+    int fl = add_mat(s, floor_kind, vec3(0.7f, 0.7f, 0.7f));
+    s.add_polygon({Polygon2{{vec2(-12, -1.6f), vec2(12, -1.6f), vec2(12, -1), vec2(-12, -1)}}}, fl);
+    if (ring) {
+        int ab = add_mat(s, Surf::Absorber, vec3(0, 0, 0));
+        Polygon2 p;  // half ring, R .. R + 0.2, a little below the floor top at both ends
+        const int n = 128;
+        for (int i = 0; i <= n; ++i) {
+            float a = -0.05f + (3.14159265f + 0.1f) * i / n;
+            p.pts.push_back(vec2(std::cos(a) * (R + 0.2f), -1 + std::sin(a) * (R + 0.2f)));
+        }
+        for (int i = n; i >= 0; --i) {
+            float a = -0.05f + (3.14159265f + 0.1f) * i / n;
+            p.pts.push_back(vec2(std::cos(a) * R, -1 + std::sin(a) * R));
+        }
+        s.add_polygon({p}, ab);
+    }
+    s.add_light(beam(vec2(0, -1 + 0.8f * R), vec2(0, -1), 0.08f));
+    s.build();
+    return s;
+}
+
+G2D_TEST(bounce_glow_energy_matches_cpu_reference) {
+    const int W = 320, H = 180;
+    const float R = 1.0f;
+    Camera2 cam{vec2(0, 0), 8.0f};
+    RenderSettings2 rs = settings(W, H, Method::Wedge);
+    rs.quality = Quality::Realtime;
+    rs.surface_gain = 0;
+    rs.bounce_radius = R;
+    RenderSettings2 ref_rs = settings(W, H, Method::Rays);
+    ref_rs.surface_gain = 0;
+    ref_rs.rays_per_frame = 1 << 20;
+    std::vector<float> glow, absorb;
+    G2D_CHECK(render_linear(floor_scene(Surf::Diffuse, R, false), cam, rs, glow));
+    const uint32_t wedges_glow = g_r->wedge_stats().drawn;
+    G2D_CHECK(render_linear(floor_scene(Surf::Absorber, R, false), cam, rs, absorb));
+    const uint32_t wedges_absorb = g_r->wedge_stats().drawn;
+    const std::vector<float> ref = render_reference(floor_scene(Surf::Diffuse, R, true), cam, ref_rs);
+    const std::vector<float> ref_ab = render_reference(floor_scene(Surf::Absorber, R, true), cam, ref_rs);
+    G2D_CHECK(!ref.empty() && !ref_ab.empty());
+    const double e_glow = total(glow) - total(absorb), e_ref = total(ref) - total(ref_ab);
+    const double beam = total(absorb);
+    // Analytic: albedo x R / (beam length) of the direct beam's haze light.
+    const double e_formula = 0.7 * R / (0.8 * R) * beam;
+    std::printf("  beam %.1f, bounce: glow %.2f, CPU reference %.2f, formula %.2f (glow/ref %.4f)\n", beam, e_glow,
+                e_ref, e_formula, e_ref > 0 ? e_glow / e_ref : 0.0);
+    G2D_NEAR(e_glow / e_ref, 1.0, 0.05);
+    G2D_NEAR(e_glow / e_formula, 1.0, 0.03);
+    // A pool: nearly all of the bounce within 2.5 R of the hit (outside the beam column).
+    const float k = H / 8.0f;
+    double far = 0;
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+            float wx = (x + 0.5f - W / 2) / k, wy = (H / 2 - y - 0.5f) / k;
+            if (std::fabs(wx) < 0.3f) continue;  // the beam
+            if (std::hypot(wx, wy + 1) > 2.5f * R) {
+                size_t i = (size_t(y) * W + x) * 3;
+                far += glow[i] + glow[i + 1] + glow[i + 2] - absorb[i] - absorb[i + 1] - absorb[i + 2];
+            }
+        }
+    std::printf("  beyond 2.5 R: %.3f%% of the bounce; wedges %u (absorbing floor %u)\n", 100 * far / e_glow,
+                wedges_glow, wedges_absorb);
+    G2D_CHECK(far < 0.01 * e_glow);
+    G2D_CHECK(wedges_glow <= wedges_absorb + 4);  // the bounce is not drawn as beams
+}
+
+// The look, for a person: the beam-and-floor scene with the glow and with the old fan of
+// beams (build-2d/shots/bounce_glow.png, bounce_beams.png).
+G2D_TEST(bounce_glow_screenshot) {
+    Scene2 s;
+    int fl = add_mat(s, Surf::Diffuse, vec3(0.7f, 0.7f, 0.7f));
+    int bx = add_mat(s, Surf::Diffuse, vec3(0.9f, 0.5f, 0.2f));
+    s.add_polygon({Polygon2{{vec2(-9, -3.6f), vec2(9, -3.6f), vec2(9, -3), vec2(-9, -3)}}}, fl);
+    s.add_polygon({Polygon2{{vec2(3, -3), vec2(4.2f, -3), vec2(4.2f, -1.8f), vec2(3, -1.8f)}}}, bx);
+    s.add_light(beam(vec2(-6, 3), vec2(0.6f, -1), 0.15f));
+    s.add_light(beam(vec2(0, 3.5f), vec2(0.62f, -1), 0.1f));
+    s.build();
+    Camera2 cam{vec2(0, 0), 8.0f};
+    for (int mode = 0; mode < 2; ++mode) {
+        RenderSettings2 rs = settings(960, 540, Method::Wedge);
+        rs.quality = Quality::Realtime;
+        rs.ambient = 0.05f;
+        rs.haze = 0.6f;
+        rs.bounce = mode == 0 ? Bounce::Glow : Bounce::Beams;
+        g_r->upload(s);
+        std::vector<uint8_t> px;
+        G2D_CHECK(g_r->render_to_rgba8(cam, rs, px));
+        const char* path = mode == 0 ? "shots/bounce_glow.png" : "shots/bounce_beams.png";
+        if (write_png(path, 960, 540, px)) std::printf("  wrote %s\n", path);
+    }
 }
 
 int main(int argc, char** argv) {

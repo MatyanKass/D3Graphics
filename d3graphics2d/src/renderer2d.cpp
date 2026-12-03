@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "spv/g2d_bounce_comp.h"
 #include "spv/g2d_fold_comp.h"
 #include "spv/g2d_glow_comp.h"
 #include "spv/g2d_mask_comp.h"
@@ -122,13 +123,25 @@ void destroy(Context& c, Buffer& b) {
     b = Buffer{};
 }
 
-Buffer upload_vec(Context& c, Buffer& b, const void* data, size_t bytes) {
-    destroy(c, b);
-    size_t sz = std::max<size_t>(bytes, 64);
-    b = c.createBuffer(sz, kSsbo, false);
-    if (bytes) c.uploadBuffer(b, data, bytes);
-    return b;
+// Same primitives, shapes and materials (kinds, links, counts): only positions / values
+// differ, so the previous BVH structure and the derived per-shape data stay valid.
+bool same_topology(const Scene2& a, const Scene2& b) {
+    if (a.prims.size() != b.prims.size() || a.shapes.size() != b.shapes.size() ||
+        a.materials.size() != b.materials.size())
+        return false;
+    for (size_t i = 0; i < a.prims.size(); ++i)
+        if (a.prims[i].kind != b.prims[i].kind || a.prims[i].shape != b.prims[i].shape) return false;
+    for (size_t i = 0; i < a.shapes.size(); ++i) {
+        const Shape2 &x = a.shapes[i], &y = b.shapes[i];
+        if (x.kind != y.kind || x.material != y.material || x.first_prim != y.first_prim ||
+            x.prim_count != y.prim_count || (x.relief > 0) != (y.relief > 0))
+            return false;
+    }
+    for (size_t i = 0; i < a.materials.size(); ++i)
+        if (a.materials[i].kind != b.materials[i].kind) return false;
+    return true;
 }
+constexpr uint32_t kRefitsPerBuild = 120;  // refitted trees loosen as things move: rebuild now and then
 
 Buffer make_readback(Context& c, VkDeviceSize size) {
     Buffer b;
@@ -205,6 +218,7 @@ bool Renderer2D::init(Context& ctx) {
     scan_ = make(g2d_scan_comp, sizeof(g2d_scan_comp));
     wfold_ = make(g2d_wfold_comp, sizeof(g2d_wfold_comp));
     relief_ = make(g2d_relief_comp, sizeof(g2d_relief_comp));
+    bounce_ = make(g2d_bounce_comp, sizeof(g2d_bounce_comp));
 
     // Wedge light targets: half float (Realtime) and 32-bit float when it can blend (Offline).
     const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
@@ -335,6 +349,13 @@ void Renderer2D::shutdown() {
                       &glowB_, &wedges_, &pair_counts_, &draw_args_, &wnodes_, &windex_, &intervals_, &wanted_host_,
                       &ray_tab_, &segpool_, &ray_req_, &reliefs_})
         destroy(c, *b);
+    for (Buffer& b : upload_ring_) destroy(c, b);
+    for (Staged& st : staged_) st = Staged{};
+    upload_frame_ = 0;
+    scene_ = Scene2{};
+    wscene_ = Scene2{};
+    worig_.clear();
+    refits_ = 0;
     if (out_.image) c.destroyImage(out_);
     if (wimg_.image) c.destroyImage(wimg_);
     if (wfb_) vkDestroyFramebuffer(c.device, wfb_, nullptr);
@@ -348,9 +369,9 @@ void Renderer2D::shutdown() {
     wfb_ = VK_NULL_HANDLE;
     sampler_ = VK_NULL_HANDLE;
     wedge_cap_ = iv_cap_ = ray_cap_ = seg_cap_ = 0;
-    for (VkPipeline p : {trace_, fold_, mask_, resolve_, glow_, wedge_, scan_, wfold_, relief_})
+    for (VkPipeline p : {trace_, fold_, mask_, resolve_, glow_, wedge_, scan_, wfold_, relief_, bounce_})
         if (p) vkDestroyPipeline(c.device, p, nullptr);
-    wedge_ = scan_ = wfold_ = relief_ = glow_ = VK_NULL_HANDLE;
+    wedge_ = scan_ = wfold_ = relief_ = glow_ = bounce_ = VK_NULL_HANDLE;
     if (queries_) vkDestroyQueryPool(c.device, queries_, nullptr);
     if (dpool_) vkDestroyDescriptorPool(c.device, dpool_, nullptr);
     if (layout_) vkDestroyPipelineLayout(c.device, layout_, nullptr);
@@ -365,20 +386,37 @@ void Renderer2D::shutdown() {
 }
 
 bool Renderer2D::upload(const Scene2& scene_in) {
-    Context& c = *ctx_;
-    vkDeviceWaitIdle(c.device);
     std::string why;
     const bool ok = validate_scene(scene_in, &why);
+    static const Scene2 kEmpty;
+    const Scene2& in = ok ? scene_in : kEmpty;
     if (ok) {
-        scene_ = scene_in;
         error_.clear();
     } else {
         error_ = "scene refused: " + why;
         logf("d3graphics2d: %s", error_.c_str());
-        scene_ = Scene2{};
+    }
+    // Moved objects (same topology as the last scene): keep the BVH structure, refit boxes.
+    bool refit = scene_.built && !scene_.nodes.empty() && !in.prims.empty() && same_topology(scene_, in) &&
+                 refits_ + 1 < kRefitsPerBuild;
+    if (refit) {
+        std::vector<BvhNode2> nodes = std::move(scene_.nodes);
+        std::vector<uint32_t> index = std::move(scene_.prim_index);
+        scene_ = in;
+        scene_.nodes = std::move(nodes);
+        scene_.prim_index = std::move(index);
+        scene_.built = true;
+        refit = scene_.refit();
+    } else {
+        scene_ = in;
     }
     Scene2& s = scene_;
-    if (!s.built) s.build();
+    if (refit) {
+        ++refits_;
+    } else {
+        refits_ = 0;
+        if (!s.built || s.prim_index.size() != s.prims.size()) s.build();
+    }
 
     std::vector<GPrim> gp(s.prims.size());
     for (size_t i = 0; i < s.prims.size(); ++i) {
@@ -422,38 +460,70 @@ bool Renderer2D::upload(const Scene2& scene_in) {
                  {m.emission.x, m.emission.y, m.emission.z, m.roughness},
                  {m.ior_d, m.abbe, A, B}};
     }
-    // Second BVH for the wedge tracer: without the edges of opaque reliefs.
+    // Second BVH for the wedge tracer: without the edges of opaque reliefs (refitted along
+    // with the main one: the same primitives are opaque reliefs when the topology is the same).
+    StageResult r[kStaged];
     {
-        Scene2 t;
-        std::vector<uint32_t> orig;
-        for (size_t i = 0; i < s.prims.size(); ++i)
-            if (gp[i].meta[2] == 0) {
-                t.prims.push_back(s.prims[i]);
-                orig.push_back(uint32_t(i));
-            }
+        Scene2& t = wscene_;
+        if (refit && t.prims.size() == worig_.size()) {
+            for (size_t i = 0; i < worig_.size(); ++i) t.prims[i] = s.prims[worig_[i]];
+            if (!t.prims.empty()) t.refit();
+        } else {
+            t = Scene2{};
+            worig_.clear();
+            for (size_t i = 0; i < s.prims.size(); ++i)
+                if (gp[i].meta[2] == 0) {
+                    t.prims.push_back(s.prims[i]);
+                    worig_.push_back(uint32_t(i));
+                }
+            if (!t.prims.empty()) t.build();
+        }
         // Empty: one leaf that is never hit (an internal node with count 0 would loop).
         std::vector<GNode> wn(1, GNode{{1e30f, 1e30f, -1e30f, -1e30f}, {0, 1, 0, 0}});
         std::vector<uint32_t> wi(1, 0);
         if (!t.prims.empty()) {
-            t.build();
             wn.resize(t.nodes.size());
             for (size_t i = 0; i < t.nodes.size(); ++i) {
                 const BvhNode2& n = t.nodes[i];
                 wn[i] = {{n.bmin.x, n.bmin.y, n.bmax.x, n.bmax.y}, {n.left_or_first, n.count, 0, 0}};
             }
             wi.resize(t.prim_index.size());
-            for (size_t i = 0; i < wi.size(); ++i) wi[i] = orig[t.prim_index[i]];
+            for (size_t i = 0; i < wi.size(); ++i) wi[i] = worig_[t.prim_index[i]];
         }
         wnode_count_ = uint32_t(wn.size());
         wprim_count_ = uint32_t(wi.size());
-        upload_vec(c, wnodes_, wn.data(), wn.size() * sizeof(GNode));
-        upload_vec(c, windex_, wi.data(), wi.size() * sizeof(uint32_t));
+        r[kWNodes] = stage(kWNodes, wn.data(), wn.size() * sizeof(GNode));
+        r[kWIndex] = stage(kWIndex, wi.data(), wi.size() * sizeof(uint32_t));
     }
-    upload_vec(c, prims_, gp.data(), gp.size() * sizeof(GPrim));
-    upload_vec(c, nodes_, gn.data(), gn.size() * sizeof(GNode));
-    upload_vec(c, index_, s.prim_index.data(), s.prim_index.size() * sizeof(uint32_t));
-    upload_vec(c, shapes_, gs.data(), gs.size() * sizeof(GShape));
-    upload_vec(c, materials_, gm.data(), gm.size() * sizeof(GMaterial));
+    // Moved shapes: the mask only changes where they were and where they are now.
+    if (refit && !mask_dirty_ && staged_[kShapes].host.size() == gs.size() * sizeof(GShape) &&
+        staged_[kPrims].host.size() == gp.size() * sizeof(GPrim)) {
+        const GShape* old_s = reinterpret_cast<const GShape*>(staged_[kShapes].host.data());
+        const GPrim* old_p = reinterpret_cast<const GPrim*>(staged_[kPrims].host.data());
+        for (size_t i = 0; i < gs.size(); ++i) {
+            const Shape2& sh = s.shapes[i];
+            bool moved = std::memcmp(&old_s[i], &gs[i], sizeof(GShape)) != 0 ||
+                         std::memcmp(&old_p[sh.first_prim], &gp[sh.first_prim], sizeof(GPrim) * sh.prim_count) != 0;
+            if (!moved) continue;
+            const float pad = std::max(gs[i].geo[2], old_s[i].geo[2]);  // segment thickness
+            mask_rect_[0] = std::min({mask_rect_[0], old_s[i].box[0] - pad, gs[i].box[0] - pad});
+            mask_rect_[1] = std::min({mask_rect_[1], old_s[i].box[1] - pad, gs[i].box[1] - pad});
+            mask_rect_[2] = std::max({mask_rect_[2], old_s[i].box[2] + pad, gs[i].box[2] + pad});
+            mask_rect_[3] = std::max({mask_rect_[3], old_s[i].box[3] + pad, gs[i].box[3] + pad});
+        }
+    } else if (!s.shapes.empty() || !staged_[kShapes].host.empty()) {
+        mask_dirty_ = true;
+    }
+    r[kPrims] = stage(kPrims, gp.data(), gp.size() * sizeof(GPrim));
+    r[kNodes] = stage(kNodes, gn.data(), gn.size() * sizeof(GNode));
+    r[kIndex] = stage(kIndex, s.prim_index.data(), s.prim_index.size() * sizeof(uint32_t));
+    r[kShapes] = stage(kShapes, gs.data(), gs.size() * sizeof(GShape));
+    r[kMaterials] = stage(kMaterials, gm.data(), gm.size() * sizeof(GMaterial));
+    bool grown = false;
+    for (int i = 0; i < kLights; ++i) grown |= r[i].grown;
+    // The mask and per-pixel relief data follow the shapes (moved ones: mask_rect_) and the
+    // materials; lights alone do not.
+    if (r[kMaterials].changed || ((r[kPrims].changed || r[kShapes].changed) && !refit)) mask_dirty_ = true;
     n_shapes_ = uint32_t(s.shapes.size());
     dispersion_ = 0;
     for (const Shape2& sh : s.shapes) {
@@ -463,19 +533,111 @@ bool Renderer2D::upload(const Scene2& scene_in) {
         float d = (m.ior_d - 1.0f) / m.abbe * (sh.relief > 0 ? 0.12f : 1.0f);  // reliefs bend 12%
         if (std::isfinite(d)) dispersion_ = std::max(dispersion_, std::fabs(d));
     }
-    scatter_ = false;
+    diffuse_ = rough_ = false;
     for (const Shape2& sh : s.shapes) {
         if (sh.relief > 0 || sh.material < 0 || size_t(sh.material) >= s.materials.size()) continue;
         const Material2& m = s.materials[size_t(sh.material)];
-        scatter_ |= m.kind == Surf::Diffuse || (m.kind == Surf::Mirror && m.roughness > 0);
+        diffuse_ |= m.kind == Surf::Diffuse;
+        rough_ |= m.kind == Surf::Mirror && m.roughness > 0;
     }
+    // Lights (their media and weights follow the geometry) are set up by the next frame's
+    // prepare(), which knows the settings.
     lights_for_rays_ = 0;
     lights_cfg_ = ~0ull;
-    upload_lights(1u << 18, RenderSettings2{}, 100.0f);
     scene_dirty_ = true;
-    mask_dirty_ = true;
-    if (W_ > 0) write_descriptors();
+    if (grown && W_ > 0) write_descriptors();  // stage() waited for the device before growing
     return ok;
+}
+
+Buffer& Renderer2D::staged_buffer(int slot) {
+    Buffer* b[kStaged] = {&prims_, &nodes_, &index_, &shapes_, &materials_, &wnodes_, &windex_, &lights_};
+    return *b[slot];
+}
+
+// Keeps a CPU copy of the buffer's content and widens the dirty range to the bytes that
+// differ. A buffer that is too small is recreated larger (half again: moving scenes that
+// grow a little do not reallocate every frame); that waits for the device, as frames in
+// flight may still read the old one.
+Renderer2D::StageResult Renderer2D::stage(int slot, const void* data, size_t bytes) {
+    Context& c = *ctx_;
+    Staged& st = staged_[slot];
+    Buffer& b = staged_buffer(slot);
+    StageResult res;
+    const size_t need = std::max<size_t>(bytes, 64);
+    if (!b.buffer || b.size < need) {
+        size_t cap = need;
+        if (b.buffer) {
+            vkDeviceWaitIdle(c.device);
+            cap = std::max(need, size_t(b.size) + size_t(b.size) / 2);
+            destroy(c, b);
+        }
+        b = c.createBuffer(cap, kSsbo, false);
+        st.host.clear();  // the new buffer holds nothing yet: everything is dirty
+        st.lo = st.hi = 0;
+        res.grown = true;
+    }
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    const size_t old = st.host.size(), common = std::min(old, bytes);
+    size_t lo = 0;
+    while (lo < common && p[lo] == st.host[lo]) ++lo;
+    size_t hi = bytes;
+    if (bytes <= old)
+        while (hi > lo && p[hi - 1] == st.host[hi - 1]) --hi;
+    if (hi > lo) {
+        res.changed = true;
+        st.host.resize(bytes);
+        std::memcpy(st.host.data() + lo, p + lo, hi - lo);
+        if (st.hi > st.lo) {
+            st.lo = std::min(st.lo, lo);
+            st.hi = std::max(st.hi, hi);
+        } else {
+            st.lo = lo;
+            st.hi = hi;
+        }
+    } else {
+        st.host.resize(bytes);  // shrank (the tail is never read)
+    }
+    st.hi = std::min(st.hi, st.host.size());
+    return res;
+}
+
+// Copies the dirty ranges into this frame's staging buffer and records the copies into cmd
+// (before any pass reads the scene). No waiting: a staging buffer is rewritten only
+// kUploadRing frames later (see upload() in renderer2d.h).
+void Renderer2D::record_uploads(VkCommandBuffer cmd) {
+    Context& c = *ctx_;
+    size_t total = 0;
+    for (const Staged& st : staged_)
+        if (st.hi > st.lo) total += (st.hi - st.lo + 15) & ~size_t(15);
+    if (total == 0) return;
+    Buffer& ring = upload_ring_[upload_frame_++ % kUploadRing];
+    if (ring.size < total) {
+        if (ring.buffer) {
+            vkDeviceWaitIdle(c.device);  // rare: the scene grew beyond what this slot held
+            destroy(c, ring);
+        }
+        ring = c.createBuffer(std::max<size_t>(total + total / 2, 64 * 1024), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
+    }
+    VkBufferCopy regions[kStaged];
+    size_t at = 0;
+    fullBarrier(cmd);  // earlier frames' reads of these buffers come first
+    for (int i = 0; i < kStaged; ++i) {
+        Staged& st = staged_[i];
+        if (st.hi <= st.lo) continue;
+        const size_t n = st.hi - st.lo;
+        std::memcpy(static_cast<uint8_t*>(ring.mapped) + at, st.host.data() + st.lo, n);
+        regions[i] = {VkDeviceSize(at), VkDeviceSize(st.lo), VkDeviceSize(n)};
+        vkCmdCopyBuffer(cmd, ring.buffer, staged_buffer(i).buffer, 1, &regions[i]);
+        at += (n + 15) & ~size_t(15);
+        st.lo = st.hi = 0;
+    }
+    vmaFlushAllocation(c.allocator, ring.alloc, 0, VK_WHOLE_SIZE);
+    fullBarrier(cmd);
+}
+
+bool Renderer2D::bounce_on(const RenderSettings2& rs) const {
+    return rs.method == Method::Wedge && rs.bounce == Bounce::Glow && diffuse_ && rs.haze > 0 &&
+           rs.bounce_radius > 0;
 }
 
 // Wedge sampling of all lights within a per-frame budget of base ray pairs (refinement adds
@@ -501,15 +663,15 @@ static std::vector<WedgeCfg> wedge_cfgs(const Scene2& s, const RenderSettings2& 
 }
 
 void Renderer2D::upload_lights(uint32_t total_rays, const RenderSettings2& rs, float px_per_m) {
-    const std::vector<WedgeCfg> cfgs = wedge_cfgs(scene_, rs, px_per_m, dispersion_, scatter_);
+    // Diffuse bounces differ per layer only when they fan out into beams.
+    const bool scatter = rough_ || (diffuse_ && rs.bounce == Bounce::Beams);
+    const std::vector<WedgeCfg> cfgs = wedge_cfgs(scene_, rs, px_per_m, dispersion_, scatter);
     uint64_t cfg = 1469598103934665603ull;
     for (const WedgeCfg& wc : cfgs) {
         cfg = (cfg ^ wc.layers) * 1099511628211ull;
         cfg = (cfg ^ wc.samples) * 1099511628211ull;
     }
     if (lights_for_rays_ == total_rays && lights_cfg_ == cfg && lights_.buffer) return;
-    Context& c = *ctx_;
-    vkQueueWaitIdle(c.queue);
     auto ls = setup_lights(scene_, total_rays, total_power_);
     std::vector<GLight> gl(ls.size());
     uint32_t pairs = 0, rays = 0;
@@ -542,11 +704,11 @@ void Renderer2D::upload_lights(uint32_t total_rays, const RenderSettings2& rs, f
     n_pairs_ = pairs;
     n_base_rays_ = rays;
     n_lights_ = uint32_t(gl.size());
-    upload_vec(c, lights_, gl.data(), gl.size() * sizeof(GLight));
+    const bool grown = stage(kLights, gl.data(), gl.size() * sizeof(GLight)).grown;
     lights_for_rays_ = total_rays;
     lights_cfg_ = cfg;
-    ensure_wedge_buffers(n_pairs_);
-    if (W_ > 0) write_descriptors();
+    ensure_wedge_buffers(n_pairs_);  // writes the descriptors itself when it grows a buffer
+    if (grown && W_ > 0) write_descriptors();
 }
 
 void Renderer2D::ensure_targets(int W, int H, int div) {
@@ -569,8 +731,11 @@ void Renderer2D::ensure_targets(int W, int H, int div) {
     accF_ = c.createBuffer(VkDeviceSize(Wa_) * Ha_ * 16, kSsbo | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false);
     mask_buf_ = c.createBuffer(VkDeviceSize(W) * H * 16, kSsbo, false);
     Wg_ = (W + 3) / 4, Hg_ = (H + 3) / 4;
-    glowA_ = c.createBuffer(VkDeviceSize(Wg_) * Hg_ * 16, kSsbo, false);
-    glowB_ = c.createBuffer(VkDeviceSize(Wg_) * Hg_ * 16, kSsbo, false);
+    // Also the scratch of the bounce blur (g2d_bounce.comp): 3 vec4 per 8x8-pixel cell.
+    const VkDeviceSize glow_cells =
+        std::max<VkDeviceSize>(VkDeviceSize(Wg_) * Hg_, VkDeviceSize((W + 7) / 8) * ((H + 7) / 8) * 3);
+    glowA_ = c.createBuffer(glow_cells * 16, kSsbo, false);
+    glowB_ = c.createBuffer(glow_cells * 16, kSsbo, false);
     out_ = c.createImage(uint32_t(W), uint32_t(H), VK_FORMAT_R8G8B8A8_UNORM,
                          VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                          VK_IMAGE_ASPECT_COLOR_BIT);
@@ -685,7 +850,7 @@ void Renderer2D::ensure_wedge_buffers(uint32_t n_pairs) {
 }
 
 // Wedge method: count -> scan -> emit -> rasterise -> fold (see g2d_wedge.comp).
-void Renderer2D::record_wedges(VkCommandBuffer cmd, PC& pc) {
+void Renderer2D::record_wedges(VkCommandBuffer cmd, PC& pc, const RenderSettings2& rs) {
     if (n_pairs_ == 0 || n_lights_ == 0 || total_power_ <= 0) return;
     const uint32_t groups = (n_pairs_ + 63) / 64;
     pc.n_pairs = n_pairs_;
@@ -731,6 +896,7 @@ void Renderer2D::record_wedges(VkCommandBuffer cmd, PC& pc) {
         fullBarrier(cmd);
     }
     mark(cmd, "wedges");
+    const float bounce_scale = (pc.flags & 4u) != 0u ? record_bounce(cmd, pc, rs) : 0.0f;
 
     VkClearValue clear{};
     VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
@@ -754,11 +920,42 @@ void Renderer2D::record_wedges(VkCommandBuffer cmd, PC& pc) {
 
     PC fp = pc;
     fp.fp_scale = float(double(lights_for_rays_) / kWedgeUnit);
+    fp.glow = bounce_scale;  // g2d_wfold.comp adds the bounce glow (glowB) too
+    fp.glow_size[0] = (W_ + 7) / 8, fp.glow_size[1] = (H_ + 7) / 8;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, wfold_);
     vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof fp, &fp);
     vkCmdDispatch(cmd, uint32_t(Wa_ + 7) / 8, uint32_t(Ha_ + 7) / 8, 1);
     fullBarrier(cmd);
     mark(cmd, "fold");
+}
+
+// Bounce::Glow: spreads the light the wedges left on diffuse surfaces (the grid in accU_,
+// one cell per 8x8 output pixels) into glowB (g2d_bounce.comp); the wedge fold adds it to
+// the running sum with the returned scale.
+float Renderer2D::record_bounce(VkCommandBuffer cmd, const PC& pc, const RenderSettings2& rs) {
+    const int Wb = (W_ + 7) / 8, Hb = (H_ + 7) / 8;
+    const float cell = 8.0f / float(div_);  // accumulation pixels per cell
+    PC bp = pc;
+    bp.glow_size[0] = Wb, bp.glow_size[1] = Hb;
+    bp.glow = rs.bounce_radius * pc.ka / cell;  // R in cells
+    // Grid energy (wedge units) -> running-sum units per accumulation pixel: a Lambertian
+    // bounce of power E whose rays travel R lights the haze with E * haze * R, spread over
+    // cell^2 accumulation pixels per cell; wedge -> sum units as the wedge fold.
+    const float scale = float(double(pc.haze) * rs.bounce_radius * pc.ka * (double(lights_for_rays_) / kWedgeUnit) /
+                              (double(cell) * cell));
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bounce_);
+    for (uint32_t pass = 0; pass < 2; ++pass) {
+        bp.glow_pass = pass;
+        vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof bp, &bp);
+        vkCmdDispatch(cmd, uint32_t(Wb + 7) / 8, uint32_t(Hb + 7) / 8, 1);
+        fullBarrier(cmd);
+        if (pass == 0) {  // the grid is read: clear it for the next frame (and the ray method's fold)
+            vkCmdFillBuffer(cmd, accU_.buffer, 0, VkDeviceSize(Wb) * Hb * 3 * 4, 0);
+            fullBarrier(cmd);
+        }
+    }
+    mark(cmd, "bounce");
+    return scale;
 }
 
 void Renderer2D::fill_pc(PC& pc, const Camera2& cam, const RenderSettings2& rs) const {
@@ -775,7 +972,10 @@ void Renderer2D::fill_pc(PC& pc, const Camera2& cam, const RenderSettings2& rs) 
     pc.n_lights = n_lights_;
     pc.max_bounces = uint32_t(std::clamp(rs.max_bounces, 0, 256));
     pc.seed = frame_seed_;
+    // 1: offline; 2: diffuse paths end in a bounce glow; 4: deposit it (the bounce passes run).
     pc.flags = rs.quality == Quality::Offline ? 1u : 0u;
+    if (rs.method == Method::Wedge && rs.bounce == Bounce::Glow) pc.flags |= 2u;
+    if (bounce_on(rs)) pc.flags |= 4u;
     pc.haze = std::fmax(rs.haze, 0.0f);
     pc.surface_gain = rs.surface_gain;
     pc.tfar = 4.0f * (float(rs.width) + float(rs.height)) / k + 1000.0f;
@@ -804,7 +1004,8 @@ static bool same_light(const RenderSettings2& a, const RenderSettings2& b) {
     return a.width == b.width && a.height == b.height && a.rays_per_frame == b.rays_per_frame &&
            a.max_bounces == b.max_bounces && a.haze == b.haze && a.seed == b.seed && a.quality == b.quality &&
            a.surface_gain == b.surface_gain && a.method == b.method && a.wedge_layers == b.wedge_layers &&
-           a.wedge_samples == b.wedge_samples && a.wedge_refine == b.wedge_refine;
+           a.wedge_samples == b.wedge_samples && a.wedge_refine == b.wedge_refine && a.bounce == b.bounce &&
+           a.bounce_radius == b.bounce_radius;
 }
 
 void Renderer2D::fetch_timestamps() {
@@ -846,26 +1047,52 @@ void Renderer2D::record_range(const Camera2& cam, const RenderSettings2& rs, VkC
             query_names_[n_queries_] = "begin";
             vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queries_, n_queries_++);
         }
+        const uint32_t uploads = upload_frame_;
+        record_uploads(cmd);  // scene changes since the last frame, before anything reads them
+        if (upload_frame_ != uploads) mark(cmd, "upload");
         if (frame_in_accum_ == 0) {
             vkCmdFillBuffer(cmd, accF_.buffer, 0, VK_WHOLE_SIZE, 0);
             fullBarrier(cmd);
             mark(cmd, "clear");
         }
-        if (mask_dirty_) {
+        // Mask: all of it, or only the pixels where moved shapes were or are (+ 2 px for the
+        // antialiased margin). The pixel offset goes in first_ray (x | y << 16), unused there.
+        int x0 = 0, y0 = 0, x1 = W_, y1 = H_;
+        bool do_mask = mask_dirty_;
+        if (!do_mask && mask_rect_[0] <= mask_rect_[2]) {
+            x0 = std::max(0, int(std::floor((mask_rect_[0] - pc.view_lt[0]) * pc.k)) - 2);
+            x1 = std::min(W_, int(std::ceil((mask_rect_[2] - pc.view_lt[0]) * pc.k)) + 2);
+            y0 = std::max(0, int(std::floor((pc.view_lt[1] - mask_rect_[3]) * pc.k)) - 2);
+            y1 = std::min(H_, int(std::ceil((pc.view_lt[1] - mask_rect_[1]) * pc.k)) + 2);
+            // Accumulation pixels sample the mask at their centre: whole ones.
+            x0 = x0 / div_ * div_, y0 = y0 / div_ * div_;
+            do_mask = x1 > x0 && y1 > y0;
+        }
+        if (do_mask) {
+            PC mp = pc;
+            mp.first_ray = uint32_t(x0) | (uint32_t(y0) << 16);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mask_);
-            vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof pc, &pc);
-            vkCmdDispatch(cmd, uint32_t(W_ + 7) / 8, uint32_t(H_ + 7) / 8, 1);
+            vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof mp, &mp);
+            vkCmdDispatch(cmd, uint32_t(x1 - x0 + 7) / 8, uint32_t(y1 - y0 + 7) / 8, 1);
             fullBarrier(cmd);
+            const int ax0 = x0 / div_, ay0 = y0 / div_;
+            const int ax1 = std::min(Wa_, (x1 + div_ - 1) / div_), ay1 = std::min(Ha_, (y1 + div_ - 1) / div_);
+            mp.first_ray = uint32_t(ax0) | (uint32_t(ay0) << 16);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, relief_);  // per pixel relief data (wedges)
-            vkCmdDispatch(cmd, uint32_t(Wa_ + 7) / 8, uint32_t(Ha_ + 7) / 8, 1);
+            vkCmdPushConstants(cmd, layout_, kStages, 0, sizeof mp, &mp);
+            vkCmdDispatch(cmd, uint32_t(ax1 - ax0 + 7) / 8, uint32_t(ay1 - ay0 + 7) / 8, 1);
             fullBarrier(cmd);
             mark(cmd, "mask");
-            mask_dirty_ = false;
         }
+        mask_dirty_ = false;
+        mask_rect_[0] = mask_rect_[1] = 1e30f;
+        mask_rect_[2] = mask_rect_[3] = -1e30f;
     }
     const uint32_t foldGroups = uint32_t(Wa_ * Ha_ + 255) / 256;
     if (rs.method == Method::Wedge) {
-        if (begin_frame) record_wedges(cmd, pc);
+        if (begin_frame) {
+            record_wedges(cmd, pc, rs);
+        }
         batch_end = batch_begin;  // no ray batches
     }
     for (uint32_t b = batch_begin; b < batch_end; ++b) {
