@@ -16,13 +16,16 @@ struct DemoScene {
     float ambient = 0.03f;
     float surface_gain = 1;
     float glow = 0;
+    // Afterglow of a clip: fraction of the previous frame's light kept per 1/120 s (0 = none).
+    // Applied by the frame sequencer (light fades over a few frames instead of vanishing).
+    float afterglow = 0;
 };
 
 // Splash layout of the "KINEX" word: centred, 60% of the 16 m frame width, centre 47% from
 // the top (camera: 9 m tall, centred on the origin).
 constexpr float kSplashWordWidth = 9.6f, kSplashWordCenterY = 0.27f;
 
-// Names: "prism", "mirror", "glass" (2.5 s splash clips with the KINEX word, need a font;
+// Names: "prism", "mirror", "glass", "oled", "crimson" (2.5 s splash clips with the KINEX word, need a font;
 // see text.h) and "kinex" (lighting test of the word). time_s
 // animates the lights (continuous in t: same seed every frame, no shimmer). Returns false
 // for an unknown name or a missing font.

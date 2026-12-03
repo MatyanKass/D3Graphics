@@ -6,9 +6,10 @@
 //   d3_g2d --g2d-shot <scene> out.png [--size WxH] [--rays N] [--quality realtime|offline]
 //          [--time T] [--bounces N] [--seed S] [--ev EV] [--haze H] [--cpu]
 //          [--method wedge|rays]  (light transport of the GPU renderer, default wedge)
-//       Renders a built-in scene (prism, mirror, glass, kinex) to a PNG. --cpu: CPU reference.
+//       Renders a built-in scene (prism, mirror, glass, oled, crimson, kinex) to a PNG. --cpu: CPU reference.
 //   d3_g2d --g2d-seq <scene> <dir> [--fps 120] [--frames 300] [--from I] [--to J] [--size WxH]
-//          [--rays N] [--quality realtime|offline]
+//          [--rays N] [--quality realtime|offline]   (scenes with afterglow warm up on the
+//          second before --from, so partial ranges match a full run)
 //       Animation frames <dir>/%04d.png at t = i / fps, one process, one seed (no shimmer).
 // Common: --validation (Vulkan validation layers, prints the error count).
 #include <algorithm>
@@ -227,7 +228,26 @@ int main(int argc, char** argv) {
             bool write_ok = true;
             stbi_write_png_compression_level = 2;
             auto t0 = Clock::now();
-            for (int f = o.from; f <= last && !rc; ++f) {
+            // Afterglow (see DemoScene::afterglow): kept light in linear RGB, frames before
+            // --from are rendered (not written) so a partial range matches a full run.
+            std::vector<float> glow_acc, to_lin(256);
+            for (int i = 0; i < 256; ++i) {
+                float c = i / 255.0f;
+                to_lin[i] = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+            }
+            std::vector<uint8_t> to_srgb(65536);
+            for (int i = 0; i < 65536; ++i) {
+                float v = i / 65535.0f;
+                float e = v <= 0.0031308f ? v * 12.92f : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f;
+                to_srgb[i] = uint8_t(std::clamp(e * 255.0f + 0.5f, 0.0f, 255.0f));
+            }
+            int first = o.from;
+            {
+                DemoScene probe;
+                build_demo_scene(o.scene, float(o.from) / o.fps, probe);
+                if (probe.afterglow > 0) first = std::max(0, o.from - int(o.fps));
+            }
+            for (int f = first; f <= last && !rc; ++f) {
                 float t = float(f) / o.fps;
                 DemoScene fs;
                 build_demo_scene(o.scene, t, fs);
@@ -239,6 +259,17 @@ int main(int argc, char** argv) {
                 frs.glow = fs.glow;
                 if (!r.upload(fs.scene)) rc = 1;
                 if (!r.render_to_rgba8(fs.camera, frs, px)) rc = 1;
+                if (!rc && fs.afterglow > 0) {
+                    float keep = std::pow(fs.afterglow, 120.0f / float(o.fps));
+                    if (glow_acc.size() != px.size()) glow_acc.assign(px.size(), 0.0f);
+                    for (size_t i = 0; i < px.size(); ++i) {
+                        if ((i & 3) == 3) continue;
+                        float v = std::max(to_lin[px[i]], glow_acc[i] * keep);
+                        glow_acc[i] = v;
+                        px[i] = to_srgb[size_t(std::min(v, 1.0f) * 65535.0f + 0.5f)];
+                    }
+                }
+                if (f < o.from) continue;  // afterglow warm-up
                 if (writer.joinable()) writer.join();
                 if (!write_ok) rc = 1;
                 if (!rc) {
