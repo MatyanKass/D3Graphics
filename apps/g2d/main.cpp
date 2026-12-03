@@ -209,7 +209,10 @@ int main(int argc, char** argv) {
     {
         Renderer2D r;
         r.init(ctx);
-        r.upload(ds.scene);
+        if (!r.upload(ds.scene)) {
+            std::fprintf(stderr, "%s\n", r.last_error().c_str());
+            rc = 1;
+        }
         if (o.bench) {
             rc = run_bench(r, ctx, ds, rs, o);
         } else if (o.seq) {
@@ -234,7 +237,7 @@ int main(int argc, char** argv) {
                 frs.ambient = fs.ambient;
                 frs.surface_gain = fs.surface_gain;
                 frs.glow = fs.glow;
-                r.upload(fs.scene);
+                if (!r.upload(fs.scene)) rc = 1;
                 if (!r.render_to_rgba8(fs.camera, frs, px)) rc = 1;
                 if (writer.joinable()) writer.join();
                 if (!write_ok) rc = 1;
@@ -264,7 +267,10 @@ int main(int argc, char** argv) {
             else if (rs.quality == Quality::Offline) rs.max_bounces = 12;
             std::vector<uint8_t> px;
             auto t0 = Clock::now();
-            if (!r.render_to_rgba8(ds.camera, rs, px)) rc = 1;
+            if (!r.render_to_rgba8(ds.camera, rs, px)) {
+                std::fprintf(stderr, "%s\n", r.last_error().c_str());
+                rc = 1;
+            }
             double wall = ms_since(t0);
             if (!rc && !stbi_write_png(o.out.c_str(), rs.width, rs.height, 4, px.data(), rs.width * 4)) rc = 1;
             std::printf("g2d shot %s -> %s (%dx%d, %s, %d rays): %.1f ms wall, gpu %.1f ms\n", o.scene.c_str(),

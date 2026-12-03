@@ -14,6 +14,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "d3/g2d/optics.h"
@@ -29,13 +30,18 @@ public:
     void shutdown();
     ~Renderer2D() { shutdown(); }
 
-    // Geometry, materials and lights (blocking upload). Resets accumulation.
-    void upload(const Scene2& scene);
+    // Geometry, materials and lights (blocking upload). Resets accumulation. An invalid
+    // scene (validate_scene: not finite, beyond Limits2, bad indices) is refused: false,
+    // last_error() says why, and an empty scene is used instead.
+    bool upload(const Scene2& scene);
     // Records the frame into cmd (outside a render pass). With settings.accumulate and
-    // nothing changed since the last call, adds to the previous frames.
+    // nothing changed since the last call, adds to the previous frames. Invalid settings
+    // or camera (validate_settings) record nothing and set last_error().
     void render(const Camera2& cam, const RenderSettings2& rs, VkCommandBuffer cmd);
     // Records, submits and waits (in chunks for big ray counts), then reads back RGBA8.
+    // false (with last_error()) for invalid settings.
     bool render_to_rgba8(const Camera2& cam, const RenderSettings2& rs, std::vector<uint8_t>& out);
+    const std::string& last_error() const { return error_; }
 
     // After the command buffer of render() has completed:
     bool readback_rgba8(std::vector<uint8_t>& out);  // width*height*4, top row first
@@ -125,6 +131,7 @@ private:
     uint32_t frame_seed_ = 0;
     double gpu_ms_ = 0;
     Scene2 scene_;  // kept for light setup when the ray count changes
+    std::string error_;
     uint32_t lights_for_rays_ = 0;
     uint64_t lights_cfg_ = ~0ull;  // wedge layer/sample configuration of the uploaded lights
     void upload_lights(uint32_t total_rays, const RenderSettings2& rs, float px_per_m);

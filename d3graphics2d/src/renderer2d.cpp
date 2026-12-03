@@ -364,10 +364,19 @@ void Renderer2D::shutdown() {
     ctx_ = nullptr;
 }
 
-void Renderer2D::upload(const Scene2& scene_in) {
+bool Renderer2D::upload(const Scene2& scene_in) {
     Context& c = *ctx_;
     vkDeviceWaitIdle(c.device);
-    scene_ = scene_in;
+    std::string why;
+    const bool ok = validate_scene(scene_in, &why);
+    if (ok) {
+        scene_ = scene_in;
+        error_.clear();
+    } else {
+        error_ = "scene refused: " + why;
+        logf("d3graphics2d: %s", error_.c_str());
+        scene_ = Scene2{};
+    }
     Scene2& s = scene_;
     if (!s.built) s.build();
 
@@ -466,6 +475,7 @@ void Renderer2D::upload(const Scene2& scene_in) {
     scene_dirty_ = true;
     mask_dirty_ = true;
     if (W_ > 0) write_descriptors();
+    return ok;
 }
 
 // Wedge sampling of all lights within a per-frame budget of base ray pairs (refinement adds
@@ -949,6 +959,11 @@ uint32_t Renderer2D::prepare(const Camera2& cam, RenderSettings2& rs) {
 }
 
 void Renderer2D::render(const Camera2& cam, const RenderSettings2& rs_in, VkCommandBuffer cmd) {
+    std::string why;
+    if (!validate_settings(rs_in, cam, &why)) {
+        error_ = "settings refused: " + why;
+        return;
+    }
     RenderSettings2 rs = rs_in;
     uint32_t nb = prepare(cam, rs);
     record_range(cam, rs, cmd, 0, nb, true, true);
@@ -956,6 +971,11 @@ void Renderer2D::render(const Camera2& cam, const RenderSettings2& rs_in, VkComm
 
 bool Renderer2D::render_to_rgba8(const Camera2& cam, const RenderSettings2& rs_in, std::vector<uint8_t>& out) {
     Context& c = *ctx_;
+    std::string why;
+    if (!validate_settings(rs_in, cam, &why)) {
+        error_ = "settings refused: " + why;
+        return false;
+    }
     RenderSettings2 rs = rs_in;
     const uint32_t nb = rs.method == Method::Wedge ? 1 : prepare(cam, rs), chunk = 4;  // a few batches per submit: no driver timeout
     if (rs.method == Method::Wedge) {

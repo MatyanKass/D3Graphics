@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstring>
 #include <numeric>
+#include <string>
 
 namespace d3::g2d {
 
@@ -98,9 +99,109 @@ float signed_area(const Polygon2& p) {
     return float(0.5 * a);
 }
 
+// ---- Validation -----------------------------------------------------------------------
+
+namespace {
+bool fin(float v) { return std::isfinite(v); }
+bool fin(vec2 v) { return std::isfinite(v.x) && std::isfinite(v.y); }
+bool fin3(vec3 v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
+bool coord_ok(vec2 v) { return fin(v) && std::fabs(v.x) <= Limits2::kMaxCoord && std::fabs(v.y) <= Limits2::kMaxCoord; }
+bool size_ok(float v) { return fin(v) && v >= 0 && v <= Limits2::kMaxCoord; }
+bool gain_ok(vec3 v) {
+    return fin3(v) && v.x >= 0 && v.y >= 0 && v.z >= 0 && v.x <= Limits2::kMaxGain && v.y <= Limits2::kMaxGain &&
+           v.z <= Limits2::kMaxGain;
+}
+bool fail(std::string* error, const std::string& msg) {
+    if (error) *error = msg;
+    return false;
+}
+
+bool material_ok(const Material2& m, std::string* error) {
+    if (uint32_t(m.kind) > uint32_t(Surf::Absorber)) return fail(error, "material: unknown kind");
+    if (!gain_ok(m.albedo)) return fail(error, "material: albedo not finite or out of range");
+    if (!gain_ok(m.emission)) return fail(error, "material: emission not finite or out of range");
+    if (!fin(m.ior_d) || m.ior_d < 1.0f || m.ior_d > 4.0f) return fail(error, "material: ior_d not in [1, 4]");
+    if (!fin(m.abbe) || m.abbe > 1000.0f) return fail(error, "material: abbe not finite or above 1000");
+    if (!fin(m.roughness) || m.roughness < 0 || m.roughness > 1) return fail(error, "material: roughness not in [0, 1]");
+    return true;
+}
+
+bool light_ok(const Light2& l, std::string* error) {
+    if (uint32_t(l.kind) > uint32_t(Light2::Spot)) return fail(error, "light: unknown kind");
+    if (!coord_ok(l.pos)) return fail(error, "light: position not finite or out of range");
+    if (!fin(l.dir) || length(l.dir) < 1e-12f || length(l.dir) > Limits2::kMaxCoord)
+        return fail(error, "light: direction not finite or zero");
+    if (!size_ok(l.width)) return fail(error, "light: width not finite or out of range");
+    if (!fin(l.spread) || l.spread < 0 || l.spread > 3.1416f) return fail(error, "light: spread not in [0, pi]");
+    if (!fin(l.power) || l.power < 0 || l.power > 1e9f) return fail(error, "light: power not finite or negative");
+    if (!fin(l.temperature_k) || l.temperature_k < 0 || l.temperature_k > 1e6f)
+        return fail(error, "light: temperature not finite or out of range");
+    if (!gain_ok(l.tint)) return fail(error, "light: tint not finite or out of range");
+    if (!fin(l.softness) || l.softness < 0 || l.softness > 1) return fail(error, "light: softness not in [0, 1]");
+    return true;
+}
+
+bool shape_params_ok(int material, size_t materials, float bevel, float height, std::string* error) {
+    if (material < 0 || size_t(material) >= materials) return fail(error, "shape: unknown material");
+    if (!size_ok(bevel) || !size_ok(height)) return fail(error, "shape: bevel / height not finite or out of range");
+    return true;
+}
+}  // namespace
+
+bool validate_scene(const Scene2& s, std::string* error) {
+    if (s.lights.size() > size_t(Limits2::kMaxLights)) return fail(error, "scene: too many lights");
+    if (s.materials.size() > size_t(Limits2::kMaxMaterials)) return fail(error, "scene: too many materials");
+    if (s.shapes.size() > size_t(Limits2::kMaxShapes)) return fail(error, "scene: too many shapes");
+    if (s.prims.size() > size_t(Limits2::kMaxPrims)) return fail(error, "scene: too many edges");
+    if (s.shape_thickness.size() != s.shapes.size()) return fail(error, "scene: inconsistent shape data");
+    for (const Material2& m : s.materials)
+        if (!material_ok(m, error)) return false;
+    for (const Light2& l : s.lights)
+        if (!light_ok(l, error)) return false;
+    for (size_t i = 0; i < s.shapes.size(); ++i) {
+        const Shape2& sh = s.shapes[i];
+        if (!shape_params_ok(sh.material, s.materials.size(), sh.bevel, sh.height, error)) return false;
+        if (!fin(sh.relief) || sh.relief < 0 || sh.relief > Limits2::kMaxGain) return fail(error, "shape: relief gain out of range");
+        if (!size_ok(s.shape_thickness[i])) return fail(error, "shape: thickness not finite or out of range");
+        if (uint64_t(sh.first_prim) + sh.prim_count > s.prims.size()) return fail(error, "shape: edges out of range");
+        if (!fin(sh.bmin) || !fin(sh.bmax)) return fail(error, "shape: bounds not finite");
+    }
+    for (const Prim2& p : s.prims) {
+        if (p.kind > 2 || p.shape < 0 || size_t(p.shape) >= s.shapes.size()) return fail(error, "edge: bad kind or shape");
+        if (!coord_ok(p.a)) return fail(error, "edge: point not finite or out of range");
+        if (p.kind == 1 ? !(fin(p.b.x) && p.b.x > 0 && p.b.x <= Limits2::kMaxCoord) : !coord_ok(p.b))
+            return fail(error, p.kind == 1 ? "circle: radius not finite, not positive or out of range"
+                                           : "edge: point not finite or out of range");
+    }
+    return true;
+}
+
+bool validate_settings(const RenderSettings2& rs, const Camera2& cam, std::string* error) {
+    if (rs.width > Limits2::kMaxImageSize || rs.height > Limits2::kMaxImageSize)
+        return fail(error, "settings: width / height above " + std::to_string(Limits2::kMaxImageSize));
+    if (rs.rays_per_frame > Limits2::kMaxRaysPerFrame) return fail(error, "settings: rays_per_frame too large");
+    if (rs.max_bounces > Limits2::kMaxBounces) return fail(error, "settings: max_bounces above 64");
+    if (rs.wedge_layers > 4096 || rs.wedge_samples > 65536 || rs.wedge_refine > 16)
+        return fail(error, "settings: wedge sampling out of range");
+    if (uint32_t(rs.quality) > uint32_t(Quality::Offline) || uint32_t(rs.method) > uint32_t(Method::Rays))
+        return fail(error, "settings: unknown quality / method");
+    for (float v : {rs.haze, rs.exposure_ev, rs.ambient, rs.surface_gain, rs.glow})
+        if (!fin(v)) return fail(error, "settings: haze / exposure / ambient / surface_gain / glow not finite");
+    if (rs.haze < 0 || rs.haze > Limits2::kMaxGain || std::fabs(rs.exposure_ev) > 64 || rs.ambient < 0 ||
+        rs.ambient > Limits2::kMaxGain || rs.surface_gain < 0 || rs.surface_gain > Limits2::kMaxGain || rs.glow < 0 ||
+        rs.glow > Limits2::kMaxGain)
+        return fail(error, "settings: haze / exposure / ambient / surface_gain / glow out of range");
+    if (!coord_ok(cam.center)) return fail(error, "camera: centre not finite or out of range");
+    if (!fin(cam.height_m) || cam.height_m <= 1e-6f || cam.height_m > Limits2::kMaxCoord)
+        return fail(error, "camera: height not finite or out of range");
+    return true;
+}
+
 // ---- Scene ----------------------------------------------------------------------------
 
 int Scene2::add_material(const Material2& m) {
+    if (materials.size() >= size_t(Limits2::kMaxMaterials)) return fail(&error, "scene: too many materials"), -1;
+    if (!material_ok(m, &error)) return -1;
     materials.push_back(m);
     return int(materials.size()) - 1;
 }
@@ -111,6 +212,17 @@ static void grow(vec2& mn, vec2& mx, vec2 p) {
 }
 
 int Scene2::add_polygon(const std::vector<Polygon2>& contours, int material, float bevel, float height) {
+    if (shapes.size() >= size_t(Limits2::kMaxShapes)) return fail(&error, "scene: too many shapes"), -1;
+    if (!shape_params_ok(material, materials.size(), bevel, height, &error)) return -1;
+    if (contours.size() > size_t(Limits2::kMaxContours)) return fail(&error, "polygon: too many contours"), -1;
+    size_t edges = 0;
+    for (const auto& c : contours) {
+        if (c.pts.size() > size_t(Limits2::kMaxContourPoints)) return fail(&error, "polygon: contour has too many points"), -1;
+        for (vec2 p : c.pts)
+            if (!coord_ok(p)) return fail(&error, "polygon: point not finite or out of range"), -1;
+        edges += c.pts.size();
+    }
+    if (prims.size() + edges > size_t(Limits2::kMaxPrims)) return fail(&error, "scene: too many edges"), -1;
     Shape2 sh;
     sh.kind = Shape2::Polygon;
     sh.material = material;
@@ -143,6 +255,11 @@ int Scene2::add_polygon(const std::vector<Polygon2>& contours, int material, flo
 }
 
 int Scene2::add_circle(vec2 c, float r, int material, float bevel, float height) {
+    if (shapes.size() >= size_t(Limits2::kMaxShapes)) return fail(&error, "scene: too many shapes"), -1;
+    if (prims.size() >= size_t(Limits2::kMaxPrims)) return fail(&error, "scene: too many edges"), -1;
+    if (!shape_params_ok(material, materials.size(), bevel, height, &error)) return -1;
+    if (!coord_ok(c)) return fail(&error, "circle: centre not finite or out of range"), -1;
+    if (!fin(r) || r <= 0 || r > Limits2::kMaxCoord) return fail(&error, "circle: radius not finite, not positive or out of range"), -1;
     Shape2 sh;
     sh.kind = Shape2::Circle;
     sh.material = material;
@@ -165,6 +282,11 @@ int Scene2::add_circle(vec2 c, float r, int material, float bevel, float height)
 }
 
 int Scene2::add_segment(vec2 a, vec2 b, int material, float thickness) {
+    if (shapes.size() >= size_t(Limits2::kMaxShapes)) return fail(&error, "scene: too many shapes"), -1;
+    if (prims.size() >= size_t(Limits2::kMaxPrims)) return fail(&error, "scene: too many edges"), -1;
+    if (!shape_params_ok(material, materials.size(), 0, 0, &error)) return -1;
+    if (!coord_ok(a) || !coord_ok(b)) return fail(&error, "segment: end not finite or out of range"), -1;
+    if (!size_ok(thickness)) return fail(&error, "segment: thickness not finite or out of range"), -1;
     Shape2 sh;
     sh.kind = Shape2::Segment;
     sh.material = material;
@@ -187,10 +309,19 @@ int Scene2::add_segment(vec2 a, vec2 b, int material, float thickness) {
     return p.shape;
 }
 
-void Scene2::add_light(const Light2& l) { lights.push_back(l); }
+bool Scene2::add_light(const Light2& l) {
+    if (lights.size() >= size_t(Limits2::kMaxLights)) return fail(&error, "scene: too many lights");
+    if (!light_ok(l, &error)) return false;
+    lights.push_back(l);
+    return true;
+}
 
 void Scene2::set_relief(int shape, float face_gain) {
     if (shape < 0 || shape >= int(shapes.size()) || shapes[shape].kind == Shape2::Segment) return;
+    if (!fin(face_gain) || face_gain > Limits2::kMaxGain) {
+        fail(&error, "relief: face gain not finite or out of range");
+        return;
+    }
     shapes[shape].relief = std::fmax(face_gain, 0.0f);
 }
 
@@ -726,7 +857,12 @@ static vec3 bevel_response(const Material2& m, Surf kind, vec3 deposit, vec2 nf,
     return deposit * spec;  // glass glint
 }
 
-std::vector<float> render_reference(const Scene2& s, const Camera2& cam, const RenderSettings2& rs) {
+std::vector<float> render_reference(const Scene2& s, const Camera2& cam, const RenderSettings2& rs_in) {
+    if (!validate_scene(s) || !validate_settings(rs_in, cam)) return {};
+    RenderSettings2 rs = rs_in;
+    rs.width = std::max(rs.width, 1);
+    rs.height = std::max(rs.height, 1);
+    rs.max_bounces = std::max(rs.max_bounces, 0);
     const int div = rs.quality == Quality::Realtime ? 2 : 1;
     const int W = rs.width, H = rs.height;
     const int Wa = (W + div - 1) / div, Ha = (H + div - 1) / div;

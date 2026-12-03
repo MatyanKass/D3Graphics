@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <string>
 
 #include "d3/g2d/renderer2d.h"
@@ -272,6 +273,38 @@ G2D_TEST(gpu_empty_scene_and_resize) {
     rs.height = 0;
     G2D_CHECK(gpu_render(s, cam, rs, nullptr, &px));
     G2D_CHECK(px.size() == 4);
+}
+
+// The GPU renderer refuses invalid scenes and settings (message, nothing recorded) and keeps
+// working afterwards.
+G2D_TEST(g2d_rejects_oversized_and_nonfinite_input_gpu) {
+    Scene2 good = mirror_scene();
+    Scene2 bad = good;
+    bad.prims[0].b.y = std::nanf("");
+    G2D_CHECK(!g_r->upload(bad));
+    std::printf("  upload error: %s\n", g_r->last_error().c_str());
+    G2D_CHECK(!g_r->last_error().empty());
+    bad = good;
+    bad.shapes[0].material = 1000;  // would read past the material buffer
+    G2D_CHECK(!g_r->upload(bad));
+    G2D_CHECK(g_r->upload(good) && g_r->last_error().empty());
+    Camera2 cam{vec2(0, 0), 8.0f};
+    RenderSettings2 rs;
+    rs.width = 9000;  // over Limits2::kMaxImageSize
+    std::vector<uint8_t> px;
+    G2D_CHECK(!g_r->render_to_rgba8(cam, rs, px));
+    std::printf("  render error: %s\n", g_r->last_error().c_str());
+    rs.width = 64;
+    rs.height = 36;
+    rs.max_bounces = 1000;
+    G2D_CHECK(!g_r->render_to_rgba8(cam, rs, px));
+    rs.max_bounces = 8;
+    rs.rays_per_frame = 1 << 30;
+    G2D_CHECK(!g_r->render_to_rgba8(cam, rs, px));
+    rs.rays_per_frame = 1 << 14;
+    Camera2 bad_cam{vec2(0, std::numeric_limits<float>::infinity()), 8.0f};
+    G2D_CHECK(!g_r->render_to_rgba8(bad_cam, rs, px));
+    G2D_CHECK(g_r->render_to_rgba8(cam, rs, px) && px.size() == size_t(64) * 36 * 4);
 }
 
 int main(int argc, char** argv) {

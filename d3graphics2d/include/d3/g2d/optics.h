@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "d3/core/math.h"
@@ -142,15 +143,39 @@ struct Hit2 {
     int prim = -1;
 };
 
+// Limits for scenes and settings, which may come from untrusted project files: anything
+// outside them (or not finite) is refused with a message instead of hanging the GPU, reading
+// out of bounds or exhausting memory.
+struct Limits2 {
+    static constexpr int kMaxLights = 64;
+    static constexpr int kMaxMaterials = 4096;
+    static constexpr int kMaxShapes = 16383;          // packed in 16 bits on the GPU
+    static constexpr int kMaxContours = 1024;         // per polygon
+    static constexpr int kMaxContourPoints = 65536;   // per contour
+    static constexpr int kMaxPrims = 262144;          // edges + circles + segments, whole scene
+    static constexpr float kMaxCoord = 1.0e5f;        // |coordinates| and sizes (m)
+    static constexpr float kMaxGain = 1.0e4f;         // relief face gain, albedo, emission, tint
+    static constexpr int kMaxImageSize = 8192;        // width, height (<= 0 is clamped to 1)
+    static constexpr int kMaxRaysPerFrame = 1 << 26;  // ray method
+    static constexpr int kMaxBounces = 64;
+};
+
+class Scene2;
+// true when every value is finite and within Limits2 (and indices are valid); otherwise
+// false with a message naming the first problem.
+bool validate_scene(const Scene2& s, std::string* error = nullptr);
+
 class Scene2 {
 public:
+    // The builders refuse invalid input (not finite, out of Limits2, unknown material):
+    // nothing is added, the id is -1 (add_light: false) and `error` says why.
     int add_material(const Material2& m);
     // Contours with mixed orientation (holes clockwise) form one shape.
     int add_polygon(const std::vector<Polygon2>& contours, int material, float bevel = 0, float height = 0);
     int add_circle(vec2 c, float r, int material, float bevel = 0, float height = 0);
     // Thin two-sided strip (flat mirror); `thickness` is only drawn, rays see a line.
     int add_segment(vec2 a, vec2 b, int material, float thickness = 0.02f);
-    void add_light(const Light2& l);
+    bool add_light(const Light2& l);
     // Makes a polygon/circle a relief (see Shape2::relief); face_gain > 0.
     void set_relief(int shape, float face_gain);
     void clear();
@@ -169,6 +194,7 @@ public:
     std::vector<uint32_t> prim_index;
     std::vector<float> shape_thickness;  // per shape (segments)
     bool built = false;
+    std::string error;  // why the last refused builder call was refused
 };
 
 constexpr float kRayEps = 1e-4f;  // spawn offset (m)
@@ -208,6 +234,9 @@ struct RenderSettings2 {
     // rays per layer before refinement, bisection depth at topology changes.
     int wedge_layers = 0, wedge_samples = 0, wedge_refine = -1;
 };
+
+// true when the settings and camera are finite and within Limits2 (see validate_scene).
+bool validate_settings(const RenderSettings2& rs, const Camera2& cam, std::string* error = nullptr);
 
 // Path of one ray as straight segments with the weight carried along each.
 struct PathSeg2 {
@@ -250,7 +279,8 @@ void trace_path(const Scene2& s, Ray2 ray, vec3 color, const int* media, int med
                 float tfar = 1e3f);
 
 // CPU reference renderer: linear light before resolve (no ambient, no tonemap), RGB float,
-// width*height*3, top row first. Same units as Renderer2D::readback_linear.
+// width*height*3, top row first. Same units as Renderer2D::readback_linear. Empty when the
+// scene or the settings are invalid (validate_scene / validate_settings).
 std::vector<float> render_reference(const Scene2& s, const Camera2& cam, const RenderSettings2& rs);
 
 }  // namespace d3::g2d

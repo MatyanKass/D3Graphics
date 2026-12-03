@@ -392,4 +392,118 @@ G2D_TEST(beam_offset_profile) {
     G2D_NEAR(beam_offset(0.125f, 1.0f), -0.25, 1e-6);  // triangle: a quarter of the mass at -0.25
 }
 
+// Scene data and settings from untrusted project files: oversized or non-finite input is
+// refused with a message (nothing added), never passed on to the renderers.
+G2D_TEST(g2d_rejects_oversized_and_nonfinite_input) {
+    const float nan = std::nanf(""), inf = INFINITY;
+    Scene2 s;
+    Material2 ok;
+    int m = s.add_material(ok);
+    G2D_CHECK(m == 0);
+    // Materials.
+    Material2 bad = ok;
+    bad.ior_d = nan;
+    G2D_CHECK(s.add_material(bad) == -1 && !s.error.empty());
+    bad = ok;
+    bad.albedo = vec3(1, inf, 1);
+    G2D_CHECK(s.add_material(bad) == -1);
+    bad = ok;
+    bad.kind = Surf(77);
+    G2D_CHECK(s.add_material(bad) == -1);
+    G2D_CHECK(s.materials.size() == 1);
+    // Shapes: non-finite points, radius, sizes, unknown material.
+    G2D_CHECK(s.add_polygon({Polygon2{{vec2(0, 0), vec2(1, 0), vec2(nan, 1)}}}, m) == -1);
+    G2D_CHECK(s.add_polygon({Polygon2{{vec2(0, 0), vec2(1e9f, 0), vec2(0, 1)}}}, m) == -1);
+    G2D_CHECK(s.add_polygon({Polygon2{{vec2(0, 0), vec2(1, 0), vec2(0, 1)}}}, 5) == -1);  // no material 5
+    G2D_CHECK(s.add_polygon({Polygon2{{vec2(0, 0), vec2(1, 0), vec2(0, 1)}}}, m, inf) == -1);
+    G2D_CHECK(s.add_circle(vec2(0, 0), inf, m) == -1);
+    G2D_CHECK(s.add_circle(vec2(0, 0), -1.0f, m) == -1);
+    G2D_CHECK(s.add_circle(vec2(nan, 0), 1.0f, m) == -1);
+    G2D_CHECK(s.add_segment(vec2(0, 0), vec2(inf, 0), m) == -1);
+    G2D_CHECK(s.add_segment(vec2(0, 0), vec2(1, 0), m, nan) == -1);
+    G2D_CHECK(s.shapes.empty() && s.prims.empty());
+    // Oversized: too many contours, too many points in a contour.
+    std::vector<Polygon2> many(Limits2::kMaxContours + 1, Polygon2{{vec2(0, 0), vec2(1, 0), vec2(0, 1)}});
+    G2D_CHECK(s.add_polygon(many, m) == -1);
+    Polygon2 huge;
+    huge.pts.resize(size_t(Limits2::kMaxContourPoints) + 1);
+    for (size_t i = 0; i < huge.pts.size(); ++i) {
+        float a = 6.2831853f * float(i) / float(huge.pts.size());
+        huge.pts[i] = vec2(std::cos(a), std::sin(a));
+    }
+    G2D_CHECK(s.add_polygon({huge}, m) == -1);
+    std::printf("  last error: %s\n", s.error.c_str());
+    G2D_CHECK(s.shapes.empty());
+    // Valid geometry still goes in.
+    G2D_CHECK(s.add_polygon({Polygon2{{vec2(0, 0), vec2(1, 0), vec2(0, 1)}}}, m, 0.05f) == 0);
+    // Lights: non-finite, zero direction, too many.
+    Light2 l;
+    l.kind = Light2::Beam;
+    l.pos = vec2(-3, 0.3f);
+    l.width = 0.2f;
+    Light2 lb = l;
+    lb.pos = vec2(nan, 0);
+    G2D_CHECK(!s.add_light(lb));
+    lb = l;
+    lb.dir = vec2(0, 0);
+    G2D_CHECK(!s.add_light(lb));
+    lb = l;
+    lb.power = inf;
+    G2D_CHECK(!s.add_light(lb));
+    lb = l;
+    lb.spread = nan;
+    G2D_CHECK(!s.add_light(lb));
+    for (int i = 0; i < Limits2::kMaxLights; ++i) G2D_CHECK(s.add_light(l));
+    G2D_CHECK(!s.add_light(l));
+    G2D_CHECK(s.lights.size() == size_t(Limits2::kMaxLights));
+    s.set_relief(0, nan);  // ignored
+    G2D_CHECK(s.shapes[0].relief == 0);
+    std::string why;
+    G2D_CHECK(validate_scene(s, &why));
+    // Data edited directly (not through the builders) is caught by validate_scene.
+    Scene2 t = s;
+    t.shapes[0].material = 9;
+    G2D_CHECK(!validate_scene(t, &why) && !why.empty());
+    t = s;
+    t.prims[0].a.x = nan;
+    G2D_CHECK(!validate_scene(t, &why));
+    t = s;
+    t.lights.push_back(l);  // one over the limit
+    G2D_CHECK(!validate_scene(t, &why));
+    // Settings and camera ranges.
+    Camera2 cam;
+    RenderSettings2 rs;
+    G2D_CHECK(validate_settings(rs, cam, &why));
+    RenderSettings2 r2 = rs;
+    r2.width = Limits2::kMaxImageSize + 1;
+    G2D_CHECK(!validate_settings(r2, cam, &why));
+    std::printf("  settings error: %s\n", why.c_str());
+    r2 = rs;
+    r2.rays_per_frame = Limits2::kMaxRaysPerFrame + 1;
+    G2D_CHECK(!validate_settings(r2, cam));
+    r2 = rs;
+    r2.max_bounces = Limits2::kMaxBounces + 1;
+    G2D_CHECK(!validate_settings(r2, cam));
+    r2 = rs;
+    r2.haze = nan;
+    G2D_CHECK(!validate_settings(r2, cam));
+    r2 = rs;
+    r2.exposure_ev = inf;
+    G2D_CHECK(!validate_settings(r2, cam));
+    Camera2 c2 = cam;
+    c2.height_m = 0;
+    G2D_CHECK(!validate_settings(rs, c2));
+    c2 = cam;
+    c2.center = vec2(nan, 0);
+    G2D_CHECK(!validate_settings(rs, c2));
+    // The CPU reference refuses too (empty image), and renders valid input.
+    s.lights.resize(1);
+    rs.width = 64;
+    rs.height = 36;
+    rs.rays_per_frame = 1 << 12;
+    G2D_CHECK(render_reference(t, cam, rs).empty());
+    G2D_CHECK(render_reference(s, c2, rs).empty());
+    G2D_CHECK(render_reference(s, cam, rs).size() == size_t(64) * 36 * 3);
+}
+
 int main(int argc, char** argv) { return g2dtest::run_all(argc, argv); }
