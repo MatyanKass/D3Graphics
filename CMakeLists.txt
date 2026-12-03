@@ -86,6 +86,14 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(d3graphics PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 endif()
 
+# ---- d3graphics2d: 2D light transport (CPU reference + Vulkan compute) ---------------
+add_library(d3graphics2d STATIC d3graphics2d/src/optics.cpp)
+target_include_directories(d3graphics2d PUBLIC d3graphics2d/include PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
+target_link_libraries(d3graphics2d PUBLIC d3core)
+if(MSVC)
+  target_compile_options(d3graphics2d PRIVATE /W4 /wd4324)
+endif()
+
 # ---- Showcase -----------------------------------------------------------------
 # Models register themselves through static objects, so the showcase is an OBJECT
 # library: every model object file is linked even though nothing references it.
@@ -120,4 +128,7 @@ if(D3_BUILD_TESTS AND NOT ANDROID)
   add_executable(d3_water_tests tests/test_water.cpp)
   target_link_libraries(d3_water_tests PRIVATE d3physics)
   add_test(NAME water COMMAND d3_water_tests)
+  add_executable(test_g2d tests/test_g2d_optics.cpp)
+  target_link_libraries(test_g2d PRIVATE d3graphics2d)
+  add_test(NAME g2d COMMAND test_g2d)
 endif()
