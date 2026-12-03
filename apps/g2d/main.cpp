@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "d3/g2d/demo_scenes.h"
@@ -191,7 +192,10 @@ int main(int argc, char** argv) {
             rs.rays_per_frame = o.rays > 0 ? o.rays : 1 << 21;
             rs.max_bounces = o.bounces >= 0 ? o.bounces : 12;
             int last = o.to >= 0 ? std::min(o.to, o.frames - 1) : o.frames - 1;
-            std::vector<uint8_t> px;
+            std::vector<uint8_t> px, done;
+            std::thread writer;  // PNG encoding overlaps the next frame's GPU work
+            bool write_ok = true;
+            stbi_write_png_compression_level = 2;
             auto t0 = Clock::now();
             for (int f = o.from; f <= last && !rc; ++f) {
                 float t = float(f) / o.fps;
@@ -205,13 +209,23 @@ int main(int argc, char** argv) {
                 frs.glow = fs.glow;
                 r.upload(fs.scene);
                 if (!r.render_to_rgba8(fs.camera, frs, px)) rc = 1;
-                char name[1024];
-                std::snprintf(name, sizeof name, "%s/%04d.png", o.out.c_str(), f);
-                if (!rc && !stbi_write_png(name, rs.width, rs.height, 4, px.data(), rs.width * 4)) rc = 1;
+                if (writer.joinable()) writer.join();
+                if (!write_ok) rc = 1;
+                if (!rc) {
+                    done.swap(px);
+                    std::string name(1024, ' ');
+                    name.resize(size_t(std::snprintf(name.data(), name.size(), "%s/%04d.png", o.out.c_str(), f)));
+                    int W = rs.width, H = rs.height;
+                    writer = std::thread([&done, &write_ok, name, W, H] {
+                        write_ok = stbi_write_png(name.c_str(), W, H, 4, done.data(), W * 4) != 0;
+                    });
+                }
                 if (f == o.from || f % 30 == 0)
                     std::printf("frame %d t=%.3f gpu %.1f ms, %.1f s elapsed\n", f, t, r.last_gpu_ms(), ms_since(t0) * 1e-3);
                 std::fflush(stdout);
             }
+            if (writer.joinable()) writer.join();
+            if (!write_ok) rc = 1;
             std::printf("g2d seq %s frames %d..%d -> %s: %.1f s\n", o.scene.c_str(), o.from, last, o.out.c_str(),
                         ms_since(t0) * 1e-3);
         } else {
