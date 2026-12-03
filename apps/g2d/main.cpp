@@ -5,6 +5,9 @@
 //   d3_g2d --g2d-shot <scene> out.png [--size WxH] [--rays N] [--quality realtime|offline]
 //          [--time T] [--bounces N] [--seed S] [--ev EV] [--haze H] [--cpu]
 //       Renders a built-in scene (prism, mirror, glass, kinex) to a PNG. --cpu: CPU reference.
+//   d3_g2d --g2d-seq <scene> <dir> [--fps 120] [--frames 300] [--from I] [--to J] [--size WxH]
+//          [--rays N] [--quality realtime|offline]
+//       Animation frames <dir>/%04d.png at t = i / fps, one process, one seed (no shimmer).
 // Common: --validation (Vulkan validation layers, prints the error count).
 #include <algorithm>
 #include <chrono>
@@ -25,8 +28,10 @@ using Clock = std::chrono::steady_clock;
 
 namespace {
 struct Options {
-    bool bench = false, cpu = false, validation = false;
+    bool bench = false, cpu = false, validation = false, seq = false;
     std::string scene = "prism", out;
+    float fps = 120;
+    int from = 0, to = -1;
     int w = 0, h = 0, rays = 0, frames = 100, bounces = -1;
     float time = 0, ev = -100, haze = -1;
     uint32_t seed = 1;
@@ -111,7 +116,15 @@ int main(int argc, char** argv) {
         else if (a == "--g2d-shot") {
             o.scene = next();
             o.out = next();
-        } else if (a == "--scene") o.scene = next();
+        } else if (a == "--g2d-seq") {
+            o.seq = true;
+            o.scene = next();
+            o.out = next();
+            o.frames = 300;
+        } else if (a == "--fps") o.fps = std::clamp(float(std::atof(next())), 1.0f, 1000.0f);
+        else if (a == "--from") o.from = std::max(std::atoi(next()), 0);
+        else if (a == "--to") o.to = std::atoi(next());
+        else if (a == "--scene") o.scene = next();
         else if (a == "--size") std::sscanf(next(), "%dx%d", &o.w, &o.h);
         else if (a == "--rays") o.rays = std::atoi(next());
         else if (a == "--frames") o.frames = std::clamp(std::atoi(next()), 1, 100000);
@@ -142,6 +155,9 @@ int main(int argc, char** argv) {
     RenderSettings2 rs;
     rs.exposure_ev = o.ev > -99 ? o.ev : ds.exposure_ev;
     rs.haze = o.haze >= 0 ? o.haze : ds.haze;
+    rs.ambient = ds.ambient;
+    rs.surface_gain = ds.surface_gain;
+    rs.glow = ds.glow;
     rs.seed = o.seed;
 
     if (o.cpu) {
@@ -168,6 +184,36 @@ int main(int argc, char** argv) {
         r.upload(ds.scene);
         if (o.bench) {
             rc = run_bench(r, ctx, ds, rs, o);
+        } else if (o.seq) {
+            rs.width = o.w > 0 ? o.w : 2560;
+            rs.height = o.h > 0 ? o.h : 1440;
+            rs.quality = o.quality == 0 ? Quality::Realtime : Quality::Offline;
+            rs.rays_per_frame = o.rays > 0 ? o.rays : 1 << 21;
+            rs.max_bounces = o.bounces >= 0 ? o.bounces : 12;
+            int last = o.to >= 0 ? std::min(o.to, o.frames - 1) : o.frames - 1;
+            std::vector<uint8_t> px;
+            auto t0 = Clock::now();
+            for (int f = o.from; f <= last && !rc; ++f) {
+                float t = float(f) / o.fps;
+                DemoScene fs;
+                build_demo_scene(o.scene, t, fs);
+                RenderSettings2 frs = rs;  // same seed every frame
+                frs.exposure_ev = (o.ev > -99 ? o.ev : 0.0f) + fs.exposure_ev;
+                frs.haze = o.haze >= 0 ? o.haze : fs.haze;
+                frs.ambient = fs.ambient;
+                frs.surface_gain = fs.surface_gain;
+                frs.glow = fs.glow;
+                r.upload(fs.scene);
+                if (!r.render_to_rgba8(fs.camera, frs, px)) rc = 1;
+                char name[1024];
+                std::snprintf(name, sizeof name, "%s/%04d.png", o.out.c_str(), f);
+                if (!rc && !stbi_write_png(name, rs.width, rs.height, 4, px.data(), rs.width * 4)) rc = 1;
+                if (f == o.from || f % 30 == 0)
+                    std::printf("frame %d t=%.3f gpu %.1f ms, %.1f s elapsed\n", f, t, r.last_gpu_ms(), ms_since(t0) * 1e-3);
+                std::fflush(stdout);
+            }
+            std::printf("g2d seq %s frames %d..%d -> %s: %.1f s\n", o.scene.c_str(), o.from, last, o.out.c_str(),
+                        ms_since(t0) * 1e-3);
         } else {
             rs.width = o.w > 0 ? o.w : 1920;
             rs.height = o.h > 0 ? o.h : 1080;

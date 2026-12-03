@@ -28,7 +28,7 @@ set(D3_SPV_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated/spv)
 file(MAKE_DIRECTORY ${D3_SPV_DIR})
 file(GLOB D3_SHADER_INCLUDES ${D3_SHADER_DIR}/*.glsl)
 set(D3_SHADERS mesh.vert shadow.vert fullscreen.vert opaque.frag glass.frag sky.frag skylut.frag post.frag exposure.comp ssao.frag rsm.vert rsm.frag gi.frag taa.frag strand.vert strand.frag lampshadow.vert masked.frag shadowmasked.vert refl.vert refl.frag bloomdown.frag bloomup.frag giblur.frag water.vert water.frag drop.vert drop.frag
-  g2d_trace.comp g2d_fold.comp g2d_mask.comp g2d_resolve.comp)
+  g2d_trace.comp g2d_fold.comp g2d_mask.comp g2d_resolve.comp g2d_glow.comp)
 set(D3_SPV_HEADERS)
 foreach(SH ${D3_SHADERS})
   string(REPLACE "." "_" VAR ${SH})

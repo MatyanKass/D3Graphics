@@ -11,7 +11,7 @@ struct Node {
 };
 struct Shape {
     ivec4 meta;  // kind (0 polygon, 1 circle, 2 segment), material, first_prim, prim_count
-    vec4 geo;    // bevel, height, thickness, 0
+    vec4 geo;    // bevel, height, thickness, relief face gain (0: solid)
     vec4 box;    // bmin.xy, bmax.xy
 };
 struct Material {
@@ -24,7 +24,7 @@ struct Light {
     vec4 params;     // width, spread, temperature K, weight
     vec4 col_spec;   // rgb (multiplies raw(lambda) * planck), kind
     vec4 col_rgb;    // rgb, spectral flag
-    uvec4 range;     // first ray, ray count, media count
+    uvec4 range;     // first ray, ray count, media count, beam softness (float bits)
     ivec4 media;     // medium stack at the light, outermost first
 };
 
@@ -38,6 +38,8 @@ layout(std430, set = 0, binding = 6) buffer AccumU { uint accU[]; };   // fixed 
 layout(std430, set = 0, binding = 7) buffer AccumF { vec4 accF[]; };   // float running sum per accumulation pixel
 layout(std430, set = 0, binding = 8) buffer Mask { vec4 mask[]; };     // per output pixel: shape, signed depth (m), outward normal
 layout(set = 0, binding = 9, rgba8) uniform writeonly image2D outImage;
+layout(std430, set = 0, binding = 10) buffer GlowA { vec4 glowA[]; };  // 1/4-res light, blurred in place via B
+layout(std430, set = 0, binding = 11) buffer GlowB { vec4 glowB[]; };
 
 layout(push_constant) uniform PC {
     vec2 view_lt;     // world x of the left edge, world y of the top edge
@@ -61,6 +63,9 @@ layout(push_constant) uniform PC {
     float ambient;
     uint n_shapes;
     uint div;
+    float glow;       // strength of the blurred light added back in resolve (0: off)
+    uint glow_pass;   // g2d_glow.comp: 0 downsample, 1 horizontal, 2 vertical
+    ivec2 glow_size;  // glow grid (output / 4)
 } pc;
 
 const float PI = 3.14159265358979323846;
@@ -124,7 +129,14 @@ vec3 wavelength_rgb_raw(float l) {
     float Z = 1.217 * lobe(l, 437.0, 11.8, 36.0) + 0.681 * lobe(l, 459.0, 26.0, 13.8);
     vec3 c = vec3(3.2406 * X - 1.5372 * Y - 0.4986 * Z, -0.9689 * X + 1.8758 * Y + 0.0415 * Z,
                   0.0557 * X - 0.2040 * Y + 1.0570 * Z);
-    return max(c, vec3(0.0));
+    float m = min(c.x, min(c.y, c.z));  // soft gamut mapping (optics.cpp)
+    if (m < 0.0) c -= vec3(m);
+    return c;
+}
+float beam_offset(float u, float softness) {
+    float flat_ = u - 0.5;
+    float tri = u < 0.5 ? 0.5 * (sqrt(2.0 * u) - 1.0) : 0.5 * (1.0 - sqrt(2.0 * (1.0 - u)));
+    return flat_ + (tri - flat_) * clamp(softness, 0.0, 1.0);
 }
 float planck_relative(float l, float T) {
     T = clamp(T, 1000.0, 40000.0);

@@ -53,7 +53,18 @@ vec3 wavelength_to_linear_srgb_raw(float l) {
     float Z = 1.217f * lobe(l, 437.0f, 11.8f, 36.0f) + 0.681f * lobe(l, 459.0f, 26.0f, 13.8f);
     vec3 c(3.2406f * X - 1.5372f * Y - 0.4986f * Z, -0.9689f * X + 1.8758f * Y + 0.0415f * Z,
            0.0557f * X - 0.2040f * Y + 1.0570f * Z);
-    return vec3(std::fmax(c.x, 0.0f), std::fmax(c.y, 0.0f), std::fmax(c.z, 0.0f));
+    // Soft gamut mapping: lift out-of-gamut colours by white until the most negative channel
+    // is zero (clamping instead turns a rainbow into three flat R/G/B bands).
+    float m = std::fmin(c.x, std::fmin(c.y, c.z));
+    if (m < 0.0f) c = c - vec3(m, m, m);
+    return c;
+}
+
+float beam_offset(float u, float softness) {
+    float flat = u - 0.5f;
+    float tri = u < 0.5f ? 0.5f * (std::sqrt(2.0f * u) - 1.0f) : 0.5f * (1.0f - std::sqrt(2.0f * (1.0f - u)));
+    float s = std::fmin(std::fmax(softness, 0.0f), 1.0f);
+    return flat + (tri - flat) * s;
 }
 
 vec3 spectral_white_norm() {
@@ -177,6 +188,11 @@ int Scene2::add_segment(vec2 a, vec2 b, int material, float thickness) {
 }
 
 void Scene2::add_light(const Light2& l) { lights.push_back(l); }
+
+void Scene2::set_relief(int shape, float face_gain) {
+    if (shape < 0 || shape >= int(shapes.size()) || shapes[shape].kind == Shape2::Segment) return;
+    shapes[shape].relief = std::fmax(face_gain, 0.0f);
+}
 
 void Scene2::clear() { *this = Scene2{}; }
 
@@ -454,9 +470,9 @@ Ray2 emit_ray(const Scene2& s, const std::vector<LightSetup2>& ls, uint32_t inde
         ang = 2.0f * kPi * u0;
     } else if (l.kind == Light2::Spot) {
         ang = base + l.spread * (2.0f * u0 - 1.0f);
-        r.o = l.pos + perp(dir) * (l.width * (u1 - 0.5f));
+        r.o = l.pos + perp(dir) * (l.width * beam_offset(u1, l.softness));
     } else {
-        r.o = l.pos + perp(dir) * (l.width * (u0 - 0.5f));
+        r.o = l.pos + perp(dir) * (l.width * beam_offset(u0, l.softness));
         ang = base + l.spread * (2.0f * u1 - 1.0f);
     }
     r.d = vec2(std::cos(ang), std::sin(ang));
@@ -473,6 +489,11 @@ Ray2 emit_ray(const Scene2& s, const std::vector<LightSetup2>& ls, uint32_t inde
     return r;
 }
 
+constexpr int kMaxReliefCrossings = 64;  // same cap on the GPU
+constexpr float kReliefGlassBend = 0.12f;  // glass relief: fraction of (n - 1) that bends rays
+// Flat face of a relief under grazing light (g2d_trace.comp: relief_shade with N = +z).
+constexpr float kReliefFaceDiffuse = 0.5f * 0.4472136f;
+
 static float medium_ior(const Scene2& s, const int* st, int n, float lambda) {
     return n > 0 ? ior_at(s.materials[st[n - 1]], lambda) : 1.0f;
 }
@@ -484,13 +505,26 @@ void trace_path(const Scene2& s, Ray2 ray, vec3 color, const int* media, int med
     for (int i = 0; i < media_count && sn < 4; ++i) st[sn++] = media[i];
     vec3 w = color * ray.power;
     vec2 o = ray.o, d = normalize(ray.d);
-    for (int b = 0; b <= max_bounces; ++b) {
+    int rel = -1, crossings = 0;  // relief shape under the ray; relief edges crossed
+    for (int b = 0; b <= max_bounces;) {
         Hit2 h;
         bool hit = intersect(s, Ray2{o, d, ray.lambda_nm, 1}, h, tfar);
         float t = hit ? h.t : tfar;
-        segs.push_back({o, o + d * t, w, b});
+        segs.push_back({o, o + d * t, w, b, rel});
         if (!hit || b == max_bounces) break;
         vec2 p = o + d * t;
+        if (s.shapes[h.shape].relief > 0) {  // light passes over a relief: no bounce
+            rel = h.inside ? -1 : h.shape;
+            const Material2& rm = s.materials[h.material];
+            if (rm.kind == Surf::Glass) {  // thin glass relief: its bevel bends the light a little
+                float nr = 1.0f + (ior_at(rm, ray.lambda_nm) - 1.0f) * kReliefGlassBend;
+                vec2 nf = h.inside ? -h.n : h.n, out;
+                if (refract2(d, nf, h.inside ? nr : 1.0f / nr, out)) d = out;
+            }
+            o = p + d * kRayEps;
+            if (++crossings > kMaxReliefCrossings) break;
+            continue;
+        }
         const Material2& m = s.materials[h.material];
         vec2 nf = h.inside ? -h.n : h.n;  // faces the incoming ray
         float r0 = u01(hash3(seed ^ 0xA511E9B3u, index, uint32_t(b)));
@@ -587,6 +621,7 @@ void trace_path(const Scene2& s, Ray2 ray, vec3 color, const int* media, int med
         if (hits && (ev.deposit.x > 0 || ev.deposit.y > 0 || ev.deposit.z > 0)) hits->push_back(ev);
         if (stop) break;
         if (std::fmax(w.x, std::fmax(w.y, w.z)) < 1e-4f) break;
+        ++b;
     }
 }
 
@@ -717,12 +752,20 @@ std::vector<float> render_reference(const Scene2& s, const Camera2& cam, const R
         hits.clear();
         trace_path(s, r, c, ls[li].media, ls[li].media_count, rs.max_bounces, rs.seed, i, segs, &hits, tfar);
         if (rs.haze > 0)
-            for (auto& sg : segs) raster_segment(R, to_px(sg.a), to_px(sg.b), sg.weight * rs.haze, wu);
+            for (auto& sg : segs) {
+                vec3 wgt = sg.weight * rs.haze;
+                if (sg.relief >= 0) {  // face of a relief, flat approximation of the GPU shading
+                    const Shape2& rsh = s.shapes[sg.relief];
+                    wgt = wgt * s.materials[rsh.material].albedo * (rsh.relief * kReliefFaceDiffuse);
+                }
+                raster_segment(R, to_px(sg.a), to_px(sg.b), wgt, wu);
+            }
         for (auto& ev : hits) {
             const Shape2& sh = s.shapes[ev.shape];
             if (sh.kind == Shape2::Segment) continue;
             const Material2& m = s.materials[sh.material];
-            int steps = sh.bevel * ka >= 1.0f ? std::min(int(std::ceil(sh.bevel * ka)), 64) : 2;
+            float depth = std::fmin(sh.bevel, 0.1f);  // as g2d_trace.comp: deposit_bevel
+            int steps = depth * ka >= 1.0f ? std::min(int(std::ceil(depth * ka)), 64) : 2;
             vec2 pp = to_px(ev.p);
             vec2 in(-ev.n_face.x, ev.n_face.y);  // inward, pixel space (y down)
             for (int j = 0; j < steps; ++j) {

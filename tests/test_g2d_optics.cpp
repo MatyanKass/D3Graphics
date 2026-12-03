@@ -279,4 +279,117 @@ G2D_TEST(prism_disperses_spectrum) {
     G2D_CHECK(blue < red - 0.02f);  // blue is bent further down (towards the base)
 }
 
+// One Fresnel split at a glass surface: every path carries at most the input weight, the
+// reflected share matches F and the expected energy after the split equals the input
+// (reflection and transmission are chosen, never both carried at full weight).
+G2D_TEST(fresnel_split_energy_conserved) {
+    Scene2 s;
+    Material2 gl;
+    gl.kind = Surf::Glass;
+    gl.ior_d = 1.5f;
+    gl.abbe = 0;
+    gl.albedo = vec3(1, 1, 1);
+    int g = s.add_material(gl);
+    s.add_polygon({Polygon2{{vec2(-5, -1), vec2(5, -1), vec2(5, 0), vec2(-5, 0)}}}, g);
+    s.build();
+    const float inc = 70.0f * d3::kDegToRad;  // grazing-ish: F is large (~0.17)
+    vec2 d(std::sin(inc), -std::cos(inc));
+    Ray2 r{vec2(-1, 1), d, 0, 1};
+    const float F = fresnel_dielectric(std::cos(inc), 1.0f, 1.5f);
+    const int n = 20000;
+    int reflected = 0;
+    double energy = 0;
+    for (int i = 0; i < n; ++i) {
+        std::vector<PathSeg2> segs;
+        trace_path(s, r, vec3(1, 1, 1), nullptr, 0, 1, 3, uint32_t(i), segs, nullptr, 20.0f);
+        G2D_CHECK(segs.size() == 2);
+        if (segs.size() < 2) return;
+        for (auto& sg : segs) G2D_CHECK(sg.weight.x <= 1.0f + 1e-6f);
+        vec2 dir = normalize(segs[1].b - segs[1].a);
+        if (dir.y > 0) ++reflected;
+        energy += segs[1].weight.x;
+    }
+    G2D_NEAR(double(reflected) / n, F, 0.01);
+    G2D_NEAR(energy / n, 1.0, 1e-6);  // clear glass: each path keeps weight 1, R + T = 1
+}
+
+// A relief (logo letters) lets light pass over it: same direction and weight, the segment
+// over it is tagged, and crossing it does not use up a bounce.
+G2D_TEST(relief_passes_light_without_bounce) {
+    Scene2 s;
+    Material2 metal;
+    metal.kind = Surf::Mirror;
+    metal.albedo = vec3(0.9f, 0.9f, 0.9f);
+    int m = s.add_material(metal);
+    int letter = s.add_polygon({Polygon2{{vec2(1, -1), vec2(2, -1), vec2(2, 1), vec2(1, 1)}}}, m, 0.1f, 0.1f);
+    s.set_relief(letter, 5.0f);
+    s.add_segment(vec2(4, -1), vec2(4, 1), m);  // a real mirror behind it
+    s.build();
+    Ray2 r{vec2(0, 0.2f), vec2(1, 0), 0, 1};
+    std::vector<PathSeg2> segs;
+    trace_path(s, r, vec3(1, 1, 1), nullptr, 0, 1, 1, 0, segs, nullptr, 20.0f);
+    // air -> over the letter -> air -> mirror -> back (one bounce)
+    G2D_CHECK(segs.size() >= 4);
+    if (segs.size() < 4) return;
+    G2D_CHECK(segs[0].relief == -1 && segs[1].relief == letter && segs[2].relief == -1);
+    G2D_NEAR(segs[1].a.x, 1.0, 1e-3);
+    G2D_NEAR(segs[1].b.x, 2.0, 1e-3);
+    for (int i = 0; i < 3; ++i) {
+        G2D_NEAR(segs[i].weight.x, 1.0, 1e-6);
+        G2D_NEAR(normalize(segs[i].b - segs[i].a).y, 0.0, 1e-6);
+    }
+    G2D_CHECK(normalize(segs[3].b - segs[3].a).x < -0.99f);  // reflected by the mirror
+    G2D_NEAR(segs[3].weight.x, 0.9, 1e-5);
+}
+
+// A glass relief bends light only a little and disperses it; energy is unchanged.
+G2D_TEST(glass_relief_bends_and_disperses) {
+    Scene2 s;
+    Material2 gl;
+    gl.kind = Surf::Glass;
+    gl.ior_d = 1.6f;
+    gl.abbe = 10;
+    gl.albedo = vec3(1, 1, 1);
+    int g = s.add_material(gl);
+    int tri = s.add_polygon({Polygon2{{vec2(1, -1), vec2(3, -1), vec2(2, 1)}}}, g, 0.05f, 0.05f);
+    s.set_relief(tri, 4.0f);
+    s.build();
+    auto exit_dir = [&](float lambda) {
+        std::vector<PathSeg2> segs;
+        trace_path(s, Ray2{vec2(0, -0.2f), vec2(1, 0), lambda, 1}, vec3(1, 1, 1), nullptr, 0, 4, 1, 0, segs, nullptr, 20.0f);
+        G2D_CHECK(segs.size() == 3);
+        for (auto& sg : segs) G2D_NEAR(sg.weight.x, 1.0, 1e-6);
+        return normalize(segs.back().b - segs.back().a);
+    };
+    vec2 b = exit_dir(450), r = exit_dir(650);
+    G2D_CHECK(b.y < -0.01f && r.y < -0.01f);    // bent towards the base
+    G2D_CHECK(b.y > -0.3f);                     // but only a little (thin relief)
+    G2D_CHECK(b.y < r.y);                       // blue bends more
+}
+
+// Soft gamut mapping keeps yellow and cyan (no hard R/G/B bands) and never goes negative.
+G2D_TEST(spectrum_keeps_yellow_and_cyan) {
+    vec3 y = wavelength_to_linear_srgb(580), c = wavelength_to_linear_srgb(490);
+    G2D_CHECK(y.x > 0.5f * y.y && y.y > 0.5f * y.x && y.z < 0.25f * y.y);  // R ~ G, little B
+    G2D_CHECK(c.y > 0.3f * c.z && c.z > 0.3f * c.y && c.x < 0.5f * c.y);  // G ~ B, little R
+    for (float l = kLambdaMin; l <= kLambdaMax; l += 1.0f) {
+        vec3 v = wavelength_to_linear_srgb_raw(l);
+        G2D_CHECK(v.x >= 0 && v.y >= 0 && v.z >= 0);
+    }
+}
+
+// Beam profile: monotone, inside [-0.5, 0.5], symmetric; soft = triangular.
+G2D_TEST(beam_offset_profile) {
+    for (float soft : {0.0f, 0.5f, 1.0f}) {
+        float prev = -1;
+        for (int i = 0; i < 1000; ++i) {
+            float u = (i + 0.5f) / 1000, o = beam_offset(u, soft);
+            G2D_CHECK(o >= -0.5f && o <= 0.5f && o >= prev);
+            G2D_NEAR(o, -beam_offset(1 - u, soft), 1e-5);
+            prev = o;
+        }
+    }
+    G2D_NEAR(beam_offset(0.125f, 1.0f), -0.25, 1e-6);  // triangle: a quarter of the mass at -0.25
+}
+
 int main(int argc, char** argv) { return g2dtest::run_all(argc, argv); }

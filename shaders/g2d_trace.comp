@@ -24,9 +24,54 @@ void add_px(int x, int y, vec3 v) {
     if (q.y != 0u) atomicAdd(accU[base + 1u], q.y);
     if (q.z != 0u) atomicAdd(accU[base + 2u], q.z);
 }
+// Relief under the current segment (-1: none) and its light (see relief_shade).
+int g_rel = -1;
+vec3 g_rel_gain = vec3(1.0);  // face gain * albedo / haze factor
+vec3 g_L3 = vec3(0.0, 0.0, 1.0), g_H3 = vec3(0.0, 0.0, 1.0);
+float g_spec_e = 32.0;
+bool g_rel_glass = false;
+
+// What a viewer above sees of a raised relief lit by grazing light at accumulation pixel
+// (x, y): diffuse + specular of the bevel normal (bright rim on the slope that faces the
+// light, dark on the far slope). Outside the relief (antialiasing taps): plain haze.
+vec3 relief_shade(int x, int y) {
+    int fx = min(int((float(x) + 0.5) * float(pc.div)), pc.out_size.x - 1);
+    int fy = min(int((float(y) + 0.5) * float(pc.div)), pc.out_size.y - 1);
+    if (fx < 0 || fy < 0) return vec3(1.0);
+    vec4 mk = mask[fy * pc.out_size.x + fx];
+    if (int(mk.x) != g_rel || mk.y < 0.0) return vec3(1.0);
+    Shape sh = shapes[g_rel];
+    vec3 N = bevel_normal(mk.zw, mk.y, sh.geo.x, sh.geo.y);
+    float spec = pow(max(dot(N, g_H3), 0.0), g_spec_e) * (g_spec_e + 2.0) * 0.125;
+    if (g_rel_glass) {
+        // Thin glass: the face lets the light through dimmed; the rounded rim gathers it
+        // (glows, brighter on the side facing the light) and glints.
+        float rim = 1.0 - N.z;
+        float facing = dot(N.xy, g_L3.xy) / max(length(N.xy) * length(g_L3.xy), 1e-6);
+        return g_rel_gain * (0.10 + 3.0 * rim * (0.5 + 0.5 * facing) + 0.6 * spec);
+    }
+    float diff = max(dot(N, g_L3), 0.0);
+    return g_rel_gain * (0.5 * diff + spec);
+}
+
 void add_px_axis(bool xmajor, int c, int r, vec3 v) {
-    if (xmajor) add_px(c, r, v);
-    else add_px(r, c, v);
+    int x = xmajor ? c : r, y = xmajor ? r : c;
+    if (g_rel >= 0) v *= relief_shade(x, y);
+    add_px(x, y, v);
+}
+
+void set_relief(int rel, vec2 d) {
+    g_rel = rel;
+    if (rel < 0) return;
+    Shape sh = shapes[rel];
+    Material m = materials[sh.meta.y];
+    g_rel_gain = sh.geo.w * m.albedo.rgb;
+    // Grazing light from where the ray comes from, ~27 degrees above the plane.
+    g_L3 = normalize(vec3(-d * 0.894427, 0.447214));
+    g_H3 = normalize(g_L3 + vec3(0.0, 0.0, 1.0));
+    g_rel_glass = int(m.albedo.w + 0.5) == 2;
+    float r = g_rel_glass ? 0.08 : m.emission.w;
+    g_spec_e = min(256.0, 2.0 / (r * r + 0.004));
 }
 
 bool clip_seg(inout vec2 a, inout vec2 b, float W, float H) {
@@ -93,7 +138,9 @@ void deposit_bevel(vec2 p, vec2 nf, vec2 d, int shape, int kind, vec3 deposit) {
     Shape sh = shapes[shape];
     if (sh.meta.x == 2) return;  // thin segments have no rim
     float bevel = sh.geo.x, height = sh.geo.y;
-    int steps = bevel * pc.ka >= 1.0 ? min(int(ceil(bevel * pc.ka)), 64) : 2;
+    // Glint depth: the bevel, at most 0.1 m (a ball-sized bevel would get a long streak).
+    float depth = min(bevel, 0.1);
+    int steps = depth * pc.ka >= 1.0 ? min(int(ceil(depth * pc.ka)), 64) : 2;
     vec2 pp = to_px(p);
     vec2 inw = vec2(-nf.x, nf.y);
     for (int j = 0; j < steps; ++j) {
@@ -144,9 +191,9 @@ void main() {
         ang = 2.0 * PI * u0;
     } else if (kind == 2) {
         ang = base + L.params.y * (2.0 * u0 - 1.0);
-        o = L.pos_dir.xy + perp2(dir) * (L.params.x * (u1 - 0.5));
+        o = L.pos_dir.xy + perp2(dir) * (L.params.x * beam_offset(u1, uintBitsToFloat(L.range.w)));
     } else {
-        o = L.pos_dir.xy + perp2(dir) * (L.params.x * (u0 - 0.5));
+        o = L.pos_dir.xy + perp2(dir) * (L.params.x * beam_offset(u0, uintBitsToFloat(L.range.w)));
         ang = base + L.params.y * (2.0 * u1 - 1.0);
     }
     vec2 d = vec2(cos(ang), sin(ang));
@@ -165,13 +212,29 @@ void main() {
     int sn = int(min(L.range.z, 4u));
     for (int i = 0; i < sn; ++i) st[i] = L.media[i];
     d = safe_normalize(d);
-    for (uint b = 0u; b <= pc.max_bounces; ++b) {
+    int rel = -1, crossings = 0;
+    for (uint b = 0u; b <= pc.max_bounces;) {
         Hit h;
         bool hit = intersect(o, d, pc.tfar, h);
         float t = hit ? h.t : pc.tfar;
-        if (pc.haze > 0.0) raster_segment(to_px(o), to_px(o + d * t), w * pc.haze);
+        if (pc.haze > 0.0) {
+            set_relief(rel, d);
+            raster_segment(to_px(o), to_px(o + d * t), w * pc.haze);
+            g_rel = -1;
+        }
         if (!hit || b == pc.max_bounces) break;
         vec2 p = o + d * t;
+        if (shapes[h.shape].geo.w > 0.0) {  // light passes over a relief: no bounce
+            rel = h.inside ? -1 : h.shape;
+            if (int(materials[h.material].albedo.w + 0.5) == 2) {  // thin glass relief bends a little
+                float nr = 1.0 + (ior_at(h.material, lambda) - 1.0) * 0.12;
+                vec2 nf = h.inside ? -h.n : h.n, outd;
+                if (refract2(d, nf, h.inside ? nr : 1.0 / nr, outd)) d = outd;
+            }
+            o = p + d * RAY_EPS;
+            if (++crossings > 64) break;
+            continue;
+        }
         Material m = materials[h.material];
         int mk = int(m.albedo.w + 0.5);
         vec2 nf = h.inside ? -h.n : h.n;
@@ -251,5 +314,6 @@ void main() {
         if (dep.x > 0.0 || dep.y > 0.0 || dep.z > 0.0) deposit_bevel(p, nf, din, h.shape, dep_kind, dep);
         if (stop) break;
         if (max(w.x, max(w.y, w.z)) < 1e-4) break;
+        ++b;
     }
 }

@@ -70,6 +70,40 @@ const char* default_font() {
     return "";
 }
 
+
+// KINEX word in the splash layout; returns the shape id (-1: font missing).
+int add_word(Scene2& s, int material, float bevel, float height, const std::string& font_path) {
+    std::string f = font_path.empty() ? default_font() : font_path;
+    auto polys = text_to_polygons("KINEX", f, 1.0f, 0.002f);
+    if (polys.empty()) return -1;
+    vec2 mn, mx;
+    polygons_bounds(polys, mn, mx);
+    float scale = kSplashWordWidth / (mx.x - mn.x);
+    for (auto& p : polys)
+        for (vec2& v : p.pts) v = (v - mn) * scale;
+    polygons_bounds(polys, mn, mx);
+    translate_polygons(polys, vec2(-0.5f * (mn.x + mx.x), kSplashWordCenterY - 0.5f * (mn.y + mx.y)));
+    return s.add_polygon(polys, material, bevel, height);
+}
+
+float smooth01(float x) {
+    x = std::fmin(std::fmax(x, 0.0f), 1.0f);
+    return x * x * (3.0f - 2.0f * x);
+}
+// Ease-out: fast start, gentle drift towards the end (keeps moving until the last frame).
+float ease_out(float x) {
+    x = std::fmin(std::fmax(x, 0.0f), 1.0f);
+    return 1.0f - (1.0f - x) * (1.0f - x) * (1.0f - x);
+}
+// Fade in from black over `dur` seconds, as an exposure offset in EV.
+float fade_ev(float t, float dur) { return std::log2(std::fmax(smooth01(t / dur), 1.0f / 4096.0f)); }
+
+Light2 aimed_beam(vec2 target, float angle, float dist, float width, float power, bool spectral, float temp) {
+    vec2 d(std::cos(angle), std::sin(angle));
+    Light2 l = beam(target - d * dist, d, width, power, spectral, temp);
+    return l;
+}
+
 }  // namespace
 
 std::vector<std::string> demo_scene_names() { return {"prism", "mirror", "glass", "kinex"}; }
@@ -78,58 +112,103 @@ bool build_demo_scene(const std::string& name, float t, DemoScene& out, const st
     out = DemoScene{};
     Scene2& s = out.scene;
     out.camera = Camera2{vec2(0, 0), 9.0f};
+    const float deg = kPi / 180.0f;
     if (name == "prism") {
-        int g = glass(s, 1.62f, 11.0f);
-        int wall = diffuse(s, vec3(0.30f, 0.30f, 0.30f));
-        s.add_polygon({triangle(vec2(-2.0f, -0.35f), 3.2f)}, g, 0.05f, 0.05f);
-        s.add_polygon({rect(vec2(8.3f, 0), vec2(0.5f, 6))}, wall);
-        s.add_light(beam(vec2(-9.0f, -1.55f + 0.05f * std::sin(t)), vec2(1, 0.25f), 0.10f, 1.0f, true));
-        out.exposure_ev = -2.0f;
+        // White beam in haze -> flint-like prism (strong dispersion) -> spectral fan that
+        // sweeps over metal letters from left to right.
+        int letters = metal(s, vec3(0.95f, 0.93f, 0.90f), 0.22f);
+        int g = glass(s, 1.62f, 6.0f);
+        int word = add_word(s, letters, 0.075f, 0.09f, font_path);
+        if (word < 0) return false;
+        s.set_relief(word, 30.0f);
+        const vec2 pc(-6.75f, 1.40f);
+        const float side = 1.25f;
+        s.add_polygon({triangle(pc, side, 0.0f)}, g, 0.03f, 0.03f);
+        // Aim at the middle of the left face (apex up: the fan leaves the right face).
+        const float r = side / std::sqrt(3.0f);
+        vec2 apex = pc + vec2(0.0f, r), left = pc + vec2(-0.5f * side, -0.5f * r);
+        vec2 target = (apex + left) * 0.5f;
+        float a_in = (32.0f + 18.0f * ease_out(t / 2.5f)) * deg;
+        Light2 b = aimed_beam(target, a_in, 4.0f, 0.10f, 1.0f, true, 6504.0f);
+        b.softness = 0.7f;
+        s.add_light(b);
+        out.exposure_ev = -0.5f + fade_ev(t, 0.7f);
+        out.haze = 0.16f;
+        out.ambient = 0.10f * smooth01((t - 0.2f) / 1.4f);
+        out.surface_gain = 1.0f;
+        out.glow = 0.35f;
         return true;
     }
     if (name == "mirror") {
-        int m = metal(s, vec3(0.95f, 0.95f, 0.95f), 0.0f);
-        int wall = diffuse(s, vec3(0.30f, 0.30f, 0.30f));
-        s.add_segment(vec2(-3.6f, -3.4f), vec2(-0.6f, -3.4f), m, 0.05f);
-        s.add_circle(vec2(2.6f, 1.3f), 0.8f, m, 0.06f, 0.06f);
-        s.add_polygon({rect(vec2(8.3f, 0), vec2(0.5f, 6))}, wall);
-        float a = -0.46f + 0.03f * std::sin(t);
-        s.add_light(beam(vec2(-9.0f, 3.0f), vec2(std::cos(a), std::sin(a)), 0.12f, 1.0f, false, 5600.0f));
-        out.exposure_ev = -2.0f;
+        // Beam from the lower left -> flat mirror -> up to a convex mirror -> a diverging
+        // cone that swings up onto the metal letters (all mirrors on the far left).
+        int letters = metal(s, vec3(0.95f, 0.92f, 0.86f), 0.22f);
+        int m = metal(s, vec3(0.96f, 0.96f, 0.96f), 0.0f);
+        int word = add_word(s, letters, 0.075f, 0.09f, font_path);
+        if (word < 0) return false;
+        s.set_relief(word, 30.0f);
+        // Geometry solved backwards for a horizontal cone axis.
+        const vec2 C(-6.95f, 0.35f);
+        const float R = 0.6f;
+        const float phi = -40.0f * deg;
+        const vec2 n(std::cos(phi), std::sin(phi));
+        const vec2 P = C + n * R;
+        const vec2 r(1.0f, 0.0f);
+        const vec2 d = r - n * (2.0f * dot(r, n));  // incoming direction at P
+        const float my = -3.35f;
+        const vec2 M = P - d * ((P.y - my) / d.y);  // flat mirror centre
+        const vec2 sdir = normalize(vec2(1.0f, -0.12f));  // source direction
+        const vec2 nm = normalize(d - sdir);              // flat mirror normal
+        // Convex mirror: a polished steel ball (the bevel spans the whole radius, so the
+        // resolve shades it as a sphere).
+        s.add_circle(C, R, m, 0.97f * R, R);
+        s.add_segment(M - perp(nm) * 0.45f, M + perp(nm) * 0.45f, m, 0.05f);
+        // Shifting the beam sideways moves its hit point on the convex mirror: the cone
+        // swings from below the word up onto it, then drifts slowly.
+        float shift = -0.075f + 0.098f * ease_out(t / 2.5f);
+        Light2 b = beam(M - sdir * 3.0f + perp(sdir) * shift, sdir, 0.07f, 1.0f, false, 5200.0f);
+        b.softness = 0.7f;
+        s.add_light(b);
+        out.exposure_ev = -0.5f + fade_ev(t, 0.7f);
+        out.haze = 0.12f;
+        out.ambient = 0.10f * smooth01((t - 0.2f) / 1.4f);
+        out.glow = 0.15f;
         return true;
     }
     if (name == "glass") {
-        int g = glass(s, 1.52f, 40.0f);
-        int g2 = glass(s, 1.70f, 25.0f, vec3(0.97f, 0.99f, 1.0f));
-        int wall = diffuse(s, vec3(0.45f, 0.45f, 0.45f));
-        s.add_circle(vec2(-1.2f, 0.2f), 1.5f, g, 0.05f, 0.05f);
-        s.add_polygon({rect(vec2(2.8f, -0.4f), vec2(0.6f, 1.8f), 0.35f)}, g2, 0.05f, 0.05f);
-        s.add_polygon({rect(vec2(8.3f, 0), vec2(0.5f, 6))}, wall);
+        // Glass letters; a warm light drifting behind them along the word, refracted into
+        // caustics and caught by the rims.
+        int g = glass(s, 1.52f, 30.0f, vec3(0.99f, 0.995f, 1.0f));
+        int word = add_word(s, g, 0.11f, 0.10f, font_path);
+        if (word < 0) return false;
+        s.set_relief(word, 8.0f);
+        // A warm lamp off the left edge, its cone drifting down over the word.
+        float u = ease_out(t / 2.5f);
         Light2 p;
-        p.kind = Light2::Point;
-        p.pos = vec2(-5.5f + 0.8f * std::cos(t), -0.4f + 0.9f * std::sin(t));
-        p.power = 0.6f;
-        p.temperature_k = 3200.0f;
+        p.kind = Light2::Spot;
+        p.pos = vec2(-10.5f, kSplashWordCenterY + 0.9f - 1.1f * u);
+        float aim = (-3.0f + 3.5f * u) * deg;
+        p.dir = vec2(std::cos(aim), std::sin(aim));
+        p.spread = 8.5f * deg;
+        p.width = 0.5f;
+        p.softness = 1.0f;
+        p.power = 1.0f;
+        p.temperature_k = 3000.0f;
         p.spectral = true;
         s.add_light(p);
-        s.add_light(beam(vec2(-9.0f, 1.2f), vec2(1, -0.08f), 0.06f, 0.4f, true));
-        out.exposure_ev = -1.0f;
+        out.exposure_ev = -0.5f + fade_ev(t, 0.7f);
+        out.haze = 0.3f;
+        out.ambient = 0.10f * smooth01((t - 0.2f) / 1.4f);
+        out.surface_gain = 1.0f;
+        out.glow = 0.35f;
         return true;
     }
     if (name == "kinex") {
-        std::string f = font_path.empty() ? default_font() : font_path;
-        auto polys = text_to_polygons("KINEX", f, 1.0f, 0.002f);
-        if (polys.empty()) return false;
-        vec2 mn, mx;
-        polygons_bounds(polys, mn, mx);
-        float scale = 9.6f / (mx.x - mn.x);  // ~60% of the 16 m frame
-        for (auto& p : polys)
-            for (vec2& v : p.pts) v = (v - mn) * scale;
-        polygons_bounds(polys, mn, mx);
-        translate_polygons(polys, vec2(-0.5f * (mn.x + mx.x), 0.27f - 0.5f * (mn.y + mx.y)));
         int letters = metal(s, vec3(0.92f, 0.88f, 0.80f), 0.25f);
+        int word = add_word(s, letters, 0.10f, 0.10f, font_path);
+        if (word < 0) return false;
+        s.set_relief(word, 3.0f);
         int g = glass(s, 1.62f, 11.0f);
-        s.add_polygon(polys, letters, 0.10f, 0.10f);
         s.add_polygon({triangle(vec2(-6.2f, 2.6f), 1.6f, 0.2f)}, g, 0.04f, 0.04f);
         s.add_light(beam(vec2(-9.0f, 1.9f), vec2(1, 0.30f), 0.08f, 1.0f, true));
         Light2 spot;

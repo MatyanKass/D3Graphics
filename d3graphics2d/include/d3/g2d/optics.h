@@ -67,7 +67,9 @@ float fresnel_dielectric(float cos_i, float n1, float n2);
 // Refract unit d through a surface with unit normal n facing against d, eta = n1/n2.
 // Returns false on total internal reflection (out untouched).
 bool refract2(vec2 d, vec2 n, float eta, vec2& out);
-// CIE 1931 (Wyman-Sloan-Shirley multi-lobe fit) -> linear sRGB, negatives clamped, and
+// CIE 1931 (Wyman-Sloan-Shirley multi-lobe fit) -> linear sRGB. Out-of-gamut spectral
+// colours are desaturated towards their own luminance until no channel is negative (keeps
+// yellow and cyan in a rainbow instead of hard R/G/B bands from clamping), and
 // scaled so that the average over 380..780 nm (uniform) is exactly (1, 1, 1).
 vec3 wavelength_to_linear_srgb(float lambda_nm);
 // Same before the white normalisation (what the GPU computes; it gets the scale per light).
@@ -96,7 +98,12 @@ struct Light2 {
     float temperature_k = 6504.0f;
     bool spectral = true;      // true: one wavelength per ray (dispersion); false: RGB ray
     vec3 tint{1, 1, 1};
+    float softness = 0.0f;     // Beam/Spot emitter: 0 = flat profile with hard edges, 1 = triangular (soft edges)
 };
+
+// Beam profile: maps a stratified u in [0,1) to an offset in [-0.5, 0.5] (inverse CDF of a
+// mix of the flat and the triangular profile). Shared with the GPU.
+float beam_offset(float u, float softness);
 
 // Primitive in the BVH. kind: 0 = solid edge (a->b, outward normal on the right),
 // 1 = circle (a = centre, b.x = radius), 2 = thin two-sided segment (mirror strip).
@@ -112,6 +119,10 @@ struct Shape2 {
     int32_t material = 0;
     float bevel = 0;   // "looks 3D": width of the rounded bevel (m); 0 = flat
     float height = 0;  // bevel height (m): steepness of the bevel profile
+    // > 0: a raised relief (logo letters) that light passes over instead of hitting: rays
+    // cross it unchanged and light its face and bevel (seen from above) with this gain
+    // instead of the haze. 0: a solid shape.
+    float relief = 0;
     uint32_t first_prim = 0, prim_count = 0;  // into Scene2::prims (original order)
     vec2 bmin, bmax;
 };
@@ -140,6 +151,8 @@ public:
     // Thin two-sided strip (flat mirror); `thickness` is only drawn, rays see a line.
     int add_segment(vec2 a, vec2 b, int material, float thickness = 0.02f);
     void add_light(const Light2& l);
+    // Makes a polygon/circle a relief (see Shape2::relief); face_gain > 0.
+    void set_relief(int shape, float face_gain);
     void clear();
     // Builds the BVH; call after adding geometry (intersect() calls it lazily too).
     void build();
@@ -182,6 +195,7 @@ struct RenderSettings2 {
     Quality quality = Quality::Realtime;
     float ambient = 0.03f;      // fill light for shapes (so unlit letters still read)
     float surface_gain = 1.0f;  // brightness of lit surfaces/bevels relative to haze
+    float glow = 0.0f;          // soft halo around bright light (blurred light added back); 0 = off
 };
 
 // Path of one ray as straight segments with the weight carried along each.
@@ -189,6 +203,7 @@ struct PathSeg2 {
     vec2 a, b;
     vec3 weight;
     int bounce = 0;
+    int relief = -1;  // relief shape the segment runs over (-1: open air / haze)
 };
 struct HitEvent2 {
     vec2 p, n_face, d;  // hit point, normal facing the incoming ray, incoming direction

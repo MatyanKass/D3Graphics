@@ -32,6 +32,15 @@ vec3 fetch_acc(ivec2 q) {
     return accF[q.y * pc.acc_size.x + q.x].rgb;
 }
 
+// Light (after resolve_scale) at an output-pixel position, bilinear over the accumulator.
+vec3 fetch_light(vec2 p) {
+    vec2 f = p / float(pc.div) - 0.5;
+    ivec2 i0 = ivec2(floor(f));
+    vec2 t = f - vec2(i0);
+    return pc.resolve_scale * mix(mix(fetch_acc(i0), fetch_acc(i0 + ivec2(1, 0)), t.x),
+                                  mix(fetch_acc(i0 + ivec2(0, 1)), fetch_acc(i0 + ivec2(1, 1)), t.x), t.y);
+}
+
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     if (px.x >= pc.out_size.x || px.y >= pc.out_size.y) return;
@@ -61,16 +70,29 @@ void main() {
         if (kind == 0) {
             base = m.albedo.rgb * pc.ambient * (0.35 + 0.65 * lam);
         } else if (kind == 1) {
-            vec3 H = normalize(La + vec3(0.0, 0.0, 1.0));
+            // Metal: dark face, the bevel catches a lower key light (reads as a raised edge).
+            const vec3 Lk = normalize(vec3(-0.6, 0.6, 0.53));
+            vec3 H = normalize(Lk + vec3(0.0, 0.0, 1.0));
             float r = m.emission.w;
             float e = min(256.0, 2.0 / (r * r + 0.004));
             float sp = pow(max(0.0, dot(N, H)), e) * (e + 2.0) * 0.125;
-            base = m.albedo.rgb * pc.ambient * (0.25 + 0.35 * lam + 0.5 * sp);
+            float lk = max(0.0, dot(N, Lk));
+            base = m.albedo.rgb * pc.ambient * (0.12 + 0.35 * lk + 0.8 * sp);
         } else if (kind == 2) {
-            float rim = exp(-s * pc.k / 1.2);  // thin outline ~1 px
+            float rim = exp(-s * pc.k / 1.5);  // crisp outline ~1.5 px
+            float bev = sh.geo.x > 0.0 ? clamp(1.0 - s / sh.geo.x, 0.0, 1.0) : 0.0;
             vec3 H = normalize(La + vec3(0.0, 0.0, 1.0));
             float sp = pow(max(0.0, dot(N, H)), 64.0) * 8.0;
-            base = pc.ambient * (m.albedo.rgb * 0.06 + vec3(0.6 * rim + 0.3 * sp));
+            // The rounded rim bends the light behind it: sample the light field shifted along
+            // the bevel normal, and let the edge glow with the light passing near it.
+            vec2 nrm = vec2(mk.z, -mk.w);  // outward normal in pixel space (y down)
+            float off = bev * bev * max(sh.geo.x * pc.k, 2.0) * 1.5;
+            vec3 Lr = fetch_light(vec2(px) + 0.5 - nrm * off);
+            vec3 Ln = max(max(fetch_light(vec2(px) + 0.5 + nrm * 4.0), fetch_light(vec2(px) + 0.5 - nrm * 4.0)),
+                          max(fetch_light(vec2(px) + 0.5 + nrm * 12.0), fetch_light(vec2(px) + 0.5 - nrm * 12.0)));
+            L = mix(L, Lr, bev);
+            base = pc.ambient * (m.albedo.rgb * 0.10 + vec3(2.5 * rim + 0.6 * sp + 0.4 * bev * bev));
+            base += Ln * (0.9 * rim + 0.35 * bev * bev) * pc.surface_gain;
         } else if (kind == 3) {
             base = m.emission.rgb;
         }
@@ -78,6 +100,16 @@ void main() {
         L += base * cover;
     }
 
+    if (pc.glow > 0.0) {  // soft halo: bilinear 1/4-res blurred light
+        vec2 f = (vec2(px) + 0.5) / 4.0 - 0.5;
+        ivec2 i0 = ivec2(floor(f));
+        vec2 t = f - vec2(i0);
+        ivec2 G = pc.glow_size;
+        ivec2 a = clamp(i0, ivec2(0), G - 1), b = clamp(i0 + 1, ivec2(0), G - 1);
+        vec3 g = mix(mix(glowA[a.y * G.x + a.x].rgb, glowA[a.y * G.x + b.x].rgb, t.x),
+                     mix(glowA[b.y * G.x + a.x].rgb, glowA[b.y * G.x + b.x].rgb, t.x), t.y);
+        L += pc.glow * g;
+    }
     L *= pc.exposure_mul;
     vec3 c = agx(L);
     c += (ign(vec2(px)) - 0.5) / 255.0;

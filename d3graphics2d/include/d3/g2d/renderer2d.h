@@ -63,13 +63,14 @@ private:
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkDescriptorPool dpool_ = VK_NULL_HANDLE;
     VkDescriptorSet set_ = VK_NULL_HANDLE;
-    VkPipeline trace_ = VK_NULL_HANDLE, fold_ = VK_NULL_HANDLE, mask_ = VK_NULL_HANDLE, resolve_ = VK_NULL_HANDLE;
+    VkPipeline trace_ = VK_NULL_HANDLE, fold_ = VK_NULL_HANDLE, mask_ = VK_NULL_HANDLE, resolve_ = VK_NULL_HANDLE,
+               glow_ = VK_NULL_HANDLE;
     VkQueryPool queries_ = VK_NULL_HANDLE;
     bool queries_pending_ = false;
 
-    d3::gfx::Buffer prims_, nodes_, index_, shapes_, materials_, lights_, accU_, accF_, mask_buf_;
+    d3::gfx::Buffer prims_, nodes_, index_, shapes_, materials_, lights_, accU_, accF_, mask_buf_, glowA_, glowB_;
     d3::gfx::Image out_;
-    int W_ = 0, H_ = 0, div_ = 0, Wa_ = 0, Ha_ = 0;
+    int W_ = 0, H_ = 0, div_ = 0, Wa_ = 0, Ha_ = 0, Wg_ = 0, Hg_ = 0;  // g: glow grid (1/4 res)
     uint32_t n_lights_ = 0, n_shapes_ = 0;
     float total_power_ = 0;
 

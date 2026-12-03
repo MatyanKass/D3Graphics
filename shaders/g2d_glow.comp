@@ -1,0 +1,43 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// d3graphics2d glow: the light at 1/4 resolution, Gaussian-blurred (separable), added back
+// in resolve as a soft halo around bright beams (cinematic lens bloom).
+//   pass 0: glowA = average of the 4x4 output pixels (after resolve_scale)
+//   pass 1: glowB = horizontal blur of glowA;  pass 2: glowA = vertical blur of glowB
+#include "g2d_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+const int R = 18;
+const float SIGMA = 6.0;
+
+void main() {
+    ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 G = pc.glow_size;
+    if (g.x >= G.x || g.y >= G.y) return;
+    if (pc.glow_pass == 0u) {
+        vec3 s = vec3(0.0);
+        float n = 0.0;
+        for (int j = 0; j < 4; ++j)
+            for (int i = 0; i < 4; ++i) {
+                ivec2 o = g * 4 + ivec2(i, j);
+                if (o.x >= pc.out_size.x || o.y >= pc.out_size.y) continue;
+                ivec2 a = min(o / int(pc.div), pc.acc_size - 1);
+                s += accF[a.y * pc.acc_size.x + a.x].rgb;
+                n += 1.0;
+            }
+        glowA[g.y * G.x + g.x] = vec4(s * (pc.resolve_scale / max(n, 1.0)), 0.0);
+        return;
+    }
+    bool hor = pc.glow_pass == 1u;
+    vec3 s = vec3(0.0);
+    float wsum = 0.0;
+    for (int k = -R; k <= R; ++k) {
+        ivec2 q = hor ? ivec2(clamp(g.x + k, 0, G.x - 1), g.y) : ivec2(g.x, clamp(g.y + k, 0, G.y - 1));
+        float w = exp(-0.5 * float(k * k) / (SIGMA * SIGMA));
+        s += w * (hor ? glowA[q.y * G.x + q.x].rgb : glowB[q.y * G.x + q.x].rgb);
+        wsum += w;
+    }
+    if (hor) glowB[g.y * G.x + g.x] = vec4(s / wsum, 0.0);
+    else glowA[g.y * G.x + g.x] = vec4(s / wsum, 0.0);
+}

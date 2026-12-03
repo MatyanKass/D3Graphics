@@ -8,6 +8,7 @@
 #include <cstring>
 
 #include "spv/g2d_fold_comp.h"
+#include "spv/g2d_glow_comp.h"
 #include "spv/g2d_mask_comp.h"
 #include "spv/g2d_resolve_comp.h"
 #include "spv/g2d_trace_comp.h"
@@ -25,8 +26,11 @@ struct Renderer2D::PC {
     uint32_t max_bounces, seed, flags;
     float haze, surface_gain, tfar, fp_scale, resolve_scale, exposure_mul, ambient;
     uint32_t n_shapes, div;
+    float glow;
+    uint32_t glow_pass;  // g2d_glow.comp: 0 downsample, 1 horizontal blur, 2 vertical blur
+    int32_t glow_size[2];
 };
-static_assert(sizeof(float) * 24 == 96, "push constant layout");
+static_assert(sizeof(float) * 28 == 112, "push constant layout");
 
 namespace {
 struct GPrim {
@@ -89,15 +93,15 @@ Buffer make_readback(Context& c, VkDeviceSize size) {
 
 bool Renderer2D::init(Context& ctx) {
     ctx_ = &ctx;
-    VkDescriptorSetLayoutBinding b[10]{};
-    for (uint32_t i = 0; i < 10; ++i) {
+    VkDescriptorSetLayoutBinding b[12]{};
+    for (uint32_t i = 0; i < 12; ++i) {
         b[i].binding = i;
         b[i].descriptorType = i == 9 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         b[i].descriptorCount = 1;
         b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     }
     VkDescriptorSetLayoutCreateInfo dli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    dli.bindingCount = 10;
+    dli.bindingCount = 12;
     dli.pBindings = b;
     D3_VK_CHECK(vkCreateDescriptorSetLayout(ctx.device, &dli, nullptr, &dsl_));
     VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PC)};
@@ -108,7 +112,7 @@ bool Renderer2D::init(Context& ctx) {
     pli.pPushConstantRanges = &pcr;
     D3_VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout_));
 
-    VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 9}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}};
+    VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 11}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}};
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpi.maxSets = 1;
     dpi.poolSizeCount = 2;
@@ -137,6 +141,7 @@ bool Renderer2D::init(Context& ctx) {
     fold_ = make(g2d_fold_comp, sizeof(g2d_fold_comp));
     mask_ = make(g2d_mask_comp, sizeof(g2d_mask_comp));
     resolve_ = make(g2d_resolve_comp, sizeof(g2d_resolve_comp));
+    glow_ = make(g2d_glow_comp, sizeof(g2d_glow_comp));
 
     if (ctx.timestamps) {
         VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
@@ -153,9 +158,9 @@ void Renderer2D::shutdown() {
     if (!ctx_) return;
     Context& c = *ctx_;
     vkDeviceWaitIdle(c.device);
-    for (Buffer* b : {&prims_, &nodes_, &index_, &shapes_, &materials_, &lights_, &accU_, &accF_, &mask_buf_}) destroy(c, *b);
+    for (Buffer* b : {&prims_, &nodes_, &index_, &shapes_, &materials_, &lights_, &accU_, &accF_, &mask_buf_, &glowA_, &glowB_}) destroy(c, *b);
     if (out_.image) c.destroyImage(out_);
-    for (VkPipeline p : {trace_, fold_, mask_, resolve_})
+    for (VkPipeline p : {trace_, fold_, mask_, resolve_, glow_})
         if (p) vkDestroyPipeline(c.device, p, nullptr);
     if (queries_) vkDestroyQueryPool(c.device, queries_, nullptr);
     if (dpool_) vkDestroyDescriptorPool(c.device, dpool_, nullptr);
@@ -196,7 +201,7 @@ void Renderer2D::upload(const Scene2& scene_in) {
         const Shape2& sh = s.shapes[i];
         bool seg = sh.kind == Shape2::Segment;
         gs[i] = {{int32_t(sh.kind), sh.material, int32_t(sh.first_prim), int32_t(sh.prim_count)},
-                 {seg ? 0.0f : sh.bevel, sh.height, seg ? s.shape_thickness[i] : 0.0f, 0},
+                 {seg ? 0.0f : sh.bevel, sh.height, seg ? s.shape_thickness[i] : 0.0f, seg ? 0.0f : sh.relief},
                  {sh.bmin.x, sh.bmin.y, sh.bmax.x, sh.bmax.y}};
     }
     std::vector<GMaterial> gm(s.materials.size());
@@ -244,6 +249,7 @@ void Renderer2D::upload_lights(uint32_t total_rays) {
         g.col_rgb[0] = o.color_rgb.x, g.col_rgb[1] = o.color_rgb.y, g.col_rgb[2] = o.color_rgb.z;
         g.col_rgb[3] = l.spectral ? 1.0f : 0.0f;
         g.range[0] = o.first_ray, g.range[1] = o.ray_count, g.range[2] = uint32_t(o.media_count);
+        std::memcpy(&g.range[3], &l.softness, sizeof(float));  // beam profile softness (float bits)
         for (int k = 0; k < 4; ++k) g.media[k] = o.media[k];
         gl[i] = g;
     }
@@ -260,12 +266,17 @@ void Renderer2D::ensure_targets(int W, int H, int div) {
     destroy(c, accU_);
     destroy(c, accF_);
     destroy(c, mask_buf_);
+    destroy(c, glowA_);
+    destroy(c, glowB_);
     if (out_.image) c.destroyImage(out_);
     W_ = W, H_ = H, div_ = div;
     Wa_ = (W + div - 1) / div, Ha_ = (H + div - 1) / div;
     accU_ = c.createBuffer(VkDeviceSize(Wa_) * Ha_ * 3 * 4, kSsbo | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false);
     accF_ = c.createBuffer(VkDeviceSize(Wa_) * Ha_ * 16, kSsbo | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false);
     mask_buf_ = c.createBuffer(VkDeviceSize(W) * H * 16, kSsbo, false);
+    Wg_ = (W + 3) / 4, Hg_ = (H + 3) / 4;
+    glowA_ = c.createBuffer(VkDeviceSize(Wg_) * Hg_ * 16, kSsbo, false);
+    glowB_ = c.createBuffer(VkDeviceSize(Wg_) * Hg_ * 16, kSsbo, false);
     out_ = c.createImage(uint32_t(W), uint32_t(H), VK_FORMAT_R8G8B8A8_UNORM,
                          VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                          VK_IMAGE_ASPECT_COLOR_BIT);
@@ -280,26 +291,28 @@ void Renderer2D::ensure_targets(int W, int H, int div) {
 }
 
 void Renderer2D::write_descriptors() {
-    VkDescriptorBufferInfo bi[9];
-    Buffer* bufs[9] = {&prims_, &nodes_, &index_, &shapes_, &materials_, &lights_, &accU_, &accF_, &mask_buf_};
-    VkWriteDescriptorSet w[10]{};
-    for (uint32_t i = 0; i < 9; ++i) {
+    VkDescriptorBufferInfo bi[11];
+    Buffer* bufs[11] = {&prims_, &nodes_,   &index_,    &shapes_, &materials_, &lights_,
+                        &accU_,  &accF_,    &mask_buf_, &glowA_,  &glowB_};
+    VkWriteDescriptorSet w[12]{};
+    for (uint32_t i = 0; i < 11; ++i) {
+        uint32_t binding = i < 9 ? i : i + 1;  // 9 is the output image
         bi[i] = {bufs[i]->buffer, 0, VK_WHOLE_SIZE};
         w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w[i].dstSet = set_;
-        w[i].dstBinding = i;
+        w[i].dstBinding = binding;
         w[i].descriptorCount = 1;
         w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         w[i].pBufferInfo = &bi[i];
     }
     VkDescriptorImageInfo ii{VK_NULL_HANDLE, out_.view, VK_IMAGE_LAYOUT_GENERAL};
-    w[9] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    w[9].dstSet = set_;
-    w[9].dstBinding = 9;
-    w[9].descriptorCount = 1;
-    w[9].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    w[9].pImageInfo = &ii;
-    vkUpdateDescriptorSets(ctx_->device, 10, w, 0, nullptr);
+    w[11] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w[11].dstSet = set_;
+    w[11].dstBinding = 9;
+    w[11].descriptorCount = 1;
+    w[11].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    w[11].pImageInfo = &ii;
+    vkUpdateDescriptorSets(ctx_->device, 12, w, 0, nullptr);
 }
 
 void Renderer2D::fill_pc(PC& pc, const Camera2& cam, const RenderSettings2& rs) const {
@@ -325,6 +338,8 @@ void Renderer2D::fill_pc(PC& pc, const Camera2& cam, const RenderSettings2& rs) 
     pc.ambient = rs.ambient;
     pc.n_shapes = n_shapes_;
     pc.div = uint32_t(div_);
+    pc.glow = std::fmax(rs.glow, 0.0f);
+    pc.glow_size[0] = Wg_, pc.glow_size[1] = Hg_;
 }
 
 static bool same_view(const Camera2& a, const Camera2& b) {
@@ -388,6 +403,15 @@ void Renderer2D::record_range(const Camera2& cam, const RenderSettings2& rs, VkC
         rays_total_ += N;
         ++frame_in_accum_;
         fill_pc(pc, cam, rs);  // resolve scale with this frame counted
+        if (pc.glow > 0.0f) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, glow_);
+            for (uint32_t pass = 0; pass < 3; ++pass) {
+                pc.glow_pass = pass;
+                vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+                vkCmdDispatch(cmd, uint32_t(Wg_ + 7) / 8, uint32_t(Hg_ + 7) / 8, 1);
+                fullBarrier(cmd);
+            }
+        }
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, resolve_);
         vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
         vkCmdDispatch(cmd, uint32_t(W_ + 7) / 8, uint32_t(H_ + 7) / 8, 1);
