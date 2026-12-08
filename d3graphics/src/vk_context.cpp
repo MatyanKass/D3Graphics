@@ -28,7 +28,7 @@ void logf(const char* fmt, ...) {
 
 void fatal(const char* msg) {
     logf("FATAL: %s", msg);
-    std::abort();
+    throw FatalError(msg);
 }
 
 static std::atomic<uint32_t> g_validationErrors{0}, g_validationWarnings{0};
