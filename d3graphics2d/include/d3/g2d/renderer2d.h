@@ -67,7 +67,7 @@ public:
     struct WedgeStats {
         uint32_t drawn = 0, wanted = 0, pairs = 0;
         uint32_t traces = 0, unresolved = 0, full_paths = 0;
-        uint32_t bvh_nodes = 0, bvh_prims = 0;  // wedge BVH (shared memory up to 384 / 768)
+        uint32_t bvh_nodes = 0, bvh_prims = 0;  // wedge BVH (shared memory up to 352 / 704)
         std::vector<uint32_t> intervals_per_round;  // rays traced, intervals left unmatched, paths at the segment cap
     };
     WedgeStats wedge_stats();
