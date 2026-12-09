@@ -1,6 +1,7 @@
 // Thin Vulkan layer: instance/device creation, memory (VMA), small helpers.
 #pragma once
 
+#include <stdexcept>
 #include <vulkan/vulkan.h>
 
 // The ray tracing code (types, PFNs, structs) is compiled unconditionally and only used when
@@ -31,6 +32,12 @@
 namespace d3::gfx {
 
 void logf(const char* fmt, ...);
+// Thrown by fatal(): a Vulkan call failed (out of memory, device lost, ...). A host that
+// can live without the frame (an engine, a tool server) catches it at its render entry
+// points; uncaught, it ends the process like the abort() it replaces.
+struct FatalError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 [[noreturn]] void fatal(const char* msg);
 
 struct ContextDesc {

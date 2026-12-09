@@ -37,7 +37,9 @@ const float BRANCH_MIN = 1e-3;  // Fresnel branches weaker than this (relative t
 // Tracing here is latency bound (few threads, long dependent chains of BVH loads), so the
 // workgroup first copies the small wedge BVH and its edges into shared memory and visits
 // children nearest first.
-const uint SH_NODES = 384u, SH_PRIMS = 768u;
+// 352 * (16 + 8) + 704 * (16 + 16) = 30976 bytes: must stay within maxComputeSharedMemorySize,
+// which is 32768 on desktop GPUs (384 / 768 took 33792 and failed validation, VUID-RuntimeSpirv-Workgroup-06530).
+const uint SH_NODES = 352u, SH_PRIMS = 704u;
 shared vec4 sh_box[SH_NODES];
 shared ivec2 sh_child[SH_NODES];  // left_or_first, count
 shared vec4 sh_ab[SH_PRIMS];      // prims in wprim_index order
