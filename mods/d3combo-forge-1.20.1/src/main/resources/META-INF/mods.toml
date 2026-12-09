@@ -1,0 +1,43 @@
+modLoader="javafml"
+loaderVersion="[47,)"
+license="Apache-2.0"
+issueTrackerURL="https://github.com/MatyanKass"
+
+[[mods]]
+modId="d3combo"
+version="${version}"
+displayName="D3 Combo"
+authors="MatyanKass"
+description='''
+D3 for Minecraft: moving water with waves and ripples from everything that touches it, in vanilla graphics (also with Embeddium) and, through a data bridge, in shader packs that support D3 Combo (Oculus). Broken blocks fall apart into solid pieces. Visual only, client side; collisions and the server are untouched.
+'''
+# client-only visual mod: never ask the server for it, never block a connection
+displayTest="IGNORE_ALL_VERSION"
+
+[[dependencies.d3combo]]
+    modId="forge"
+    mandatory=true
+    versionRange="[47,)"
+    ordering="NONE"
+    side="CLIENT"
+
+[[dependencies.d3combo]]
+    modId="minecraft"
+    mandatory=true
+    versionRange="[1.20.1,1.20.2)"
+    ordering="NONE"
+    side="CLIENT"
+
+[[dependencies.d3combo]]
+    modId="embeddium"
+    mandatory=false
+    versionRange="*"
+    ordering="AFTER"
+    side="CLIENT"
+
+[[dependencies.d3combo]]
+    modId="oculus"
+    mandatory=false
+    versionRange="*"
+    ordering="AFTER"
+    side="CLIENT"

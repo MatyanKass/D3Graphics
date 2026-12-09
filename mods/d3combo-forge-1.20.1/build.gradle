@@ -1,0 +1,97 @@
+plugins {
+	id 'eclipse'
+	id 'net.minecraftforge.gradle' version '[6.0.24,6.2)'
+	id 'org.spongepowered.mixin' version '0.7.+'
+}
+
+version = project.mod_version
+group = project.group
+
+base {
+	archivesName = "forge-${project.minecraft_version}_d3Combo"
+}
+
+java.toolchain.languageVersion = JavaLanguageVersion.of(17)
+
+minecraft {
+	mappings channel: project.mapping_channel, version: project.mapping_version
+	copyIdeResources = true
+
+	runs {
+		configureEach {
+			workingDirectory project.file('run')
+			property 'forge.logging.console.level', 'info'
+			property 'mixin.env.remapRefMap', 'true'
+			property 'mixin.env.refMapRemappingFile', "${projectDir}/build/createSrgToMcp/output.srg"
+			mods {
+				d3combo {
+					source sourceSets.main
+				}
+			}
+		}
+		client {
+			// headless-ish check: ./gradlew runClient -Pd3comboSmoke=<dir>  (see SmokeTest)
+			if (project.hasProperty('d3comboSmoke')) property 'd3combo.smoke', project.property('d3comboSmoke')
+		}
+	}
+}
+
+mixin {
+	add sourceSets.main, 'd3combo.refmap.json'
+	config 'd3combo.mixins.json'
+	config 'd3combo.embeddium.mixins.json'
+}
+
+repositories {
+	flatDir { dirs project.compatMods }
+}
+
+dependencies {
+	minecraft "net.minecraftforge:forge:${project.minecraft_version}-${project.forge_version}"
+	annotationProcessor 'org.spongepowered:mixin:0.8.5:processor'
+
+	// Embeddium (fluid renderer + chunk shader hooks) and Oculus (IrisApi): optional at runtime.
+	compileOnly fg.deobf("blank:embeddium:${project.embeddium_version}")
+	compileOnly fg.deobf("blank:oculus:${project.oculus_version}")
+	// -PwithEmbeddium puts Embeddium into runClient so its mixins can be checked in dev
+	if (project.hasProperty('withEmbeddium')) {
+		runtimeOnly fg.deobf("blank:embeddium:${project.embeddium_version}")
+	}
+}
+
+tasks.named('processResources', ProcessResources).configure {
+	def props = [version: project.mod_version]
+	inputs.properties props
+	filesMatching('META-INF/mods.toml') {
+		expand props
+	}
+}
+
+tasks.withType(JavaCompile).configureEach {
+	options.encoding = 'UTF-8'
+	options.release = 17
+}
+
+// Numeric checks of the ripple solver, no game needed
+tasks.register('bench', JavaExec) {
+	group = 'verification'
+	classpath = sourceSets.main.output
+	mainClass = 'dev.d3.combo.Bench'
+	javaLauncher = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(17) }
+}
+tasks.named('check') { dependsOn tasks.named('bench') }
+
+jar {
+	from("../../LICENSE") { rename { "LICENSE_d3combo" } }
+	manifest {
+		attributes([
+			'Specification-Title'     : 'd3combo',
+			'Specification-Vendor'    : 'MatyanKass',
+			'Specification-Version'   : '1',
+			'Implementation-Title'    : project.name,
+			'Implementation-Version'  : project.mod_version,
+			'Implementation-Vendor'   : 'MatyanKass',
+		])
+	}
+	finalizedBy 'reobfJar'
+}

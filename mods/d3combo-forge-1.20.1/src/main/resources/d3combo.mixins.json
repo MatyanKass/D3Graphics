@@ -1,0 +1,12 @@
+{
+	"required": true,
+	"minVersion": "0.8",
+	"package": "dev.d3.combo.mixin",
+	"compatibilityLevel": "JAVA_17",
+	"refmap": "d3combo.refmap.json",
+	"client": [
+		"ClientLevelMixin",
+		"LiquidBlockRendererMixin"
+	],
+	"injectors": { "defaultRequire": 1 }
+}

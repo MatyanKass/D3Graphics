@@ -9,3 +9,4 @@ apps/showcase/android/local.properties
 !docs/renders/*.png
 /build-prebuilt/
 .claude/worktrees/
+/.jdk/

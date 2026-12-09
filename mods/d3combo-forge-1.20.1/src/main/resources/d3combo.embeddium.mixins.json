@@ -1,0 +1,14 @@
+{
+	"required": false,
+	"minVersion": "0.8",
+	"package": "dev.d3.combo.mixin.embeddium",
+	"plugin": "dev.d3.combo.mixin.embeddium.EmbeddiumMixinPlugin",
+	"compatibilityLevel": "JAVA_17",
+	"refmap": "d3combo.refmap.json",
+	"client": [
+		"ChunkShaderInterfaceMixin",
+		"FluidRendererMixin",
+		"ShaderLoaderMixin"
+	],
+	"injectors": { "defaultRequire": 0 }
+}
