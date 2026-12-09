@@ -1,5 +1,6 @@
 package dev.d3.combo.mixin.embeddium;
 
+import dev.d3.combo.client.D3ComboClient;
 import dev.d3.combo.client.WaterUniforms;
 import dev.d3.combo.client.compat.EmbeddiumShaderPatch;
 import java.util.function.IntFunction;
@@ -29,7 +30,12 @@ public abstract class ChunkShaderInterfaceMixin {
 		d3combo$cameraMod = d3combo$uniform(context, "D3CameraMod", GlUniformFloat4v::new);
 		d3combo$cameraFrac = d3combo$uniform(context, "D3CamFrac", GlUniformFloat4v::new);
 		d3combo$ripples = new GlUniformMatrix4f[WaterUniforms.MATRICES];
-		for (int i = 0; i < WaterUniforms.MATRICES; i++) d3combo$ripples[i] = d3combo$uniform(context, "D3Rip" + i, GlUniformMatrix4f::new);
+		int bound = (d3combo$water != null ? 1 : 0) + (d3combo$cameraMod != null ? 1 : 0) + (d3combo$cameraFrac != null ? 1 : 0);
+		for (int i = 0; i < WaterUniforms.MATRICES; i++) {
+			d3combo$ripples[i] = d3combo$uniform(context, "D3Rip" + i, GlUniformMatrix4f::new);
+			if (d3combo$ripples[i] != null) bound++;
+		}
+		D3ComboClient.LOG.info("D3 Combo: bound {}/{} water uniforms on an Embeddium chunk program", bound, 3 + WaterUniforms.MATRICES);
 	}
 
 	/** A uniform the driver dropped (or a program that was not patched) has no location: skip it. */
