@@ -47,6 +47,12 @@ layout(std140, set = 0, binding = 0) uniform Frame {
     vec4 bloom;             // x bloom strength (0 = off), y 1 / number of levels, z window glass plane z (0 none), w auto white balance strength (0 off)
     vec4 rt;                // ray tracing: x 1 = opaque uses the RT sun shadow mask, y dispersion mode (0/1/2), z max interfaces, w water instance index (-1 none)
     vec4 rtRect;            // RT glass/water pass: x, y first pixel, z, w size (screen box of the transmissive objects)
+    // SPIKE gi-probes: DDGI-style probe grid (shaders/probes.glsl)
+    vec4 probeOrigin;       // xyz probe (0,0,0), w 1 = shade with probes
+    vec4 probeSpacing;      // xyz spacing (m), w max ray distance for the visibility moments (m)
+    vec4 probeCounts;       // xyz probes per axis, w rays per probe
+    vec4 probeParams;       // x hysteresis, y normal/view bias scale, z atlas tiles per row, w probes updated this frame
+    mat4 probeRot;          // random rotation of this frame's probe ray directions
 } F;
 
 layout(std430, set = 0, binding = 4) buffer Exposure {

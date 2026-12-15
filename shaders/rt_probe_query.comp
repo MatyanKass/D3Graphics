@@ -1,0 +1,9 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_GOOGLE_include_directive : require
+// SPIKE gi-probes: probe rays, ray query backend. x = ray (64 per group), y = probe.
+layout(local_size_x = 64, local_size_y = 1) in;
+#include "rt_backend_query.glsl"
+#include "rt_probe.glsl"
+
+void main() { rtProbeMain(gl_GlobalInvocationID.xy); }

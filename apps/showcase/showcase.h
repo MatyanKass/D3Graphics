@@ -14,6 +14,7 @@ struct ImDrawData;
 namespace showcase {
 
 void buildVoid(d3::gfx::Scene& sc);
+void addGiClutter(d3::gfx::Scene& sc);  // SPIKE gi-probes: denser test variant
 void buildModelStudio(d3::gfx::Scene& sc, const std::string& model);
 
 enum class Lang { En = 0, Ru = 1 };
@@ -43,7 +44,6 @@ public:
     void mouseLook(float dx, float dy);
     void setKeyMove(float forward, float right, float up) { keyMove_ = {right, up, forward}; }
     void mouseWheel(float d);
-    const d3::gfx::FrameStats& stats() const { return renderer_.stats(); }
     void setPreset(int p) { applyPreset(p); }
     void setAdaptive(bool on) { adaptive_ = on; if (!on) applyAdaptLevel(0); }
 
@@ -66,6 +66,9 @@ public:
     Lang lang = Lang::En;
     std::string gpuName;
     std::string modelOnly;  // set before init(): show one model in the studio instead of the room
+    bool denseScene = false;  // SPIKE gi-probes: set before init(): the void with more objects
+    bool hideUi = false;      // SPIKE gi-probes: clean renders
+    const d3::gfx::FrameStats& stats() const { return renderer_.stats(); }
     void resetHistory() { renderer_.resetHistory(); }
     bool rtAvailable() const { return renderer_.rtAvailable(); }
     const char* rtBackendName() const { return renderer_.rtBackendName(); }

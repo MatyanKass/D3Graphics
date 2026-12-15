@@ -77,6 +77,15 @@ struct RenderSettings {
     int rtDispersion = 1;         // 0 off, 1 differential (first-order R/B from the green path, no extra rays), 2 three paths
     int rtMaxBounces = 8;         // interfaces followed along the transmitted path
     int rtBackend = 0;            // 0 auto, 1 ray query (compute), 2 ray tracing pipeline, 3 none
+    // SPIKE gi-probes: DDGI-style ray traced irradiance probes (needs RT on the device, not
+    // the rayTracing switch). On: replaces the RSM bounce, the window area light and the
+    // uniform interreflection estimate in the diffuse term indoors; SSAO stays.
+    bool giProbes = false;
+    float probeSpacing = 1.0f;    // m (grid over the room box, probes at cell centres)
+    int probeRayBudget = 32768;   // rays per frame
+    int probeRaysPerProbe = 128;  // <= 256
+    float probeHysteresis = 0.85f; // per update of a probe
+    float probeBias = 0.3f;       // normal / view bias scale
 };
 
 struct FrameStats {
@@ -90,6 +99,9 @@ struct FrameStats {
     float rtMs = 0;               // part of gpuMs spent in RT work (AS builds + RT passes)
     float rtAsMs = 0, rtShadowMs = 0, rtTransMs = 0;  // its parts: AS builds, shadow pass, glass/water pass
     bool rtActive = false;        // RT was used in the frame being recorded
+    float probeTraceMs = 0, probeBlendMs = 0;  // SPIKE gi-probes: GPU time of the probe passes
+    uint32_t probeCount = 0, probesUpdated = 0;
+    bool probesActive = false;
 };
 
 class Renderer {
@@ -280,12 +292,33 @@ private:
     std::array<VkDescriptorSet, kFramesInFlight> rtSets_{};
     VkPipeline rtShadowComp_ = VK_NULL_HANDLE, rtTransComp_ = VK_NULL_HANDLE;
     VkPipeline rtShadowPipe_ = VK_NULL_HANDLE, rtTransPipe_ = VK_NULL_HANDLE;
-    Buffer sbt_[2];
-    VkStridedDeviceAddressRegionKHR sbtRegion_[2][4]{};  // raygen, miss, hit, callable
+    Buffer sbt_[3];
+    VkStridedDeviceAddressRegionKHR sbtRegion_[3][4]{};  // raygen, miss, hit, callable
     Image rtShadow_;
     // GPU timestamps: per frame slot, see kTs* in renderer.cpp
     VkQueryPool queryPool_ = VK_NULL_HANDLE;
     std::array<uint32_t, kFramesInFlight> queryWritten_{};
+    // ---- SPIKE gi-probes ----
+    Image probeIrr_, probeDepth_;
+    Buffer probeRays_, probeState_;
+    std::array<Buffer, kFramesInFlight> probeList_{}, probeDelta_{};
+    int probeN_[3] = {0, 0, 0};
+    vec3 probeOrigin_, probeSpacingV_;
+    uint32_t probeCount_ = 0;
+    float probeSpacingBuilt_ = 0.0f;
+    static constexpr uint32_t kProbeMaxRays = 131072;
+    std::vector<float> probeAge_, probeHeat_;
+    std::vector<uint8_t> probeDone_;
+    std::array<std::vector<uint32_t>, kFramesInFlight> probeSlotList_{};
+    VkDescriptorSetLayout probeLayout_ = VK_NULL_HANDLE;
+    VkPipelineLayout probePipeLayout_ = VK_NULL_HANDLE;
+    VkDescriptorPool probePool_ = VK_NULL_HANDLE;
+    std::array<VkDescriptorSet, kFramesInFlight> probeSets_{};
+    VkPipeline probeIrrPipe_ = VK_NULL_HANDLE, probeDepthPipe_ = VK_NULL_HANDLE;
+    VkPipeline rtProbeComp_ = VK_NULL_HANDLE, rtProbePipe_ = VK_NULL_HANDLE;
+    void createProbes(float spacing);   // (re)creates the grid resources, writes descriptors
+    void destroyProbes();
+    void writeProbeSets();
     void createRt();
     bool createRtResources(std::string& why);  // false: partially created, caller runs destroyRt()
     void destroyRt();

@@ -5,6 +5,7 @@
 #define D3_RT_SHADOW_MASK
 #include "lighting.glsl"
 #include "materials.glsl"
+#include "probes.glsl"
 
 layout(location = 0) in vec3 vWorld;
 layout(location = 1) in vec3 vNormal;
@@ -53,7 +54,16 @@ void main() {
         }
     gi /= max(gw, 1e-4);
     ao = aoMultiBounce(ao, (1.0 - s.metal) * s.albedo);
+    if (F.probeOrigin.w > 0.5 && insideRoom(s.P) && probesInGrid(s.P)) {
+        vec4 pe = probeIrradiance(s.P, s.N, s.V);
+        gProbeOn = pe.w > 0.5;
+        gProbeE = pe.rgb;
+    }
     vec3 L = shade(s, gl_FragCoord.xy, ao);
+    if (F.probeOrigin.w > 2.5) {  // debug: probe irradiance only (white surface), 4 = geometric normal
+        vec3 Nd = F.probeOrigin.w > 3.5 ? normalize(gl_FrontFacing ? vNormal : -vNormal) : s.N;
+        L = probeIrradiance(s.P, Nd, s.V).rgb / PI;
+    }
     L += (1.0 - s.metal) * s.albedo / PI * gi * F.giParams.w * mix(1.0, ao, 0.5);
     outColor = vec4(min(L * E.exposure, vec3(60000.0)), 1.0);
 }

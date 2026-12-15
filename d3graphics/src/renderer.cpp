@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <cstdlib>
+#include <cmath>
 
 #include "spv/water_vert.h"
 #include "spv/water_frag.h"
@@ -38,6 +40,10 @@
 #include "spv/rt_rchit.h"
 #include "spv/rt_shadow_query_comp.h"
 #include "spv/rt_trans_query_comp.h"
+#include "spv/rt_probe_rgen.h"
+#include "spv/rt_probe_query_comp.h"
+#include "spv/probe_irr_comp.h"
+#include "spv/probe_depth_comp.h"
 
 #include <map>
 #include <tuple>
@@ -65,6 +71,8 @@ struct FrameUBO {
     vec4 bloom;
     vec4 rt;  // x RT shadow mask on, y dispersion mode, z max interfaces, w water instance (-1 none)
     vec4 rtRect;  // RT glass/water pass: first pixel xy, size zw
+    vec4 probeOrigin, probeSpacing, probeCounts, probeParams;  // SPIKE gi-probes, see common.glsl
+    mat4 probeRot;
 };
 
 // Matches `DrawInfo` in shaders/rt_core.glsl (std430).
@@ -82,7 +90,8 @@ constexpr uint32_t kRtMaskOpaqueShadow = 0x01, kRtMaskTransmissive = 0x02, kRtMa
 
 // Timestamp queries per frame slot
 constexpr uint32_t kTsFrameBegin = 0, kTsFrameEnd = 1, kTsAsBegin = 2, kTsAsEnd = 3, kTsShadowBegin = 4,
-                   kTsShadowEnd = 5, kTsTransBegin = 6, kTsTransEnd = 7, kTsCount = 8;
+                   kTsShadowEnd = 5, kTsTransBegin = 6, kTsTransEnd = 7, kTsProbeBegin = 8, kTsProbeMid = 9,
+                   kTsProbeEnd = 10, kTsCount = 11;
 
 VkDeviceAddress alignUp(VkDeviceAddress v, VkDeviceAddress a) { return (v + a - 1) / a * a; }
 
@@ -441,6 +450,7 @@ bool Renderer::init(Context& ctx, const Scene& scene, VkFormat outputFormat, VkI
     createStaticResources();
     createPipelines();
     createRt();
+    writeProbeSets();
     if (ctx.timestamps) {
         VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
@@ -558,7 +568,7 @@ void Renderer::createStaticResources() {
     skyLutFb_ = makeFb(dev, skyLutPass_, {skyLut_.view}, kSkyLutW, kSkyLutH);
 
     // Descriptor layouts
-    VkDescriptorSetLayoutBinding g[12] = {
+    VkDescriptorSetLayoutBinding g[15] = {
         {5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_ALL, nullptr},
@@ -571,15 +581,19 @@ void Renderer::createStaticResources() {
         {8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        // SPIKE gi-probes: irradiance atlas, visibility atlas, probe state
+        {12, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        {13, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        {14, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
     };
     // The RT passes (compute or raygen) read the whole global set too.
     VkShaderStageFlags rtStages = 0;
     if (ctx_->rt.query) rtStages |= VK_SHADER_STAGE_COMPUTE_BIT;
     if (ctx_->rt.pipeline) rtStages |= VK_SHADER_STAGE_RAYGEN_BIT_KHR;
     for (auto& b : g)
-        if (b.stageFlags != VK_SHADER_STAGE_ALL) b.stageFlags |= rtStages;
+        if (b.stageFlags != VK_SHADER_STAGE_ALL) b.stageFlags |= rtStages | VK_SHADER_STAGE_COMPUTE_BIT;
     VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    lci.bindingCount = 12;
+    lci.bindingCount = 15;
     lci.pBindings = g;
     D3_VK_CHECK(vkCreateDescriptorSetLayout(dev, &lci, nullptr, &globalLayout_));
     // HDR set: 0 frame (or bloom source level), 1 bloom result
@@ -617,10 +631,45 @@ void Renderer::createStaticResources() {
     VkDescriptorSetLayout taaSets[2] = {globalLayout_, taaLayout_};
     plci.pSetLayouts = taaSets;
     D3_VK_CHECK(vkCreatePipelineLayout(dev, &plci, nullptr, &taaPipeLayout_));
+    {
+        // SPIKE gi-probes: blend pass set 1: 0 rays, 1 update list, 2 irradiance, 3 visibility,
+        // 4 probe state (rw), 5 change per updated probe (read back by the CPU)
+        VkDescriptorSetLayoutBinding pb[6] = {
+            {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        };
+        VkDescriptorSetLayoutCreateInfo pl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        pl.bindingCount = 6;
+        pl.pBindings = pb;
+        D3_VK_CHECK(vkCreateDescriptorSetLayout(dev, &pl, nullptr, &probeLayout_));
+        VkDescriptorSetLayout ps[2] = {globalLayout_, probeLayout_};
+        VkPipelineLayoutCreateInfo ppl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        ppl.setLayoutCount = 2;
+        ppl.pSetLayouts = ps;
+        D3_VK_CHECK(vkCreatePipelineLayout(dev, &ppl, nullptr, &probePipeLayout_));
+        VkDescriptorPoolSize psz[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4 * kFramesInFlight},
+                                       {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * kFramesInFlight}};
+        VkDescriptorPoolCreateInfo pp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        pp.maxSets = kFramesInFlight;
+        pp.poolSizeCount = 2;
+        pp.pPoolSizes = psz;
+        D3_VK_CHECK(vkCreateDescriptorPool(dev, &pp, nullptr, &probePool_));
+        VkDescriptorSetLayout pls[kFramesInFlight];
+        for (auto& l : pls) l = probeLayout_;
+        VkDescriptorSetAllocateInfo pa{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        pa.descriptorPool = probePool_;
+        pa.descriptorSetCount = kFramesInFlight;
+        pa.pSetLayouts = pls;
+        D3_VK_CHECK(vkAllocateDescriptorSets(dev, &pa, probeSets_.data()));
+    }
 
     VkDescriptorPoolSize sizes[3] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 8},
-                                     {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 124},
-                                     {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16}};
+                                     {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 140},
+                                     {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 24}};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
     dpci.maxSets = 28;
@@ -679,6 +728,7 @@ void Renderer::createStaticResources() {
     createShadowMap(2048);
     createLampShadow(1024);
     updateMultiScatter(10.0f);
+    createProbes(1.0f);
 }
 
 void Renderer::createTextureArrays() {
@@ -861,6 +911,7 @@ void Renderer::writeGlobalSets() {
         w[10].dstBinding = 5; w[10].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[10].pBufferInfo = &wbi;
         vkUpdateDescriptorSets(ctx_->device, 11, w, 0, nullptr);
     }
+    writeProbeSets();
 }
 
 void Renderer::createPipelines() {
@@ -985,6 +1036,17 @@ void Renderer::createPipelines() {
     cci.stage.pName = "main";
     cci.layout = postLayout_;
     D3_VK_CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cci, nullptr, &exposurePipe_));
+    {
+        // SPIKE gi-probes: blend passes
+        VkShaderModule pi = mod(probe_irr_comp, sizeof probe_irr_comp), pd = mod(probe_depth_comp, sizeof probe_depth_comp);
+        cci.layout = probePipeLayout_;
+        cci.stage.module = pi;
+        D3_VK_CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cci, nullptr, &probeIrrPipe_));
+        cci.stage.module = pd;
+        D3_VK_CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cci, nullptr, &probeDepthPipe_));
+        vkDestroyShaderModule(dev, pi, nullptr);
+        vkDestroyShaderModule(dev, pd, nullptr);
+    }
 
     for (VkShaderModule m : {meshVs, shadowVs, opaqueFs, glassFs, fullVs, skyFs, skyLutFs, postFs, expCs, aoFs, rsmVs, rsmFs, giFs, taaFs, strandVs, strandFs, lampVs, maskedFs, shadowMaskedVs, reflVs, reflFs, bloomDownFs, bloomUpFs, giBlurFs, waterVs, waterFs, dropVs, dropFs})
         vkDestroyShaderModule(dev, m, nullptr);
@@ -1273,7 +1335,10 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     float rho = room.averageReflectance;
     // With the RSM gather the sun's first bounce is explicit (and local); the uniform
     // term then carries only its higher orders: multiply that flux by rho once more.
-    if (s.gi) phiSun *= rho;
+    // SPIKE gi-probes: probes (ray traced, needs RT on the device but not the RT switch)
+    const bool probesOn = s.giProbes && rtReady_ && (rtQueryOk_ || rtPipeOk_) && scene_->draws.size() + 1 <= rtDrawCapacity_ &&
+                          scene_->draws.size() <= drawBlas_.size();
+    if (s.gi && !probesOn) phiSun *= rho;
     vec3 indirect = (phiSun + phiSky + phiLamp) * (rho / (area * (1 - rho)));
 
     // Lamp material emission: luminance of a diffusing sphere = Phi / (4 pi^2 r^2).
@@ -1320,6 +1385,8 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         rtBackend = 0;
     }
     const bool rtOn = rtBackend != 0;
+    const bool needTlas = rtOn || probesOn;
+    const int probeBackend = rtQueryOk_ ? 1 : 2;
     const bool rtShadowOn = rtOn && s.rtShadows && sunDir.y > -0.02f;
     const bool hasWaterBody = waterIndexCount_ > 0;
     rtActiveBackend_ = rtBackend;
@@ -1419,9 +1486,84 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     u.prevViewProj = reset ? vpUnjittered : prevViewProj_;
     u.invShadowViewProj = inverse(svp);
     u.taa = vec4(jx, jy, float(frameIndex_ % 1024u), reset ? 1.0f : 0.0f);
-    bool giOn = s.gi && sunDir.y > -0.01f;
+    bool giOn = s.gi && !probesOn && sunDir.y > -0.01f;
     u.giParams = vec4(s.giRadius, float(std::clamp(s.giSamples, 4, 64)), giOn ? 1.0f : 0.0f, s.giStrength);
     u.sunRadiance = vec4(sunDir.y > -0.01f ? sunGround_ : vec3(0.0f), 2.0f * R);
+    // ---- SPIKE gi-probes: pick this frame's probes (fixed ray budget) ----
+    uint32_t probeListN = 0, probeRays = uint32_t(std::clamp(s.probeRaysPerProbe, 32, 256));
+    if (probesOn) {
+        float spacing = clampf(s.probeSpacing, 0.25f, 4.0f);
+        if (std::fabs(spacing - probeSpacingBuilt_) > 1e-4f) {
+            vkDeviceWaitIdle(ctx_->device);
+            destroyProbes();
+            createProbes(spacing);
+            writeProbeSets();
+        }
+        // How much the probes updated in the last frame of this slot changed (GPU wrote it).
+        std::vector<uint32_t>& last = probeSlotList_[frameSlot];
+        if (!last.empty()) {
+            vmaInvalidateAllocation(ctx_->allocator, probeDelta_[frameSlot].alloc, 0, VK_WHOLE_SIZE);
+            const float* dl = static_cast<const float*>(probeDelta_[frameSlot].mapped);
+            for (size_t k = 0; k < last.size(); ++k) probeHeat_[last[k]] = std::isfinite(dl[k]) ? dl[k] : 1.0f;
+        }
+        for (float& a : probeAge_) a += 1.0f;
+        uint32_t budget = uint32_t(std::clamp(s.probeRayBudget, int(probeRays), int(kProbeMaxRays)));
+        probeListN = std::min(probeCount_, budget / probeRays);
+        // Priority: never updated first (nearest first), then age x nearness x recent change.
+        std::vector<std::pair<float, uint32_t>> sc(probeCount_);
+        for (uint32_t i = 0; i < probeCount_; ++i) {
+            int x = int(i) % probeN_[0], y = (int(i) / probeN_[0]) % probeN_[1], z = int(i) / (probeN_[0] * probeN_[1]);
+            vec3 pp = probeOrigin_ + vec3(float(x) * probeSpacingV_.x, float(y) * probeSpacingV_.y, float(z) * probeSpacingV_.z);
+            vec3 dv = pp - cam.pos;
+            float near = 1.0f + 6.0f / (1.0f + dot(dv, dv) / 9.0f);
+            float score = probeDone_[i] ? probeAge_[i] * near * (1.0f + 8.0f * std::fmin(probeHeat_[i], 1.0f)) : 1e9f + near;
+            sc[i] = {score, i};
+        }
+        if (probeListN < probeCount_)
+            std::nth_element(sc.begin(), sc.begin() + probeListN, sc.end(), [](auto& a, auto& b) { return a.first > b.first; });
+        uint32_t* list = static_cast<uint32_t*>(probeList_[frameSlot].mapped);
+        last.resize(probeListN);
+        for (uint32_t k = 0; k < probeListN; ++k) {
+            uint32_t i = sc[k].second;
+            list[k] = i | (probeDone_[i] ? 0u : 0x80000000u);
+            probeDone_[i] = 1;
+            probeAge_[i] = 0.0f;
+            last[k] = i;
+        }
+        vmaFlushAllocation(ctx_->allocator, probeList_[frameSlot].alloc, 0, VK_WHOLE_SIZE);
+    }
+    {
+        float maxD = 1.5f * length(probeSpacingV_);
+        u.probeOrigin = vec4(probeOrigin_, probesOn ? (std::getenv("D3_PROBE_DEBUG") ? float(std::atof(std::getenv("D3_PROBE_DEBUG"))) : 1.0f) : 0.0f);
+        u.probeSpacing = vec4(probeSpacingV_, maxD);
+        u.probeCounts = vec4(float(probeN_[0]), float(probeN_[1]), float(probeN_[2]), float(probeRays));
+        u.probeParams = vec4(clampf(s.probeHysteresis, 0.0f, 0.99f), s.probeBias, float(std::min(probeCount_, 128u)), float(probeListN));
+        // Random rotation of the ray set (Rodrigues; axis uniform on the sphere)
+        auto hash = [](uint32_t x) {
+            x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
+            return float(x >> 8) / 16777216.0f;
+        };
+        float r1 = hash(frameIndex_ * 3u + 1u), r2 = hash(frameIndex_ * 3u + 2u), r3 = hash(frameIndex_ * 3u + 3u);
+        float cz = 1.0f - 2.0f * r1, sz = std::sqrt(std::fmax(0.0f, 1.0f - cz * cz)), ph = 2.0f * kPi * r2;
+        vec3 k(sz * std::cos(ph), sz * std::sin(ph), cz);
+        float ang = 2.0f * kPi * r3, c = std::cos(ang), sn = std::sin(ang), t1 = 1.0f - c;
+        mat4 R = mat4::identity();
+        const float kk[3] = {k.x, k.y, k.z};
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j) {
+                float cross = 0.0f;
+                if (i != j) {
+                    int m = 3 - i - j;  // the third axis
+                    float sign = ((i + 1) % 3 == j) ? -1.0f : 1.0f;
+                    cross = sign * kk[m];
+                }
+                R.at(i, j) = (i == j ? c : 0.0f) + sn * cross + t1 * kk[i] * kk[j];
+            }
+        u.probeRot = R;
+    }
+    stats_.probesActive = probesOn;
+    stats_.probeCount = probeCount_;
+    stats_.probesUpdated = probeListN;
     prevViewProj_ = vpUnjittered;
     ++frameIndex_;
     // Pile surfaces (strands near the camera)
@@ -1483,7 +1625,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     }
 
     // Ray tracing inputs for this frame slot: draw table, TLAS instances, water mesh.
-    if (rtOn) {
+    if (needTlas) {
         const auto& draws = scene_->draws;
         RtDrawInfo* di = static_cast<RtDrawInfo*>(rtDrawInfo_[frameSlot].mapped);
         auto* inst = static_cast<VkAccelerationStructureInstanceKHR*>(rtInstances_[frameSlot].mapped);
@@ -1548,6 +1690,8 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
             stats_.rtShadowMs = span(kTsShadowBegin, kTsShadowEnd);
             stats_.rtTransMs = span(kTsTransBegin, kTsTransEnd);
             stats_.rtMs = stats_.rtAsMs + stats_.rtShadowMs + stats_.rtTransMs;
+            stats_.probeTraceMs = span(kTsProbeBegin, kTsProbeMid);
+            stats_.probeBlendMs = span(kTsProbeMid, kTsProbeEnd);
         }
         vkCmdResetQueryPool(cmd, queryPool_, frameSlot * kTsCount, kTsCount);
         queryWritten_[frameSlot] = 0;
@@ -1556,7 +1700,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     // ---- GPU ----
     fullBarrier(cmd);
     ts(kTsFrameBegin);
-    if (rtOn) {
+    if (needTlas) {
         // Water BLAS: refit from this frame's height field (full rebuild every 64 frames),
         // then the TLAS over every instance, rebuilt from scratch each frame.
         ts(kTsAsBegin);
@@ -1735,6 +1879,31 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         rtDispatch(0);
         fullBarrier(cmd);
         ts(kTsShadowEnd);
+    }
+    // SPIKE gi-probes: trace this frame's probe rays, then blend them into the atlases.
+    if (probesOn && probeListN > 0) {
+        ts(kTsProbeBegin);
+        VkDescriptorSet sets[2] = {gset, rtSets_[frameSlot]};
+        if (probeBackend == 1) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rtProbeComp_);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rtPipeLayout_, 0, 2, sets, 0, nullptr);
+            vkCmdDispatch(cmd, (probeRays + 63) / 64, probeListN, 1);
+        } else {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, rtProbePipe_);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, rtPipeLayout_, 0, 2, sets, 0, nullptr);
+            const VkStridedDeviceAddressRegionKHR* r = sbtRegion_[2];
+            ctx_->rtfn.cmdTraceRays(cmd, &r[0], &r[1], &r[2], &r[3], probeRays, probeListN, 1);
+        }
+        fullBarrier(cmd);
+        ts(kTsProbeMid);
+        VkDescriptorSet bsets[2] = {gset, probeSets_[frameSlot]};
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, probePipeLayout_, 0, 2, bsets, 0, nullptr);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, probeDepthPipe_);
+        vkCmdDispatch(cmd, probeListN, 1, 1);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, probeIrrPipe_);
+        vkCmdDispatch(cmd, probeListN, 1, 1);
+        fullBarrier(cmd);
+        ts(kTsProbeEnd);
     }
     // SSAO
     {
@@ -2265,7 +2434,7 @@ bool Renderer::createRtResources(std::string& why) {
 
     // ---- Descriptors (set 1 of the RT passes) ----
     VkShaderStageFlags stages = (caps.query ? VK_SHADER_STAGE_COMPUTE_BIT : 0) | (caps.pipeline ? VK_SHADER_STAGE_RAYGEN_BIT_KHR : 0);
-    VkDescriptorSetLayoutBinding b[10] = {
+    VkDescriptorSetLayoutBinding b[12] = {
         {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, stages, nullptr},
         {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stages, nullptr},
         {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stages, nullptr},
@@ -2276,9 +2445,11 @@ bool Renderer::createRtResources(std::string& why) {
         {7, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, stages, nullptr},
         {8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stages, nullptr},
         {9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stages, nullptr},
+        {10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stages, nullptr},  // SPIKE gi-probes: ray results
+        {11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stages, nullptr},  // SPIKE gi-probes: update list
     };
     VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    lci.bindingCount = 10;
+    lci.bindingCount = 12;
     lci.pBindings = b;
     if ((r = vkCreateDescriptorSetLayout(dev, &lci, nullptr, &rtLayout_)) != VK_SUCCESS) return fail("RT set layout", r);
     VkDescriptorSetLayout setLayouts[2] = {globalLayout_, rtLayout_};
@@ -2287,7 +2458,7 @@ bool Renderer::createRtResources(std::string& why) {
     plci.pSetLayouts = setLayouts;
     if ((r = vkCreatePipelineLayout(dev, &plci, nullptr, &rtPipeLayout_)) != VK_SUCCESS) return fail("RT pipeline layout", r);
     VkDescriptorPoolSize ps[4] = {{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, kFramesInFlight},
-                                  {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5 * kFramesInFlight},
+                                  {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 7 * kFramesInFlight},
                                   {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * kFramesInFlight},
                                   {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * kFramesInFlight}};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -2331,11 +2502,12 @@ bool Renderer::createRtResources(std::string& why) {
 
     // ---- Pipelines of the available backends ----
     if (caps.query) {
-        VkShaderModule cs[2] = {ctx_->shaderModule(rt_shadow_query_comp, sizeof rt_shadow_query_comp),
-                                ctx_->shaderModule(rt_trans_query_comp, sizeof rt_trans_query_comp)};
-        VkPipeline* out[2] = {&rtShadowComp_, &rtTransComp_};
+        VkShaderModule cs[3] = {ctx_->shaderModule(rt_shadow_query_comp, sizeof rt_shadow_query_comp),
+                                ctx_->shaderModule(rt_trans_query_comp, sizeof rt_trans_query_comp),
+                                ctx_->shaderModule(rt_probe_query_comp, sizeof rt_probe_query_comp)};
+        VkPipeline* out[3] = {&rtShadowComp_, &rtTransComp_, &rtProbeComp_};
         bool ok = true;
-        for (int k = 0; k < 2; ++k) {
+        for (int k = 0; k < 3; ++k) {
             VkComputePipelineCreateInfo cci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
             cci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
             cci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -2352,15 +2524,16 @@ bool Renderer::createRtResources(std::string& why) {
         if (!ok) logf("RT: ray query pipelines failed to compile");
     }
     if (caps.pipeline) {
-        VkShaderModule rgen[2] = {ctx_->shaderModule(rt_shadow_rgen, sizeof rt_shadow_rgen), ctx_->shaderModule(rt_trans_rgen, sizeof rt_trans_rgen)};
+        VkShaderModule rgen[3] = {ctx_->shaderModule(rt_shadow_rgen, sizeof rt_shadow_rgen), ctx_->shaderModule(rt_trans_rgen, sizeof rt_trans_rgen),
+                                  ctx_->shaderModule(rt_probe_rgen, sizeof rt_probe_rgen)};
         VkShaderModule miss = ctx_->shaderModule(rt_rmiss, sizeof rt_rmiss), missShadow = ctx_->shaderModule(rt_shadow_rmiss, sizeof rt_shadow_rmiss),
                        chit = ctx_->shaderModule(rt_rchit, sizeof rt_rchit);
-        VkPipeline* out[2] = {&rtShadowPipe_, &rtTransPipe_};
+        VkPipeline* out[3] = {&rtShadowPipe_, &rtTransPipe_, &rtProbePipe_};
         bool ok = true;
         const uint32_t hs = caps.handleSize, ha = caps.handleAlignment, ba = caps.baseAlignment;
         const VkDeviceSize hStride = alignUp(hs, ha);
         const VkDeviceSize rgenSize = alignUp(hs, ba), missSize = alignUp(2 * hStride, ba), hitSize = alignUp(hStride, ba);
-        for (int k = 0; k < 2 && ok; ++k) {
+        for (int k = 0; k < 3 && ok; ++k) {
             VkPipelineShaderStageCreateInfo st[4]{};
             const VkShaderStageFlagBits stage[4] = {VK_SHADER_STAGE_RAYGEN_BIT_KHR, VK_SHADER_STAGE_MISS_BIT_KHR, VK_SHADER_STAGE_MISS_BIT_KHR,
                                                     VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR};
@@ -2417,7 +2590,7 @@ bool Renderer::createRtResources(std::string& why) {
             sbtRegion_[k][2] = {base + rgenSize + missSize, hStride, hitSize};
             sbtRegion_[k][3] = {0, 0, 0};
         }
-        for (VkShaderModule m : {rgen[0], rgen[1], miss, missShadow, chit}) vkDestroyShaderModule(dev, m, nullptr);
+        for (VkShaderModule m : {rgen[0], rgen[1], rgen[2], miss, missShadow, chit}) vkDestroyShaderModule(dev, m, nullptr);
         rtPipeOk_ = ok;
         if (!ok) logf("RT: ray tracing pipelines failed to build");
     }
@@ -2447,9 +2620,10 @@ void Renderer::writeRtSizeSets() {
 void Renderer::destroyRt() {
     VkDevice dev = ctx_->device;
     const RtFunctions& fn = ctx_->rtfn;
-    for (VkPipeline p : {rtShadowComp_, rtTransComp_, rtShadowPipe_, rtTransPipe_})
+    for (VkPipeline p : {rtShadowComp_, rtTransComp_, rtShadowPipe_, rtTransPipe_, rtProbeComp_, rtProbePipe_})
         if (p) vkDestroyPipeline(dev, p, nullptr);
-    rtShadowComp_ = rtTransComp_ = rtShadowPipe_ = rtTransPipe_ = VK_NULL_HANDLE;
+    rtShadowComp_ = rtTransComp_ = rtShadowPipe_ = rtTransPipe_ = rtProbeComp_ = rtProbePipe_ = VK_NULL_HANDLE;
+    rtSets_ = {};
     if (rtPool_) vkDestroyDescriptorPool(dev, rtPool_, nullptr);
     if (rtPipeLayout_) vkDestroyPipelineLayout(dev, rtPipeLayout_, nullptr);
     if (rtLayout_) vkDestroyDescriptorSetLayout(dev, rtLayout_, nullptr);
@@ -2463,7 +2637,7 @@ void Renderer::destroyRt() {
     }
     blas_.clear();
     blasAddr_.clear();
-    for (Buffer* b : {&blasStore_, &waterBlas_.buf, &tlas_.buf, &rtScratch_, &rtWaterIbo_, &sbt_[0], &sbt_[1]})
+    for (Buffer* b : {&blasStore_, &waterBlas_.buf, &tlas_.buf, &rtScratch_, &rtWaterIbo_, &sbt_[0], &sbt_[1], &sbt_[2]})
         if (b->buffer) ctx_->destroyBuffer(*b);
     for (uint32_t s = 0; s < kFramesInFlight; ++s)
         for (Buffer* b : {&rtWaterVbo_[s], &rtInstances_[s], &rtDrawInfo_[s]})
@@ -2471,6 +2645,107 @@ void Renderer::destroyRt() {
     waterBlas_ = Accel{};
     tlas_ = Accel{};
     rtReady_ = false;
+}
+
+// ---- SPIKE gi-probes ------------------------------------------------------------------------
+
+void Renderer::createProbes(float spacing) {
+    const RoomInfo& room = scene_->room;
+    vec3 ext = room.interiorMax - room.interiorMin;
+    const float e[3] = {ext.x, ext.y, ext.z};
+    float sp[3];
+    probeCount_ = 1;
+    for (int a = 0; a < 3; ++a) {
+        probeN_[a] = std::max(2, int(std::ceil(e[a] / spacing - 0.01f)));
+        sp[a] = e[a] / float(probeN_[a]);
+        probeCount_ *= uint32_t(probeN_[a]);
+    }
+    probeSpacingV_ = vec3(sp[0], sp[1], sp[2]);
+    probeOrigin_ = room.interiorMin + probeSpacingV_ * 0.5f;
+    probeSpacingBuilt_ = spacing;
+    const uint32_t cols = std::min(probeCount_, 128u), rows = (probeCount_ + cols - 1) / cols;
+    const VkImageUsageFlags iu = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    probeIrr_ = ctx_->createImage(cols * 10, rows * 10, VK_FORMAT_R16G16B16A16_SFLOAT, iu, VK_IMAGE_ASPECT_COLOR_BIT);
+    probeDepth_ = ctx_->createImage(cols * 18, rows * 18, VK_FORMAT_R16G16B16A16_SFLOAT, iu, VK_IMAGE_ASPECT_COLOR_BIT);
+    {
+        VkCommandBuffer cmd = ctx_->beginOneShot();
+        // Irradiance starts at 0, visibility at "nothing within 16 m" (alpha 0: not written yet).
+        VkClearColorValue zero{}, far{};
+        far.float32[0] = 16.0f;
+        far.float32[1] = 256.0f;
+        VkImageSubresourceRange rr{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        for (Image* im : {&probeIrr_, &probeDepth_}) {
+            imageBarrier(cmd, im->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+            vkCmdClearColorImage(cmd, im->image, VK_IMAGE_LAYOUT_GENERAL, im == &probeDepth_ ? &far : &zero, 1, &rr);
+        }
+        fullBarrier(cmd);
+        ctx_->endOneShot(cmd);
+    }
+    probeRays_ = ctx_->createBuffer(VkDeviceSize(kProbeMaxRays) * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
+    probeState_ = ctx_->createBuffer(VkDeviceSize(probeCount_) * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
+    {
+        std::vector<vec4> st(probeCount_, vec4(0.0f, 0.0f, 0.0f, 1.0f));
+        ctx_->uploadBuffer(probeState_, st.data(), st.size() * sizeof(vec4));
+    }
+    for (uint32_t f = 0; f < kFramesInFlight; ++f) {
+        probeList_[f] = ctx_->createBuffer(VkDeviceSize(probeCount_) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+        probeDelta_[f] = ctx_->createBuffer(VkDeviceSize(probeCount_) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+        probeSlotList_[f].clear();
+    }
+    probeAge_.assign(probeCount_, 0.0f);
+    probeHeat_.assign(probeCount_, 1.0f);
+    probeDone_.assign(probeCount_, 0);
+    logf("GI probes: %d x %d x %d = %u probes, spacing %.2f x %.2f x %.2f m", probeN_[0], probeN_[1], probeN_[2], probeCount_, sp[0], sp[1], sp[2]);
+}
+
+void Renderer::destroyProbes() {
+    ctx_->destroyImage(probeIrr_);
+    ctx_->destroyImage(probeDepth_);
+    for (Buffer* b : {&probeRays_, &probeState_, &probeList_[0], &probeList_[1], &probeDelta_[0], &probeDelta_[1]})
+        if (b->buffer) ctx_->destroyBuffer(*b);
+    probeCount_ = 0;
+}
+
+void Renderer::writeProbeSets() {
+    if (!probeIrr_.view) return;
+    VkDevice dev = ctx_->device;
+    VkDescriptorImageInfo irr{linearClamp_, probeIrr_.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo dep{linearClamp_, probeDepth_.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorBufferInfo st{probeState_.buffer, 0, VK_WHOLE_SIZE};
+    VkDescriptorBufferInfo rays{probeRays_.buffer, 0, VK_WHOLE_SIZE};
+    VkDescriptorImageInfo irrS{VK_NULL_HANDLE, probeIrr_.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo depS{VK_NULL_HANDLE, probeDepth_.view, VK_IMAGE_LAYOUT_GENERAL};
+    for (uint32_t f = 0; f < kFramesInFlight; ++f) {
+        VkDescriptorBufferInfo list{probeList_[f].buffer, 0, VK_WHOLE_SIZE};
+        VkDescriptorBufferInfo delta{probeDelta_[f].buffer, 0, VK_WHOLE_SIZE};
+        std::vector<VkWriteDescriptorSet> w;
+        auto add = [&](VkDescriptorSet set, uint32_t binding, VkDescriptorType t, const VkDescriptorImageInfo* ii,
+                       const VkDescriptorBufferInfo* bi) {
+            if (!set) return;
+            VkWriteDescriptorSet x{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            x.dstSet = set;
+            x.dstBinding = binding;
+            x.descriptorCount = 1;
+            x.descriptorType = t;
+            x.pImageInfo = ii;
+            x.pBufferInfo = bi;
+            w.push_back(x);
+        };
+        add(globalSet_[f], 12, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &irr, nullptr);
+        add(globalSet_[f], 13, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &dep, nullptr);
+        add(globalSet_[f], 14, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &st);
+        add(probeSets_[f], 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &rays);
+        add(probeSets_[f], 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &list);
+        add(probeSets_[f], 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &irrS, nullptr);
+        add(probeSets_[f], 3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &depS, nullptr);
+        add(probeSets_[f], 4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &st);
+        add(probeSets_[f], 5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &delta);
+        if (rtPool_) {
+            add(rtSets_[f], 10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &rays);
+            add(rtSets_[f], 11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &list);
+        }
+        vkUpdateDescriptorSets(dev, uint32_t(w.size()), w.data(), 0, nullptr);
+    }
 }
 
 void Renderer::updateDroplets(const float* xyzr, size_t count) {
@@ -2488,6 +2763,12 @@ void Renderer::shutdown() {
     vkDeviceWaitIdle(dev);
     destroySizeDependent();
     destroyRt();
+    destroyProbes();
+    for (VkPipeline p : {probeIrrPipe_, probeDepthPipe_})
+        if (p) vkDestroyPipeline(dev, p, nullptr);
+    if (probePool_) vkDestroyDescriptorPool(dev, probePool_, nullptr);
+    if (probePipeLayout_) vkDestroyPipelineLayout(dev, probePipeLayout_, nullptr);
+    if (probeLayout_) vkDestroyDescriptorSetLayout(dev, probeLayout_, nullptr);
     if (queryPool_) vkDestroyQueryPool(dev, queryPool_, nullptr);
     queryPool_ = VK_NULL_HANDLE;
     for (VkFramebuffer fb : finalFbs_) vkDestroyFramebuffer(dev, fb, nullptr);

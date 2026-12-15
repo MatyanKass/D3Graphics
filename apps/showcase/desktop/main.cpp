@@ -58,6 +58,12 @@ struct Options {
     int rtShadows = -1, rtDispersion = -1, rtBounces = -1;
     bool validation = false;
     int bench = 0;          // --bench N
+    // SPIKE gi-probes
+    int gi = -1;            // --gi off|rsm|probes
+    int probeBudget = -1, probeRays = -1;
+    float probeSpacing = -1, probeHyst = -1;
+    bool dense = false, noUi = false;
+    double timeEnd = -1;    // --time-end H: move the sun linearly from --time to this over the run
 };
 
 Options parse(int argc, char** argv) {
@@ -100,6 +106,14 @@ Options parse(int argc, char** argv) {
         else if (a == "--rt-dispersion") o.rtDispersion = std::atoi(next());
         else if (a == "--rt-bounces") o.rtBounces = std::atoi(next());
         else if (a == "--validation") o.validation = true;
+        else if (a == "--gi") { std::string v = next(); o.gi = v == "off" ? 0 : (v == "rsm" ? 1 : 2); }
+        else if (a == "--probe-budget") o.probeBudget = std::atoi(next());
+        else if (a == "--probe-rays") o.probeRays = std::atoi(next());
+        else if (a == "--probe-spacing") o.probeSpacing = float(std::atof(next()));
+        else if (a == "--probe-hyst") o.probeHyst = float(std::atof(next()));
+        else if (a == "--scene") o.dense = std::string(next()) == "dense";
+        else if (a == "--no-ui") o.noUi = true;
+        else if (a == "--time-end") o.timeEnd = std::atof(next());
         else if (a == "--bench") o.bench = std::clamp(std::atoi(next()), 0, 100000);  // warmup + N must not overflow
     }
     return o;
@@ -126,6 +140,12 @@ void applyOptions(showcase::App& app, const Options& o) {
     if (o.rtShadows >= 0) app.settings.rtShadows = o.rtShadows != 0;
     if (o.rtDispersion >= 0) app.settings.rtDispersion = o.rtDispersion;
     if (o.rtBounces > 0) app.settings.rtMaxBounces = o.rtBounces;
+    if (o.gi >= 0) { app.settings.gi = o.gi == 1; app.settings.giProbes = o.gi == 2; }
+    if (o.probeBudget > 0) app.settings.probeRayBudget = o.probeBudget;
+    if (o.probeRays > 0) app.settings.probeRaysPerProbe = o.probeRays;
+    if (o.probeSpacing > 0) app.settings.probeSpacing = o.probeSpacing;
+    if (o.probeHyst >= 0) app.settings.probeHysteresis = o.probeHyst;
+    app.hideUi = o.noUi;
 }
 
 double median(std::vector<float> v) {
@@ -161,6 +181,7 @@ int runHeadless(const Options& o) {
                                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
     showcase::App app;
     app.modelOnly = o.model;
+    app.denseScene = o.dense;
     if (!o.model.empty() && !showcase::findModel(o.model)) {
         std::fprintf(stderr, "model '%s' is not registered. Known models:\n", o.model.c_str());
         for (auto& m : showcase::modelRegistry()) std::fprintf(stderr, "  %s - %s\n", m.name, m.summary);
@@ -177,6 +198,8 @@ int runHeadless(const Options& o) {
     if (o.noSsr) app.settings.ssr = false;
     if (o.noBloom) app.settings.bloom = false;
     app.setOutputs({target.view}, pw, ph, o.transform);
+    // SPIKE gi-probes: the first setOutputs applies the preset, which turns the RSM bounce off
+    if (o.gi >= 0) { app.settings.gi = o.gi == 1; app.settings.giProbes = o.gi == 2; }
 
     VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     ai.commandPool = ctx.pool;
@@ -197,7 +220,7 @@ int runHeadless(const Options& o) {
     // --bench N: warm up, then N more frames; GPU timestamps from the renderer.
     const int warmup = 30;
     const int frames = o.bench > 0 ? warmup + o.bench : o.frames;
-    std::vector<float> gpuMs, rtMs, asMs, shMs, trMs;
+    std::vector<float> gpuMs, rtMs, asMs, shMs, trMs, prTr, prBl;
     auto t0 = std::chrono::steady_clock::now();
     for (int view = 0; view < views; ++view) {
     if (sheet) {
@@ -220,6 +243,8 @@ int runHeadless(const Options& o) {
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         vkBeginCommandBuffer(cmd, &bi);
         if (f == o.splashAt) app.splash();
+        if (o.timeEnd >= 0 && o.time >= 0 && frames > 1)
+            app.settings.timeOfDayHours = o.time + (o.timeEnd - o.time) * double(f) / double(frames - 1);
         if (o.tossAt >= 0 && f >= o.tossAt) {  // screen frame: 6 frames flung down, then at rest again
             bool fl = f < o.tossAt + 6;
             app.setDeviceMotion(vec3(fl ? 3.0f : 0.0f, fl ? 2.0f : 0.0f, fl ? 14.0f : -9.81f), 0.0f);
@@ -231,6 +256,8 @@ int runHeadless(const Options& o) {
             asMs.push_back(app.stats().rtAsMs);
             shMs.push_back(app.stats().rtShadowMs);
             trMs.push_back(app.stats().rtTransMs);
+            prTr.push_back(app.stats().probeTraceMs);
+            prBl.push_back(app.stats().probeBlendMs);
         }
         if (f == frames - 1) {  // last frame of this view
             fullBarrier(cmd);
@@ -261,6 +288,10 @@ int runHeadless(const Options& o) {
     if (o.bench > 0)
         logf("BENCH RT parts (median): AS build %.3f ms, shadow pass %.3f ms, glass/water pass %.3f ms", median(asMs), median(shMs),
              median(trMs));
+    if (o.bench > 0)
+        logf("BENCH GI probes %s: %u probes, %u updated/frame, %d rays/probe; trace median %.3f ms, blend median %.3f ms, total %.3f ms",
+             app.stats().probesActive ? "on" : "off", app.stats().probeCount, app.stats().probesUpdated, app.settings.probeRaysPerProbe,
+             median(prTr), median(prBl), median(prTr) + median(prBl));
     vmaInvalidateAllocation(ctx.allocator, readback.alloc, 0, VK_WHOLE_SIZE);
     std::vector<unsigned char> px(size_t(pw) * ph * 4);
     std::memcpy(px.data(), readback.mapped, px.size());

@@ -142,7 +142,10 @@ bool App::init(Context& ctx, VkFormat outFormat, VkImageLayout outLayout, float 
     ctx_ = &ctx;
     uiScale_ = uiScale;
     gpuName = ctx.deviceName;
-    if (modelOnly.empty()) buildVoid(scene_);
+    if (modelOnly.empty()) {
+        buildVoid(scene_);
+        if (denseScene) addGiClutter(scene_);
+    }
     else buildModelStudio(scene_, modelOnly);
     if (!renderer_.init(ctx, scene_, outFormat, outLayout)) return false;
     // Default preset by GPU class: flagship Adreno (7xx/8xx) and desktop GPUs start on
@@ -676,6 +679,19 @@ void App::drawSettings() {
             ImGui::SliderFloat(tr("pileDensity"), &settings.pileDensity, 0.25f, 3.0f, "x%.2f");
             ImGui::Checkbox(tr("taa"), &settings.taa);
             ImGui::Checkbox(tr("gi"), &settings.gi);
+            {
+                // SPIKE gi-probes: off / RSM / probes
+                int gm = settings.giProbes ? 2 : (settings.gi ? 1 : 0);
+                const char* gms[3] = {"GI off", "GI: RSM", "GI: RT probes"};
+                if (ImGui::Combo("GI mode", &gm, gms, 3)) {
+                    settings.gi = gm == 1;
+                    settings.giProbes = gm == 2;
+                }
+                if (settings.giProbes) {
+                    ImGui::SliderInt("Probe rays / frame", &settings.probeRayBudget, 4096, 131072);
+                    ImGui::SliderFloat("Probe spacing", &settings.probeSpacing, 0.5f, 2.0f, "%.2f m");
+                }
+            }
             ImGui::SliderFloat(tr("giStrength"), &settings.giStrength, 0.0f, 2.0f, "%.2f");
             ImGui::SliderInt(tr("giSamples"), &settings.giSamples, 8, 64);
             ImGui::EndTabItem();
@@ -813,7 +829,7 @@ void App::frame(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIndex, f
     io.DeltaTime = dt > 0 ? dt : 1.0f / 60.0f;
     ImGui_ImplVulkan_NewFrame();
     ImGui::NewFrame();
-    if (modelOnly.empty()) {  // model sheets are clean renders
+    if (modelOnly.empty() && !hideUi) {  // model sheets are clean renders
         drawOverlay();
         drawSettings();
     }

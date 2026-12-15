@@ -1,0 +1,4 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// SPIKE gi-probes: irradiance blend (see probe_blend.glsl).
+#include "probe_blend.glsl"

@@ -83,6 +83,35 @@ void buildVoid(Scene& sc) {
     sc.shadowRadius = 1.6f;
 }
 
+// SPIKE gi-probes: a denser variant of the void for GI tests - a floor platform under the
+// table, saturated panels (colour bleeding), blocks, columns and stools (occlusion).
+void addGiClutter(Scene& sc) {
+    MeshBuilder b;
+    uint32_t floorM = sc.addMaterial(mat("gi/floor", srgb(196, 178, 150), 0.8f));
+    uint32_t redM = sc.addMaterial(mat("gi/red", srgb(200, 30, 24), 0.85f));
+    uint32_t greenM = sc.addMaterial(mat("gi/green", srgb(40, 170, 60), 0.85f));
+    uint32_t blueM = sc.addMaterial(mat("gi/blue", srgb(40, 70, 190), 0.8f));
+    uint32_t yellowM = sc.addMaterial(mat("gi/yellow", srgb(230, 190, 40), 0.8f));
+    uint32_t whiteM = sc.addMaterial(mat("gi/white", srgb(235, 235, 230), 0.9f));
+    // Platform: the table now stands on a floor (top at y = 0)
+    b.box({1.5f, -3.0f, 2.5f}, {12.5f, 0.0f, 11.9f}); sc.add(b, floorM);
+    // Red wall to the -X side of the table, green wall behind it (-Z)
+    b.box({4.4f, 0.0f, 5.2f}, {4.6f, 2.4f, 10.2f}); sc.add(b, redM);
+    b.box({4.6f, 0.0f, 4.8f}, {10.0f, 2.6f, 5.0f}); sc.add(b, greenM);
+    // Blocks and columns
+    b.box({8.6f, 0.0f, 8.6f}, {9.4f, 0.8f, 9.4f}); sc.add(b, blueM);
+    b.box({5.2f, 0.0f, 9.4f}, {5.9f, 1.2f, 10.1f}); sc.add(b, yellowM);
+    b.box({9.6f, 0.0f, 6.0f}, {10.2f, 0.5f, 7.4f}); sc.add(b, whiteM);
+    for (int i = 0; i < 4; ++i) {
+        b.cylinder({3.0f + 2.8f * float(i), 0.0f, 3.4f}, 0.18f, 3.2f, 24); sc.add(b, whiteM);
+    }
+    b.box({10.6f, 0.0f, 9.0f}, {11.4f, 1.6f, 9.8f}); sc.add(b, redM);
+    b.sphere({8.0f, 0.35f, 10.4f}, 0.35f, 32, 16); sc.add(b, yellowM);
+    // Stools around the table
+    const float sx[6] = {5.6f, 6.3f, 7.8f, 8.4f, 6.0f, 9.0f}, sz[6] = {6.2f, 8.9f, 8.9f, 6.2f, 5.6f, 7.6f};
+    for (int i = 0; i < 6; ++i) placeModel(sc, "wooden_stool", trs({sx[i], 0.0f, sz[i]}, 37.0f * float(i)), uint64_t(10 + i));
+}
+
 // Studio for checking a single model: an 8 x 8 m neutral room with a big south
 // window and a ceiling lamp. The model stands in the middle with its front (+Z in model
 // space) turned towards +X, so the window light comes from its side.

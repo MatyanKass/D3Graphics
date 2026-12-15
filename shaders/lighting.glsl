@@ -264,6 +264,11 @@ vec4 traceSSR(vec3 P, vec3 R, float rough, vec2 pixel) {
 
 vec3 skyLut(vec3 d) { return textureLod(uSkyLut, skyLutUv(d), 0.0).rgb * 1000.0 + F.nightSky.rgb; }
 
+// SPIKE gi-probes: when the caller set gProbeOn, the probe irradiance replaces the window
+// area light and the uniform interreflection estimate for the diffuse term indoors.
+bool gProbeOn = false;
+vec3 gProbeE = vec3(0.0);
+
 // Full shading in absolute units (cd/m2). Caller applies pre-exposure.
 vec3 shade(Surface s, vec2 pixel, float ao) {
     vec3 col = s.emission;
@@ -295,7 +300,14 @@ vec3 shade(Surface s, vec2 pixel, float ao) {
         col += s.albedo / PI * s.transmission * E * sh;
     }
 
-    if (inside) {
+    if (inside && gProbeOn) {
+        vec3 envSpec = F.indirect.rgb / PI;
+#ifdef D3_SSR
+        vec4 rr = traceSSR(s.P, reflect(-s.V, s.N), s.rough, pixel);
+        envSpec = mix(envSpec, rr.rgb, rr.a);
+#endif
+        col += (diffAlb / PI * gProbeE + specAmb * envSpec) * ao;
+    } else if (inside) {
         // Sky (and ground) seen through the window, as a polygon light.
         if (F.windowRadiance.w > 0.5) {
             vec3 a = F.windowMin.xyz, b = F.windowMax.xyz;
