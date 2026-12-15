@@ -65,7 +65,8 @@ public:
     bool settingsOpen = false;
     Lang lang = Lang::En;
     std::string gpuName;
-    std::string modelOnly;  // set before init(): show one model in the studio instead of the room
+    std::string modelOnly;  // set before init(): show one model in the studio instead of the room ("gi-room": SSGI test room)
+    bool hideUi = false;    // clean renders (headless --no-ui)
     void resetHistory() { renderer_.resetHistory(); }
     bool rtAvailable() const { return renderer_.rtAvailable(); }
     const char* rtBackendName() const { return renderer_.rtBackendName(); }

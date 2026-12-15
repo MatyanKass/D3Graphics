@@ -1,0 +1,47 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// SSGI spike: edge-aware a-trous wavelet pass (5x5 B3 spline, taps `step` apart), weighted by
+// view-depth similarity and normal agreement. p.x step, p.y source (0 acc, 1 A, 2 B),
+// p.z destination (1 A, 2 B, 3 output: alpha = view distance for opaque.frag's upsample).
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "ssgi_common.glsl"
+
+vec4 loadSrc(ivec2 p) {
+    if (pc.p.y == 0) return imageLoad(uAcc, p);
+    if (pc.p.y == 1) return imageLoad(uTmpA, p);
+    return imageLoad(uTmpB, p);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(uRaw);
+    if (any(greaterThanEqual(px, sz))) return;
+    vec4 g = imageLoad(uGeo, px);
+    vec4 res;
+    if (g.w <= 0.0) {
+        res = vec4(0.0, 0.0, 0.0, 1e4);
+    } else {
+        int st = pc.p.x;
+        const float k[3] = float[3](3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0);
+        vec3 sum = vec3(0.0);
+        float ws = 0.0;
+        float tol = 0.015 * g.w * float(st) + 0.01;
+        for (int y = -2; y <= 2; ++y)
+            for (int x = -2; x <= 2; ++x) {
+                ivec2 q = px + ivec2(x, y) * st;
+                if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, sz))) continue;
+                vec4 gq = imageLoad(uGeo, q);
+                if (gq.w <= 0.0) continue;
+                float w = k[abs(x)] * k[abs(y)];
+                w *= exp(-abs(gq.w - g.w) / tol);
+                w *= pow(max(dot(gq.xyz, g.xyz), 0.0), 16.0);
+                sum += loadSrc(q).rgb * w;
+                ws += w;
+            }
+        res = vec4(sum / max(ws, 1e-6), 0.0);
+        res.a = distance(ssgiWorld(px * 2, ssgiDepth(px * 2)), F.camPos.xyz);
+    }
+    if (pc.p.z == 1) imageStore(uTmpA, px, res);
+    else if (pc.p.z == 2) imageStore(uTmpB, px, res);
+    else imageStore(uOut, px, res);
+}

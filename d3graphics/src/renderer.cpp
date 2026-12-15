@@ -38,6 +38,12 @@
 #include "spv/rt_rchit.h"
 #include "spv/rt_shadow_query_comp.h"
 #include "spv/rt_trans_query_comp.h"
+#include "spv/rt_gi_rgen.h"
+#include "spv/rt_gi_query_comp.h"
+#include "spv/ssgi_hiz_comp.h"
+#include "spv/ssgi_trace_comp.h"
+#include "spv/ssgi_temporal_comp.h"
+#include "spv/ssgi_atrous_comp.h"
 
 #include <map>
 #include <tuple>
@@ -65,6 +71,7 @@ struct FrameUBO {
     vec4 bloom;
     vec4 rt;  // x RT shadow mask on, y dispersion mode, z max interfaces, w water instance (-1 none)
     vec4 rtRect;  // RT glass/water pass: first pixel xy, size zw
+    vec4 ssgi, ssgi2;  // SSGI spike, see common.glsl
 };
 
 // Matches `DrawInfo` in shaders/rt_core.glsl (std430).
@@ -82,7 +89,8 @@ constexpr uint32_t kRtMaskOpaqueShadow = 0x01, kRtMaskTransmissive = 0x02, kRtMa
 
 // Timestamp queries per frame slot
 constexpr uint32_t kTsFrameBegin = 0, kTsFrameEnd = 1, kTsAsBegin = 2, kTsAsEnd = 3, kTsShadowBegin = 4,
-                   kTsShadowEnd = 5, kTsTransBegin = 6, kTsTransEnd = 7, kTsCount = 8;
+                   kTsShadowEnd = 5, kTsTransBegin = 6, kTsTransEnd = 7, kTsRsmBegin = 8, kTsRsmEnd = 9,
+                   kTsGiBegin = 10, kTsGiEnd = 11, kTsGiRtBegin = 12, kTsGiRtEnd = 13, kTsCount = 14;
 
 VkDeviceAddress alignUp(VkDeviceAddress v, VkDeviceAddress a) { return (v + a - 1) / a * a; }
 
@@ -441,6 +449,7 @@ bool Renderer::init(Context& ctx, const Scene& scene, VkFormat outputFormat, VkI
     createStaticResources();
     createPipelines();
     createRt();
+    createSsgiStatic();
     if (ctx.timestamps) {
         VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
@@ -592,9 +601,10 @@ void Renderer::createStaticResources() {
 
     // Screen set: 0 depth, 1 AO, 2 GI, 3 RSM flux, 4 RSM normal, 5 RSM depth, 6 previous colour,
     // 7 planar reflection, 8 RT sun shadow mask (a dummy when RT is unavailable)
-    VkDescriptorSetLayoutBinding sb[9];
-    for (uint32_t i = 0; i < 9; ++i) sb[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-    lci.bindingCount = 9;
+    // 9 SSGI result (half res, GENERAL layout; spike/gi-ssgi)
+    VkDescriptorSetLayoutBinding sb[10];
+    for (uint32_t i = 0; i < 10; ++i) sb[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    lci.bindingCount = 10;
     lci.pBindings = sb;
     D3_VK_CHECK(vkCreateDescriptorSetLayout(dev, &lci, nullptr, &screenLayout_));
     // TAA set: 0 current HDR, 1 history, 2 depth
@@ -1064,6 +1074,7 @@ void Renderer::createSizeDependent() {
     }
     historyValid_ = false;
     giZeroed_ = false;
+    createSsgiSized();
     {
         VkDescriptorImageInfo di[6] = {{nearestClamp_, depth_.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
                                        {linearClamp_, ao_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
@@ -1076,16 +1087,17 @@ void Renderer::createSizeDependent() {
             VkDescriptorImageInfo rfl{linearClamp_, refl_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkDescriptorImageInfo rts = rtShadow_.view ? VkDescriptorImageInfo{nearestClamp_, rtShadow_.view, VK_IMAGE_LAYOUT_GENERAL}
                                                        : VkDescriptorImageInfo{nearestClamp_, ao_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            VkWriteDescriptorSet sw[9]{};
-            for (int i = 0; i < 9; ++i) {
+            VkDescriptorImageInfo ssg{linearClamp_, ssgiOut_.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet sw[10]{};
+            for (int i = 0; i < 10; ++i) {
                 sw[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                 sw[i].dstSet = k ? screenSetB_ : screenSet_;
                 sw[i].dstBinding = uint32_t(i);
                 sw[i].descriptorCount = 1;
                 sw[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                sw[i].pImageInfo = i < 6 ? &di[i] : (i == 6 ? &prev : (i == 7 ? &rfl : &rts));
+                sw[i].pImageInfo = i < 6 ? &di[i] : (i == 6 ? &prev : (i == 7 ? &rfl : (i == 8 ? &rts : &ssg)));
             }
-            vkUpdateDescriptorSets(dev, 9, sw, 0, nullptr);
+            vkUpdateDescriptorSets(dev, 10, sw, 0, nullptr);
         }
         // TAA sets: write into taa_[i], history taa_[1-i]; post set i reads taa_[i].
         for (int i = 0; i < 2; ++i) {
@@ -1178,6 +1190,7 @@ void Renderer::destroySizeDependent() {
     ctx_->destroyImage(reflDepth_);
     for (Image& im : bloom_) ctx_->destroyImage(im);
     ctx_->destroyImage(rtShadow_);
+    destroySsgiSized();
 }
 
 void Renderer::setOutputs(const std::vector<VkImageView>& views, uint32_t physW, uint32_t physH, int transform) {
@@ -1273,7 +1286,9 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     float rho = room.averageReflectance;
     // With the RSM gather the sun's first bounce is explicit (and local); the uniform
     // term then carries only its higher orders: multiply that flux by rho once more.
-    if (s.gi) phiSun *= rho;
+    // GI technique: 0 off, 1 RSM, 2 SSGI, 3 SSGI + RT fallback (decided below whether RT is there).
+    int giMode = s.gi ? std::clamp(s.giMode, 0, 3) : 0;
+    if (giMode == 1) phiSun *= rho;
     vec3 indirect = (phiSun + phiSky + phiLamp) * (rho / (area * (1 - rho)));
 
     // Lamp material emission: luminance of a diffusing sphere = Phi / (4 pi^2 r^2).
@@ -1320,6 +1335,19 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         rtBackend = 0;
     }
     const bool rtOn = rtBackend != 0;
+    int giRtBackend = 0;
+    if (giMode == 3) {
+        if (rtReady_ && scene_->draws.size() + 1 <= rtDrawCapacity_ && scene_->draws.size() <= drawBlas_.size())
+            giRtBackend = (s.rtBackend == 2 && rtPipeOk_) ? 2 : (rtQueryOk_ ? 1 : (rtPipeOk_ ? 2 : 0));
+        if (!giRtBackend) giMode = 2;
+    }
+    const bool ssgiOn = giMode >= 2;
+    const bool rtGiOn = giMode == 3;
+    const bool asOn = rtOn || rtGiOn;
+    const uint32_t ssgiBudget = rtGiOn ? uint32_t(clampf(s.ssgiRtBudget, 0.0f, 1.0f) * float(ssgiW_ * ssgiH_)) : 0u;
+    stats_.giModeUsed = giMode;
+    stats_.ssgiPixels = ssgiW_ * ssgiH_;
+    stats_.ssgiBudget = ssgiBudget;
     const bool rtShadowOn = rtOn && s.rtShadows && sunDir.y > -0.02f;
     const bool hasWaterBody = waterIndexCount_ > 0;
     rtActiveBackend_ = rtBackend;
@@ -1419,9 +1447,12 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     u.prevViewProj = reset ? vpUnjittered : prevViewProj_;
     u.invShadowViewProj = inverse(svp);
     u.taa = vec4(jx, jy, float(frameIndex_ % 1024u), reset ? 1.0f : 0.0f);
-    bool giOn = s.gi && sunDir.y > -0.01f;
+    bool giOn = giMode == 1 && sunDir.y > -0.01f;
     u.giParams = vec4(s.giRadius, float(std::clamp(s.giSamples, 4, 64)), giOn ? 1.0f : 0.0f, s.giStrength);
     u.sunRadiance = vec4(sunDir.y > -0.01f ? sunGround_ : vec3(0.0f), 2.0f * R);
+    u.ssgi = vec4(ssgiOn ? (rtGiOn ? 2.0f : 1.0f) : 0.0f, float(ssgiBudget), ssgiFrames_ > 0 ? 1.0f : 0.0f,
+                  ssgiPrevRan_ && ssgiFrames_ > 0 && (historyValid_ || !s.taa) ? 1.0f : 0.0f);
+    u.ssgi2 = vec4(clampf(s.ssgiThickness, 0.01f, 2.0f), clampf(s.ssgiMaxDistance, 0.5f, 50.0f), 0.03f, float(hizLevels_) * (s.giDebug ? -1.0f : 1.0f));
     prevViewProj_ = vpUnjittered;
     ++frameIndex_;
     // Pile surfaces (strands near the camera)
@@ -1483,7 +1514,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     }
 
     // Ray tracing inputs for this frame slot: draw table, TLAS instances, water mesh.
-    if (rtOn) {
+    if (asOn) {
         const auto& draws = scene_->draws;
         RtDrawInfo* di = static_cast<RtDrawInfo*>(rtDrawInfo_[frameSlot].mapped);
         auto* inst = static_cast<VkAccelerationStructureInstanceKHR*>(rtInstances_[frameSlot].mapped);
@@ -1548,15 +1579,22 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
             stats_.rtShadowMs = span(kTsShadowBegin, kTsShadowEnd);
             stats_.rtTransMs = span(kTsTransBegin, kTsTransEnd);
             stats_.rtMs = stats_.rtAsMs + stats_.rtShadowMs + stats_.rtTransMs;
+            stats_.giMs = span(kTsRsmBegin, kTsRsmEnd) + span(kTsGiBegin, kTsGiEnd);
+            stats_.giRtMs = span(kTsGiRtBegin, kTsGiRtEnd);
         }
         vkCmdResetQueryPool(cmd, queryPool_, frameSlot * kTsCount, kTsCount);
         queryWritten_[frameSlot] = 0;
     }
 
     // ---- GPU ----
+    if (ssgiSlotRan_[frameSlot] && ssgiCountRb_[frameSlot].mapped) {
+        vmaInvalidateAllocation(ctx_->allocator, ssgiCountRb_[frameSlot].alloc, 0, VK_WHOLE_SIZE);
+        const uint32_t* c = static_cast<const uint32_t*>(ssgiCountRb_[frameSlot].mapped);
+        stats_.ssgiUncertain = c[0] + c[1] + c[2] + c[3];
+    }
     fullBarrier(cmd);
     ts(kTsFrameBegin);
-    if (rtOn) {
+    if (asOn) {
         // Water BLAS: refit from this frame's height field (full rebuild every 64 frames),
         // then the TLAS over every instance, rebuilt from scratch each frame.
         ts(kTsAsBegin);
@@ -1684,6 +1722,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     }
     // Reflective shadow map
     if (giOn) {
+        ts(kTsRsmBegin);
         VkClearValue cv[3]{};
         cv[2].depthStencil = {1.0f, 0};
         VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
@@ -1696,6 +1735,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         setViewport(cmd, kRsmRes, kRsmRes);
         drawMeshes(rsmPipe_, DrawKind::Opaque, true);
         vkCmdEndRenderPass(cmd);
+        ts(kTsRsmEnd);
     }
     // Sky LUT
     {
@@ -1754,6 +1794,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     if (giOn) giZeroed_ = false;
     if (!giZeroed_) {
         if (!giOn) giZeroed_ = true;
+        if (giOn) ts(kTsGiBegin);
         VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
         bi.renderPass = giPass_;
         bi.framebuffer = giRawFb_;
@@ -1773,7 +1814,77 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, postLayout_, 0, 2, bs, 0, nullptr);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRenderPass(cmd);
+        if (giOn) ts(kTsGiEnd);
     }
+    // Screen-space GI (spike): Hi-Z, trace, optional RT fallback, temporal, 3 a-trous passes.
+    if (ssgiOn) {
+        fullBarrier(cmd);
+        ts(kTsGiBegin);
+        VkDescriptorSet ss[2] = {gset, ssgiSet_};
+        auto bindC = [&](VkPipeline p) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ssgiPipeLayout_, 0, 2, ss, 0, nullptr);
+        };
+        auto push = [&](int a, int b, int c, int d) {
+            int32_t v[4] = {a, b, c, d};
+            vkCmdPushConstants(cmd, ssgiPipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof v, v);
+        };
+        const uint32_t gx = (ssgiW_ + 7) / 8, gy = (ssgiH_ + 7) / 8;
+        bindC(ssgiHizPipe_);
+        for (uint32_t k = 0; k < hizLevels_; ++k) {
+            push(int(k), 0, int(hizW_[k]), int(hizH_[k]));
+            vkCmdDispatch(cmd, (hizW_[k] + 7) / 8, (hizH_[k] + 7) / 8, 1);
+            fullBarrier(cmd);
+        }
+        if (rtGiOn) {
+            vkCmdFillBuffer(cmd, ssgiList_.buffer, 0, 16, 0);
+            fullBarrier(cmd);
+        }
+        bindC(ssgiTracePipe_);
+        vkCmdDispatch(cmd, gx, gy, 1);
+        fullBarrier(cmd);
+        if (rtGiOn) {
+            VkBufferCopy bc{0, 0, 16};
+            vkCmdCopyBuffer(cmd, ssgiList_.buffer, ssgiCountRb_[frameSlot].buffer, 1, &bc);
+            ts(kTsGiRtBegin);
+            if (ssgiBudget > 0) {
+                VkDescriptorSet rs[2] = {gset, rtSets_[frameSlot]};
+                if (giRtBackend == 1) {
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rtGiComp_);
+                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rtPipeLayout_, 0, 2, rs, 0, nullptr);
+                    vkCmdDispatch(cmd, (ssgiBudget + 63) / 64, 1, 1);
+                } else {
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, rtGiPipe_);
+                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, rtPipeLayout_, 0, 2, rs, 0, nullptr);
+                    const VkStridedDeviceAddressRegionKHR* r = sbtRegion_[2];
+                    ctx_->rtfn.cmdTraceRays(cmd, &r[0], &r[1], &r[2], &r[3], ssgiBudget, 1, 1);
+                }
+            }
+            fullBarrier(cmd);
+            ts(kTsGiRtEnd);
+        }
+        bindC(ssgiTemporalPipe_);
+        vkCmdDispatch(cmd, gx, gy, 1);
+        fullBarrier(cmd);
+        bindC(ssgiAtrousPipe_);
+        const int passes[3][3] = {{1, 0, 1}, {2, 1, 2}, {4, 2, 3}};
+        for (auto& p : passes) {
+            push(p[0], p[1], p[2], 0);
+            vkCmdDispatch(cmd, gx, gy, 1);
+            fullBarrier(cmd);
+        }
+        // History for the next frame: the temporal result (before the spatial filter) and the geometry.
+        VkImageCopy ic{};
+        ic.srcSubresource = ic.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        ic.extent = {ssgiW_, ssgiH_, 1};
+        vkCmdCopyImage(cmd, ssgiAcc_.image, VK_IMAGE_LAYOUT_GENERAL, ssgiHist_.image, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
+        vkCmdCopyImage(cmd, ssgiGeo_.image, VK_IMAGE_LAYOUT_GENERAL, ssgiPrevGeo_.image, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
+        fullBarrier(cmd);
+        ts(kTsGiEnd);
+    }
+    ssgiPrevRan_ = ssgiOn;
+    ssgiSlotRan_[frameSlot] = rtGiOn;
+    ++ssgiFrames_;
     // Planar reflection of the room in the window glass
     if (reflOn) {
         VkClearValue cv[2]{};
@@ -1946,6 +2057,188 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         vkCmdEndRenderPass(cmd);
     }
     ts(kTsFrameEnd);
+}
+
+// ---- SSGI spike (spike/gi-ssgi) -------------------------------------------------------------
+
+void Renderer::createSsgiStatic() {
+    VkDevice dev = ctx_->device;
+    VkDescriptorSetLayoutBinding b[13];
+    for (uint32_t i = 0; i < 13; ++i) {
+        VkDescriptorType t = i < 3 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                                   : (i == 11 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        b[i] = {i, t, i == 12 ? kHizLevels : 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    }
+    VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    lci.bindingCount = 13;
+    lci.pBindings = b;
+    D3_VK_CHECK(vkCreateDescriptorSetLayout(dev, &lci, nullptr, &ssgiLayout_));
+    VkDescriptorSetLayout sl[2] = {globalLayout_, ssgiLayout_};
+    VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    plci.setLayoutCount = 2;
+    plci.pSetLayouts = sl;
+    plci.pushConstantRangeCount = 1;
+    plci.pPushConstantRanges = &pcr;
+    D3_VK_CHECK(vkCreatePipelineLayout(dev, &plci, nullptr, &ssgiPipeLayout_));
+    VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3},
+                                  {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8 + kHizLevels},
+                                  {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
+    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dpci.maxSets = 1;
+    dpci.poolSizeCount = 3;
+    dpci.pPoolSizes = ps;
+    D3_VK_CHECK(vkCreateDescriptorPool(dev, &dpci, nullptr, &ssgiPool_));
+    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ai.descriptorPool = ssgiPool_;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &ssgiLayout_;
+    D3_VK_CHECK(vkAllocateDescriptorSets(dev, &ai, &ssgiSet_));
+    auto comp = [&](const uint32_t* code, size_t bytes) {
+        VkShaderModule m = ctx_->shaderModule(code, bytes);
+        VkComputePipelineCreateInfo cci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        cci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        cci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        cci.stage.module = m;
+        cci.stage.pName = "main";
+        cci.layout = ssgiPipeLayout_;
+        VkPipeline p;
+        D3_VK_CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cci, nullptr, &p));
+        vkDestroyShaderModule(dev, m, nullptr);
+        return p;
+    };
+    ssgiHizPipe_ = comp(ssgi_hiz_comp, sizeof ssgi_hiz_comp);
+    ssgiTracePipe_ = comp(ssgi_trace_comp, sizeof ssgi_trace_comp);
+    ssgiTemporalPipe_ = comp(ssgi_temporal_comp, sizeof ssgi_temporal_comp);
+    ssgiAtrousPipe_ = comp(ssgi_atrous_comp, sizeof ssgi_atrous_comp);
+}
+
+void Renderer::destroySsgiStatic() {
+    VkDevice dev = ctx_->device;
+    for (VkPipeline p : {ssgiHizPipe_, ssgiTracePipe_, ssgiTemporalPipe_, ssgiAtrousPipe_})
+        if (p) vkDestroyPipeline(dev, p, nullptr);
+    ssgiHizPipe_ = ssgiTracePipe_ = ssgiTemporalPipe_ = ssgiAtrousPipe_ = VK_NULL_HANDLE;
+    if (ssgiPool_) vkDestroyDescriptorPool(dev, ssgiPool_, nullptr);
+    if (ssgiPipeLayout_) vkDestroyPipelineLayout(dev, ssgiPipeLayout_, nullptr);
+    if (ssgiLayout_) vkDestroyDescriptorSetLayout(dev, ssgiLayout_, nullptr);
+    ssgiPool_ = VK_NULL_HANDLE;
+    ssgiPipeLayout_ = VK_NULL_HANDLE;
+    ssgiLayout_ = VK_NULL_HANDLE;
+}
+
+void Renderer::createSsgiSized() {
+    VkDevice dev = ctx_->device;
+    ssgiW_ = std::max(1u, renderW_ / 2);
+    ssgiH_ = std::max(1u, renderH_ / 2);
+    const VkImageUsageFlags usage =
+        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    Image* imgs[8] = {&ssgiRaw_, &ssgiGeo_, &ssgiPrevGeo_, &ssgiHist_, &ssgiAcc_, &ssgiTmpA_, &ssgiTmpB_, &ssgiOut_};
+    for (Image* im : imgs) *im = ctx_->createImage(ssgiW_, ssgiH_, hdrFormat_, usage, VK_IMAGE_ASPECT_COLOR_BIT);
+    // Hi-Z mip chain (R32F), level 0 = half resolution
+    hizLevels_ = 1;
+    while (hizLevels_ < kHizLevels && (std::max(ssgiW_, ssgiH_) >> hizLevels_) > 0u) ++hizLevels_;
+    for (uint32_t k = 0; k < kHizLevels; ++k) {
+        hizW_[k] = std::max(1u, ssgiW_ >> k);
+        hizH_[k] = std::max(1u, ssgiH_ >> k);
+    }
+    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_R32_SFLOAT;
+    ici.extent = {ssgiW_, ssgiH_, 1};
+    ici.mipLevels = hizLevels_;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VmaAllocationCreateInfo aci{};
+    aci.usage = VMA_MEMORY_USAGE_AUTO;
+    D3_VK_CHECK(vmaCreateImage(ctx_->allocator, &ici, &aci, &hizImage_, &hizAlloc_, nullptr));
+    VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vci.image = hizImage_;
+    vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vci.format = VK_FORMAT_R32_SFLOAT;
+    vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, hizLevels_, 0, 1};
+    D3_VK_CHECK(vkCreateImageView(dev, &vci, nullptr, &hizView_));
+    for (uint32_t k = 0; k < hizLevels_; ++k) {
+        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, k, 1, 0, 1};
+        D3_VK_CHECK(vkCreateImageView(dev, &vci, nullptr, &hizMipViews_[k]));
+    }
+    // Ray list for the RT fallback: 4 counters, then 4 buckets of one entry per half-res pixel.
+    const VkDeviceSize cap = VkDeviceSize(ssgiW_) * ssgiH_;
+    ssgiList_ = ctx_->createBuffer(16 + 4 * cap * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                                         VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false);
+    for (auto& b : ssgiCountRb_) {
+        b = ctx_->createBuffer(16, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+        std::memset(b.mapped, 0, 16);
+    }
+    {
+        VkCommandBuffer cmd = ctx_->beginOneShot();
+        VkClearColorValue zero{};
+        VkImageSubresourceRange rr{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        for (Image* im : imgs) {
+            imageBarrier(cmd, im->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+            vkCmdClearColorImage(cmd, im->image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rr);
+        }
+        VkImageMemoryBarrier hb{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        hb.srcAccessMask = 0;
+        hb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        hb.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        hb.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        hb.srcQueueFamilyIndex = hb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        hb.image = hizImage_;
+        hb.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, hizLevels_, 0, 1};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &hb);
+        vkCmdFillBuffer(cmd, ssgiList_.buffer, 0, VK_WHOLE_SIZE, 0);
+        fullBarrier(cmd);
+        ctx_->endOneShot(cmd);
+    }
+    ssgiFrames_ = 0;
+    ssgiPrevRan_ = false;
+    // Descriptor set
+    VkDescriptorImageInfo smp[3] = {{nearestClamp_, depth_.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
+                                    {nearestClamp_, hizView_, VK_IMAGE_LAYOUT_GENERAL},
+                                    {linearClamp_, hdr_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+    VkDescriptorImageInfo st[8];
+    for (int i = 0; i < 8; ++i) st[i] = {VK_NULL_HANDLE, imgs[i]->view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo hm[kHizLevels];
+    for (uint32_t k = 0; k < kHizLevels; ++k) hm[k] = {VK_NULL_HANDLE, hizMipViews_[k < hizLevels_ ? k : 0], VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorBufferInfo lb{ssgiList_.buffer, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet w[13]{};
+    for (uint32_t i = 0; i < 13; ++i) {
+        w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w[i].dstSet = ssgiSet_;
+        w[i].dstBinding = i;
+        w[i].descriptorCount = i == 12 ? kHizLevels : 1;
+        if (i < 3) {
+            w[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            w[i].pImageInfo = &smp[i];
+        } else if (i == 11) {
+            w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            w[i].pBufferInfo = &lb;
+        } else {
+            w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            w[i].pImageInfo = i == 12 ? hm : &st[i - 3];
+        }
+    }
+    vkUpdateDescriptorSets(dev, 13, w, 0, nullptr);
+}
+
+void Renderer::destroySsgiSized() {
+    VkDevice dev = ctx_->device;
+    for (Image* im : {&ssgiRaw_, &ssgiGeo_, &ssgiPrevGeo_, &ssgiHist_, &ssgiAcc_, &ssgiTmpA_, &ssgiTmpB_, &ssgiOut_}) ctx_->destroyImage(*im);
+    for (VkImageView& v : hizMipViews_) {
+        if (v) vkDestroyImageView(dev, v, nullptr);
+        v = VK_NULL_HANDLE;
+    }
+    if (hizView_) vkDestroyImageView(dev, hizView_, nullptr);
+    hizView_ = VK_NULL_HANDLE;
+    if (hizImage_) vmaDestroyImage(ctx_->allocator, hizImage_, hizAlloc_);
+    hizImage_ = VK_NULL_HANDLE;
+    hizAlloc_ = nullptr;
+    if (ssgiList_.buffer) ctx_->destroyBuffer(ssgiList_);
+    for (auto& b : ssgiCountRb_)
+        if (b.buffer) ctx_->destroyBuffer(b);
 }
 
 // ---- Ray tracing ---------------------------------------------------------------------------
@@ -2265,7 +2558,7 @@ bool Renderer::createRtResources(std::string& why) {
 
     // ---- Descriptors (set 1 of the RT passes) ----
     VkShaderStageFlags stages = (caps.query ? VK_SHADER_STAGE_COMPUTE_BIT : 0) | (caps.pipeline ? VK_SHADER_STAGE_RAYGEN_BIT_KHR : 0);
-    VkDescriptorSetLayoutBinding b[10] = {
+    VkDescriptorSetLayoutBinding b[13] = {
         {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, stages, nullptr},
         {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stages, nullptr},
         {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stages, nullptr},
@@ -2276,9 +2569,12 @@ bool Renderer::createRtResources(std::string& why) {
         {7, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, stages, nullptr},
         {8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stages, nullptr},
         {9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stages, nullptr},
+        {10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stages, nullptr},  // SSGI fallback list
+        {11, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, stages, nullptr},   // SSGI raw
+        {12, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, stages, nullptr},   // SSGI normals / depth
     };
     VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    lci.bindingCount = 10;
+    lci.bindingCount = 13;
     lci.pBindings = b;
     if ((r = vkCreateDescriptorSetLayout(dev, &lci, nullptr, &rtLayout_)) != VK_SUCCESS) return fail("RT set layout", r);
     VkDescriptorSetLayout setLayouts[2] = {globalLayout_, rtLayout_};
@@ -2287,9 +2583,9 @@ bool Renderer::createRtResources(std::string& why) {
     plci.pSetLayouts = setLayouts;
     if ((r = vkCreatePipelineLayout(dev, &plci, nullptr, &rtPipeLayout_)) != VK_SUCCESS) return fail("RT pipeline layout", r);
     VkDescriptorPoolSize ps[4] = {{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, kFramesInFlight},
-                                  {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5 * kFramesInFlight},
+                                  {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6 * kFramesInFlight},
                                   {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * kFramesInFlight},
-                                  {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * kFramesInFlight}};
+                                  {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4 * kFramesInFlight}};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpci.maxSets = kFramesInFlight;
     dpci.poolSizeCount = 4;
@@ -2331,11 +2627,12 @@ bool Renderer::createRtResources(std::string& why) {
 
     // ---- Pipelines of the available backends ----
     if (caps.query) {
-        VkShaderModule cs[2] = {ctx_->shaderModule(rt_shadow_query_comp, sizeof rt_shadow_query_comp),
-                                ctx_->shaderModule(rt_trans_query_comp, sizeof rt_trans_query_comp)};
-        VkPipeline* out[2] = {&rtShadowComp_, &rtTransComp_};
+        VkShaderModule cs[3] = {ctx_->shaderModule(rt_shadow_query_comp, sizeof rt_shadow_query_comp),
+                                ctx_->shaderModule(rt_trans_query_comp, sizeof rt_trans_query_comp),
+                                ctx_->shaderModule(rt_gi_query_comp, sizeof rt_gi_query_comp)};
+        VkPipeline* out[3] = {&rtShadowComp_, &rtTransComp_, &rtGiComp_};
         bool ok = true;
-        for (int k = 0; k < 2; ++k) {
+        for (int k = 0; k < 3; ++k) {
             VkComputePipelineCreateInfo cci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
             cci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
             cci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -2352,15 +2649,16 @@ bool Renderer::createRtResources(std::string& why) {
         if (!ok) logf("RT: ray query pipelines failed to compile");
     }
     if (caps.pipeline) {
-        VkShaderModule rgen[2] = {ctx_->shaderModule(rt_shadow_rgen, sizeof rt_shadow_rgen), ctx_->shaderModule(rt_trans_rgen, sizeof rt_trans_rgen)};
+        VkShaderModule rgen[3] = {ctx_->shaderModule(rt_shadow_rgen, sizeof rt_shadow_rgen), ctx_->shaderModule(rt_trans_rgen, sizeof rt_trans_rgen),
+                                  ctx_->shaderModule(rt_gi_rgen, sizeof rt_gi_rgen)};
         VkShaderModule miss = ctx_->shaderModule(rt_rmiss, sizeof rt_rmiss), missShadow = ctx_->shaderModule(rt_shadow_rmiss, sizeof rt_shadow_rmiss),
                        chit = ctx_->shaderModule(rt_rchit, sizeof rt_rchit);
-        VkPipeline* out[2] = {&rtShadowPipe_, &rtTransPipe_};
+        VkPipeline* out[3] = {&rtShadowPipe_, &rtTransPipe_, &rtGiPipe_};
         bool ok = true;
         const uint32_t hs = caps.handleSize, ha = caps.handleAlignment, ba = caps.baseAlignment;
         const VkDeviceSize hStride = alignUp(hs, ha);
         const VkDeviceSize rgenSize = alignUp(hs, ba), missSize = alignUp(2 * hStride, ba), hitSize = alignUp(hStride, ba);
-        for (int k = 0; k < 2 && ok; ++k) {
+        for (int k = 0; k < 3 && ok; ++k) {
             VkPipelineShaderStageCreateInfo st[4]{};
             const VkShaderStageFlagBits stage[4] = {VK_SHADER_STAGE_RAYGEN_BIT_KHR, VK_SHADER_STAGE_MISS_BIT_KHR, VK_SHADER_STAGE_MISS_BIT_KHR,
                                                     VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR};
@@ -2417,7 +2715,7 @@ bool Renderer::createRtResources(std::string& why) {
             sbtRegion_[k][2] = {base + rgenSize + missSize, hStride, hitSize};
             sbtRegion_[k][3] = {0, 0, 0};
         }
-        for (VkShaderModule m : {rgen[0], rgen[1], miss, missShadow, chit}) vkDestroyShaderModule(dev, m, nullptr);
+        for (VkShaderModule m : {rgen[0], rgen[1], rgen[2], miss, missShadow, chit}) vkDestroyShaderModule(dev, m, nullptr);
         rtPipeOk_ = ok;
         if (!ok) logf("RT: ray tracing pipelines failed to build");
     }
@@ -2441,15 +2739,29 @@ void Renderer::writeRtSizeSets() {
             w[k].pImageInfo = &im[k];
         }
         vkUpdateDescriptorSets(ctx_->device, 4, w, 0, nullptr);
+        // SSGI fallback: ray list, raw SSGI samples, normals / depth
+        VkDescriptorBufferInfo lb{ssgiList_.buffer, 0, VK_WHOLE_SIZE};
+        VkDescriptorImageInfo si[2] = {{VK_NULL_HANDLE, ssgiRaw_.view, VK_IMAGE_LAYOUT_GENERAL}, {VK_NULL_HANDLE, ssgiGeo_.view, VK_IMAGE_LAYOUT_GENERAL}};
+        VkWriteDescriptorSet x[3]{};
+        for (uint32_t k = 0; k < 3; ++k) {
+            x[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            x[k].dstSet = rtSets_[s];
+            x[k].dstBinding = 10 + k;
+            x[k].descriptorCount = 1;
+            x[k].descriptorType = k == 0 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            if (k == 0) x[k].pBufferInfo = &lb;
+            else x[k].pImageInfo = &si[k - 1];
+        }
+        vkUpdateDescriptorSets(ctx_->device, 3, x, 0, nullptr);
     }
 }
 
 void Renderer::destroyRt() {
     VkDevice dev = ctx_->device;
     const RtFunctions& fn = ctx_->rtfn;
-    for (VkPipeline p : {rtShadowComp_, rtTransComp_, rtShadowPipe_, rtTransPipe_})
+    for (VkPipeline p : {rtShadowComp_, rtTransComp_, rtShadowPipe_, rtTransPipe_, rtGiComp_, rtGiPipe_})
         if (p) vkDestroyPipeline(dev, p, nullptr);
-    rtShadowComp_ = rtTransComp_ = rtShadowPipe_ = rtTransPipe_ = VK_NULL_HANDLE;
+    rtShadowComp_ = rtTransComp_ = rtShadowPipe_ = rtTransPipe_ = rtGiComp_ = rtGiPipe_ = VK_NULL_HANDLE;
     if (rtPool_) vkDestroyDescriptorPool(dev, rtPool_, nullptr);
     if (rtPipeLayout_) vkDestroyPipelineLayout(dev, rtPipeLayout_, nullptr);
     if (rtLayout_) vkDestroyDescriptorSetLayout(dev, rtLayout_, nullptr);
@@ -2463,7 +2775,7 @@ void Renderer::destroyRt() {
     }
     blas_.clear();
     blasAddr_.clear();
-    for (Buffer* b : {&blasStore_, &waterBlas_.buf, &tlas_.buf, &rtScratch_, &rtWaterIbo_, &sbt_[0], &sbt_[1]})
+    for (Buffer* b : {&blasStore_, &waterBlas_.buf, &tlas_.buf, &rtScratch_, &rtWaterIbo_, &sbt_[0], &sbt_[1], &sbt_[2]})
         if (b->buffer) ctx_->destroyBuffer(*b);
     for (uint32_t s = 0; s < kFramesInFlight; ++s)
         for (Buffer* b : {&rtWaterVbo_[s], &rtInstances_[s], &rtDrawInfo_[s]})
@@ -2488,6 +2800,7 @@ void Renderer::shutdown() {
     vkDeviceWaitIdle(dev);
     destroySizeDependent();
     destroyRt();
+    destroySsgiStatic();
     if (queryPool_) vkDestroyQueryPool(dev, queryPool_, nullptr);
     queryPool_ = VK_NULL_HANDLE;
     for (VkFramebuffer fb : finalFbs_) vkDestroyFramebuffer(dev, fb, nullptr);

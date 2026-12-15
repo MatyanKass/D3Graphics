@@ -120,7 +120,27 @@ void buildModelStudio(Scene& sc, const std::string& model) {
     b.box({X0, Y1, SD}, {X1, SH, SD + t}); sc.add(b, wallM);
     b.sphere(R.lampPos, 0.1f, 24, 12); sc.add(b, lampM, DrawKind::Opaque, false);
     b.quad({X0, Y0, SD + 0.1f}, {X1 - X0, 0, 0}, {0, Y1 - Y0, 0}); sc.add(b, glassM, DrawKind::Glass, false);
-    placeModel(sc, model, trs({SW * 0.5f, 0, SD * 0.5f}, 90.0f), 1);
+    if (model == "gi-room") {
+        // SSGI spike test room: the studio with several models and saturated props in and
+        // near the sun patch (colour bleeding onto floor / walls / ceiling is easy to see).
+        placeModel(sc, "lab_table", trs({2.2f, 0, 5.6f}, 0.0f), 1);
+        placeModel(sc, "water_tank", trs({2.2f, 0.75f + 0.0016f, 5.6f}, 0.0f), 2);
+        placeModel(sc, "wooden_stool", trs({3.4f, 0, 4.6f}, 20.0f), 3);
+        placeModel(sc, "wooden_stool", trs({5.9f, 0, 3.2f}, -35.0f), 4);
+        placeModel(sc, "glass_set", trs({1.9f, 0.75f, 5.3f}, 0.0f), 5);
+        uint32_t red = sc.addMaterial(mat("gi/red", srgb(200, 30, 25), 0.8f));
+        uint32_t green = sc.addMaterial(mat("gi/green", srgb(40, 170, 50), 0.8f));
+        uint32_t blue = sc.addMaterial(mat("gi/blue", srgb(35, 60, 190), 0.7f));
+        uint32_t yellow = sc.addMaterial(mat("gi/yellow", srgb(230, 190, 40), 0.85f));
+        b.box({3.3f, 0.0f, 5.6f}, {4.9f, 0.012f, 7.4f}); sc.add(b, red);         // rug in the sun patch
+        b.box({5.6f, 0.0f, 5.9f}, {6.4f, 1.6f, 6.6f}); sc.add(b, green);         // tall box
+        b.box({7.85f, 0.3f, 2.0f}, {8.0f, 2.2f, 4.5f}); sc.add(b, blue);         // panel on the east wall
+        b.box({0.8f, 0.0f, 1.2f}, {2.6f, 0.45f, 2.2f}); sc.add(b, yellow);       // low bench
+        b.box({1.0f, 0.45f, 1.2f}, {2.4f, 1.0f, 1.4f}); sc.add(b, yellow);       // its back
+        b.box({4.2f, 0.0f, 2.4f}, {4.8f, 0.6f, 3.0f}); sc.add(b, red);           // cube
+    } else {
+        placeModel(sc, model, trs({SW * 0.5f, 0, SD * 0.5f}, 90.0f), 1);
+    }
     sc.shadowCenter = vec3(SW * 0.5f, 1.0f, SD * 0.5f);
     sc.shadowRadius = 4.5f;
 }

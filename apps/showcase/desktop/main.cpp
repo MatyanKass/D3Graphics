@@ -58,6 +58,11 @@ struct Options {
     int rtShadows = -1, rtDispersion = -1, rtBounces = -1;
     bool validation = false;
     int bench = 0;          // --bench N
+    bool noUi = false;      // --no-ui
+    bool giDebug = false;   // --gi-debug
+    int giMode = -1;        // --gi-mode 0..3 (off, RSM, SSGI, SSGI+RT)
+    float ssgiBudget = -1;  // --ssgi-budget F (fraction of half-res pixels)
+    float sunSweep = 0;     // --sun-sweep H: move the time of day by H hours over the run
 };
 
 Options parse(int argc, char** argv) {
@@ -100,6 +105,11 @@ Options parse(int argc, char** argv) {
         else if (a == "--rt-dispersion") o.rtDispersion = std::atoi(next());
         else if (a == "--rt-bounces") o.rtBounces = std::atoi(next());
         else if (a == "--validation") o.validation = true;
+        else if (a == "--no-ui") o.noUi = true;
+        else if (a == "--gi-debug") o.giDebug = true;
+        else if (a == "--gi-mode") o.giMode = std::atoi(next());
+        else if (a == "--ssgi-budget") o.ssgiBudget = float(std::atof(next()));
+        else if (a == "--sun-sweep") o.sunSweep = float(std::atof(next()));
         else if (a == "--bench") o.bench = std::clamp(std::atoi(next()), 0, 100000);  // warmup + N must not overflow
     }
     return o;
@@ -126,6 +136,8 @@ void applyOptions(showcase::App& app, const Options& o) {
     if (o.rtShadows >= 0) app.settings.rtShadows = o.rtShadows != 0;
     if (o.rtDispersion >= 0) app.settings.rtDispersion = o.rtDispersion;
     if (o.rtBounces > 0) app.settings.rtMaxBounces = o.rtBounces;
+    if (o.giMode >= 0) { app.settings.gi = o.giMode != 0; app.settings.giMode = o.giMode; }
+    if (o.ssgiBudget >= 0) app.settings.ssgiRtBudget = o.ssgiBudget;
 }
 
 double median(std::vector<float> v) {
@@ -161,7 +173,8 @@ int runHeadless(const Options& o) {
                                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
     showcase::App app;
     app.modelOnly = o.model;
-    if (!o.model.empty() && !showcase::findModel(o.model)) {
+    app.hideUi = o.noUi;
+    if (!o.model.empty() && o.model != "gi-room" && !showcase::findModel(o.model)) {
         std::fprintf(stderr, "model '%s' is not registered. Known models:\n", o.model.c_str());
         for (auto& m : showcase::modelRegistry()) std::fprintf(stderr, "  %s - %s\n", m.name, m.summary);
         return 2;
@@ -177,6 +190,10 @@ int runHeadless(const Options& o) {
     if (o.noSsr) app.settings.ssr = false;
     if (o.noBloom) app.settings.bloom = false;
     app.setOutputs({target.view}, pw, ph, o.transform);
+    // setOutputs applies the quality preset the first time (it switches GI off): re-apply.
+    if (o.giMode >= 0) { app.settings.gi = o.giMode != 0; app.settings.giMode = o.giMode; }
+    // --gi-debug: only the last frame shows the GI term (earlier frames feed the bounce with real
+    // radiance; the debug image would otherwise feed back into SSGI). Use with --no-taa.
 
     VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     ai.commandPool = ctx.pool;
@@ -197,7 +214,8 @@ int runHeadless(const Options& o) {
     // --bench N: warm up, then N more frames; GPU timestamps from the renderer.
     const int warmup = 30;
     const int frames = o.bench > 0 ? warmup + o.bench : o.frames;
-    std::vector<float> gpuMs, rtMs, asMs, shMs, trMs;
+    std::vector<float> gpuMs, rtMs, asMs, shMs, trMs, giMs, giRtMs, unc;
+    const double time0 = app.settings.timeOfDayHours;
     auto t0 = std::chrono::steady_clock::now();
     for (int view = 0; view < views; ++view) {
     if (sheet) {
@@ -220,6 +238,8 @@ int runHeadless(const Options& o) {
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         vkBeginCommandBuffer(cmd, &bi);
         if (f == o.splashAt) app.splash();
+        app.settings.giDebug = o.giDebug && f == frames - 1;
+        if (o.sunSweep != 0 && frames > 1) app.settings.timeOfDayHours = time0 + o.sunSweep * double(f) / double(frames - 1);
         if (o.tossAt >= 0 && f >= o.tossAt) {  // screen frame: 6 frames flung down, then at rest again
             bool fl = f < o.tossAt + 6;
             app.setDeviceMotion(vec3(fl ? 3.0f : 0.0f, fl ? 2.0f : 0.0f, fl ? 14.0f : -9.81f), 0.0f);
@@ -231,6 +251,9 @@ int runHeadless(const Options& o) {
             asMs.push_back(app.stats().rtAsMs);
             shMs.push_back(app.stats().rtShadowMs);
             trMs.push_back(app.stats().rtTransMs);
+            giMs.push_back(app.stats().giMs);
+            giRtMs.push_back(app.stats().giRtMs);
+            unc.push_back(float(app.stats().ssgiUncertain) / float(std::max(1u, app.stats().ssgiPixels)));
         }
         if (f == frames - 1) {  // last frame of this view
             fullBarrier(cmd);
@@ -261,6 +284,9 @@ int runHeadless(const Options& o) {
     if (o.bench > 0)
         logf("BENCH RT parts (median): AS build %.3f ms, shadow pass %.3f ms, glass/water pass %.3f ms", median(asMs), median(shMs),
              median(trMs));
+    if (o.bench > 0)
+        logf("BENCH GI mode %d (median): GI %.3f ms, of which RT fallback %.3f ms; uncertain rays %.1f %% of half-res pixels, RT budget %u rays",
+             app.stats().giModeUsed, median(giMs), median(giRtMs), 100.0 * median(unc), app.stats().ssgiBudget);
     vmaInvalidateAllocation(ctx.allocator, readback.alloc, 0, VK_WHOLE_SIZE);
     std::vector<unsigned char> px(size_t(pw) * ph * 4);
     std::memcpy(px.data(), readback.mapped, px.size());

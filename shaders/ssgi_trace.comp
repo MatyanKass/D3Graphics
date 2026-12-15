@@ -1,0 +1,148 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// SSGI spike: one cosine-weighted ray per half-res pixel, marched through the Hi-Z chain.
+// Hit -> last frame's lit HDR at the hit point (reprojected): bounce radiance; since that
+// frame already contains this GI, bounces accumulate over frames (multi-bounce).
+// Ray off screen / behind geometry / out of steps -> "uncertain": the uniform interreflection
+// estimate (F.indirect) is written, and in SSGI+RT mode the pixel is queued for the RT
+// fallback by view-depth bucket (nearest first).
+// Rays leaving the room through the window contribute 0: sky/ground through the window
+// is already direct light in shade() (polygon light), as is the ambient cube outdoors.
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "ssgi_common.glsl"
+
+const int R_MISS = 0, R_HIT = 1, R_OFF = 2, R_BEHIND = 3;
+
+bool insideRoomS(vec3 P) {
+    return all(greaterThan(P, F.roomMin.xyz - 0.02)) && all(lessThan(P, F.roomMax.xyz + 0.02));
+}
+
+float linDepth(float z) { return F.ssgi2.z / max(z, 1e-7); }
+
+// s at which the ray o + v s leaves cell `cell` (size cs texels of level 0).
+float cellExit(vec3 o, vec3 v, vec2 cell, float cs) {
+    vec2 b = (cell + step(vec2(0.0), v.xy)) * cs;
+    vec2 t = vec2(abs(v.x) > 1e-6 ? (b.x - o.x) / v.x : 1e30, abs(v.y) > 1e-6 ? (b.y - o.y) / v.y : 1e30);
+    return min(t.x, t.y);
+}
+
+// o, v in level-0 texel space (xy) and device depth (z); s in [0, 1] covers the ray.
+int hizTrace(vec3 o, vec3 v, out vec3 hit) {
+    hit = o;
+    vec2 S = vec2(textureSize(uHiz, 0));
+    int maxLevel = int(abs(F.ssgi2.w)) - 1;
+    float sEps = 0.02 / max(max(abs(v.x), abs(v.y)), 1e-6);  // 0.02 texel
+    float s = cellExit(o, v, floor(o.xy), 1.0) + sEps;       // leave the start cell
+    int level = 0;
+    float thick = F.ssgi2.x;
+    for (int i = 0; i < 80; ++i) {
+        if (s > 1.0) return R_MISS;
+        vec3 p = o + v * s;
+        if (any(lessThan(p.xy, vec2(0.0))) || any(greaterThanEqual(p.xy, S))) return R_OFF;
+        float cs = float(1 << level);
+        vec2 cell = floor(p.xy / cs);
+        float zc = texelFetch(uHiz, ivec2(cell), level).r;
+        float se = cellExit(o, v, cell, cs);
+        float zEnd = o.z + v.z * min(se, 1.0);
+        if (min(p.z, zEnd) > zc) {
+            // Entirely in front of the closest surface of this cell: skip it, go coarser.
+            s = se + sEps;
+            level = min(level + 1, maxLevel);
+        } else {
+            if (p.z > zc && v.z < 0.0) s = max(s, (zc - o.z) / v.z);  // advance to the depth plane
+            if (level == 0) {
+                p = o + v * s;
+                hit = p;
+                float behind = linDepth(p.z) - linDepth(zc);
+                return behind < thick + 0.02 * linDepth(zc) ? R_HIT : R_BEHIND;
+            }
+            --level;
+        }
+    }
+    return R_BEHIND;  // out of steps: uncertain
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(uRaw);
+    if (any(greaterThanEqual(px, sz))) return;
+    ivec2 q = px * 2;
+    float dz = ssgiDepth(q);
+    if (dz <= 0.0) {
+        imageStore(uRaw, px, vec4(0.0));
+        imageStore(uGeo, px, vec4(0.0, 0.0, 1.0, 0.0));
+        return;
+    }
+    vec3 P = ssgiWorld(q, dz);
+    // Normal from depth: per axis the neighbour on the nearer side (no smearing at edges).
+    float dl = ssgiDepth(q - ivec2(1, 0)), dr = ssgiDepth(q + ivec2(1, 0));
+    float dd = ssgiDepth(q - ivec2(0, 1)), du = ssgiDepth(q + ivec2(0, 1));
+    vec3 ddx = abs(dl - dz) < abs(dr - dz) ? P - ssgiWorld(q - ivec2(1, 0), dl) : ssgiWorld(q + ivec2(1, 0), dr) - P;
+    vec3 ddy = abs(dd - dz) < abs(du - dz) ? P - ssgiWorld(q - ivec2(0, 1), dd) : ssgiWorld(q + ivec2(0, 1), du) - P;
+    vec3 N = cross(ddx, ddy);
+    N = dot(N, N) > 1e-20 ? normalize(N) : normalize(F.camPos.xyz - P);
+    if (dot(N, F.camPos.xyz - P) < 0.0) N = -N;
+    float lin = linDepth(dz);
+    imageStore(uGeo, px, vec4(N, lin));
+
+    vec3 d = ssgiRayDir(px, N);
+    bool inside = insideRoomS(P);
+    vec3 fallback = inside ? F.indirect.rgb : vec3(0.0);  // irradiance of the uniform estimate
+    float dist = distance(P, F.camPos.xyz);
+    vec3 o = P + N * (0.01 + 0.004 * dist);
+
+    // Screen-space ray, clipped in front of the near plane.
+    vec4 c0 = F.viewProj * vec4(o, 1.0);
+    vec4 cd = F.viewProj * vec4(d, 0.0);
+    float tmax = F.ssgi2.y;
+    float wMin = F.ssgi2.z * 2.0;
+    if (cd.w < 0.0) tmax = min(tmax, (wMin - c0.w) / cd.w);
+    vec3 irr = fallback;
+    float tag = 1.0;
+    bool uncertain = true;
+    if (tmax > 0.02 && c0.w > wMin) {
+        vec4 c1 = c0 + cd * tmax;
+        vec2 S = vec2(textureSize(uHiz, 0));
+        vec3 s0 = vec3((c0.xy / c0.w * 0.5 + 0.5) * S, c0.z / c0.w);
+        vec3 s1 = vec3((c1.xy / c1.w * 0.5 + 0.5) * S, c1.z / c1.w);
+        vec3 hit;
+        int r = hizTrace(s0, s1 - s0, hit);
+        if (r == R_HIT) {
+            ivec2 qh = ivec2(hit.xy / S * vec2(textureSize(uDepth, 0)));
+            float dh = ssgiDepth(qh);
+            if (dh > 0.0 && F.ssgi.z > 0.5) {
+                vec3 Ph = ssgiWorld(qh, dh);
+                vec4 pc4 = F.prevViewProj * vec4(Ph, 1.0);
+                vec2 puv = pc4.xy / pc4.w * 0.5 + 0.5;
+                if (pc4.w > 0.0 && all(greaterThanEqual(puv, vec2(0.0))) && all(lessThan(puv, vec2(1.0)))) {
+                    vec3 Lp = textureLod(uPrevHdr, puv, 0.0).rgb;
+                    float lum = luma(Lp);
+                    if (lum > 32.0) Lp *= 32.0 / lum;  // firefly clamp (lamp bulb, specular glints), pre-exposed
+                    if (!any(isnan(Lp))) {
+                        irr = PI * Lp / max(E.exposure, 1e-12);
+                        tag = 0.0;
+                        uncertain = false;
+                    }
+                }
+            }
+        } else if (r == R_MISS || r == R_OFF) {
+            // Through the window opening? Then it sees the sky/ground: already direct light.
+            if (inside && d.z > 1e-4) {
+                float t = (F.windowMin.z - P.z) / d.z;
+                vec3 X = P + d * t;
+                if (t > 0.0 && X.x > F.windowMin.x && X.x < F.windowMax.x && X.y > F.windowMin.y && X.y < F.windowMax.y) {
+                    irr = vec3(0.0);
+                    tag = 0.0;
+                    uncertain = false;
+                }
+            }
+        }
+    }
+    if (uncertain && F.ssgi.x > 1.5) {
+        uint b = ssgiBucket(lin);
+        uint cap = uint(sz.x * sz.y);
+        uint k = atomicAdd(SL.cnt[b], 1u);
+        if (k < cap) SL.entries[b * cap + k] = uint(px.x) | (uint(px.y) << 16);
+    }
+    imageStore(uRaw, px, vec4(irr, tag));
+}

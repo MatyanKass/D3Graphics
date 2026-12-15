@@ -1,0 +1,36 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Hi-Z: level 0 = max (closest, reverse-Z) of 2x2 full-res depth, level k = max of 2x2 of k-1.
+// The odd last row/column of the source is folded into the last cell (conservative).
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "ssgi_common.glsl"
+
+void storeMip(int k, ivec2 p, float v) {
+    switch (k) {
+        case 0: imageStore(uHizMip[0], p, vec4(v)); break;
+        case 1: imageStore(uHizMip[1], p, vec4(v)); break;
+        case 2: imageStore(uHizMip[2], p, vec4(v)); break;
+        case 3: imageStore(uHizMip[3], p, vec4(v)); break;
+        case 4: imageStore(uHizMip[4], p, vec4(v)); break;
+        case 5: imageStore(uHizMip[5], p, vec4(v)); break;
+        default: imageStore(uHizMip[6], p, vec4(v)); break;
+    }
+}
+
+void main() {
+    int k = pc.p.x;
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = pc.p.zw;
+    if (any(greaterThanEqual(p, sz))) return;
+    ivec2 src = k == 0 ? textureSize(uDepth, 0) : textureSize(uHiz, k - 1);
+    float m = 0.0;
+    int ex = (p.x == sz.x - 1 && (src.x & 1) == 1) ? 3 : 2;
+    int ey = (p.y == sz.y - 1 && (src.y & 1) == 1) ? 3 : 2;
+    for (int y = 0; y < ey; ++y)
+        for (int x = 0; x < ex; ++x) {
+            ivec2 q = min(p * 2 + ivec2(x, y), src - 1);
+            float d = k == 0 ? ssgiDepth(q) : texelFetch(uHiz, q, k - 1).r;
+            m = max(m, d);
+        }
+    storeMip(k, p, m);
+}

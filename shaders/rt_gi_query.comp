@@ -1,0 +1,9 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_GOOGLE_include_directive : require
+// SSGI spike: RT fallback for uncertain screen-space GI rays, ray query backend.
+layout(local_size_x = 64) in;
+#include "rt_backend_query.glsl"
+#include "rt_gi.glsl"
+
+void main() { rtGiMain(gl_GlobalInvocationID.x); }

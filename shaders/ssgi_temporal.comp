@@ -1,0 +1,67 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// SSGI spike: temporal accumulation. History reprojected with last frame's matrix, bilinear
+// taps validated by view depth and normal (disocclusion -> restart), then clamped to the
+// mean +- k sigma of the 3x3 raw neighbourhood (variance clamping) and blended 1/n, n <= 32.
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "ssgi_common.glsl"
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(uRaw);
+    if (any(greaterThanEqual(px, sz))) return;
+    vec4 g = imageLoad(uGeo, px);
+    if (g.w <= 0.0) { imageStore(uAcc, px, vec4(0.0)); return; }
+    vec3 raw = imageLoad(uRaw, px).rgb;
+    // Neighbourhood statistics (luminance-independent, per channel)
+    vec3 m1 = vec3(0.0), m2 = vec3(0.0);
+    float wn = 0.0;
+    for (int y = -1; y <= 1; ++y)
+        for (int x = -1; x <= 1; ++x) {
+            ivec2 qq = clamp(px + ivec2(x, y), ivec2(0), sz - 1);
+            vec4 gq = imageLoad(uGeo, qq);
+            if (gq.w <= 0.0 || abs(gq.w - g.w) > 0.05 * g.w) continue;
+            vec3 c = imageLoad(uRaw, qq).rgb;
+            m1 += c;
+            m2 += c * c;
+            wn += 1.0;
+        }
+    m1 /= max(wn, 1.0);
+    vec3 sigma = sqrt(max(m2 / max(wn, 1.0) - m1 * m1, vec3(0.0)));
+
+    vec3 P = ssgiWorld(px * 2, ssgiDepth(px * 2));
+    vec4 pc4 = F.prevViewProj * vec4(P, 1.0);
+    vec3 hist = vec3(0.0);
+    float n = 0.0;
+    if (F.ssgi.w > 0.5 && pc4.w > 0.0) {
+        // half-res texel space of the previous frame (pixel px covers full-res 2px, centre at 2px+0.5)
+        vec2 fp = (pc4.xy / pc4.w * 0.5 + 0.5) * F.screen.xy * 0.5 - 0.25;
+        ivec2 b = ivec2(floor(fp));
+        vec2 f = fp - vec2(b);
+        float ws = 0.0;
+        vec4 acc = vec4(0.0);
+        for (int k = 0; k < 4; ++k) {
+            ivec2 o = ivec2(k & 1, k >> 1);
+            ivec2 t = b + o;
+            if (any(lessThan(t, ivec2(0))) || any(greaterThanEqual(t, sz))) continue;
+            vec4 pg = imageLoad(uPrevGeo, t);
+            if (pg.w <= 0.0 || abs(pg.w - pc4.w) > 0.04 * pc4.w + 0.02 || dot(pg.xyz, g.xyz) < 0.8) continue;
+            float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
+            acc += imageLoad(uHist, t) * w;
+            ws += w;
+        }
+        if (ws > 0.05) {
+            acc /= ws;
+            hist = acc.rgb;
+            n = acc.a;
+        }
+    }
+    if (n > 0.0) {
+        float k = 1.5;
+        hist = clamp(hist, m1 - k * sigma - 0.02 * m1, m1 + k * sigma + 0.02 * m1);
+    }
+    n = min(n + 1.0, 32.0);
+    vec3 res = mix(hist, raw, 1.0 / n);
+    if (any(isnan(res))) { res = raw; n = 1.0; }
+    imageStore(uAcc, px, vec4(res, n));
+}

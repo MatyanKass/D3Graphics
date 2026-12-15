@@ -316,7 +316,13 @@ vec3 shade(Surface s, vec2 pixel, float ao) {
         vec4 rr = traceSSR(s.P, reflect(-s.V, s.N), s.rough, pixel);
         envSpec = mix(envSpec, rr.rgb, rr.a);
 #endif
-        col += (diffAlb / PI * F.indirect.rgb * (1.0 + s.transmission) + specAmb * envSpec) * ao;
+        // SSGI replaces the uniform diffuse interreflection term in the opaque pass (it adds its own).
+#ifdef D3_SSGI_INPUT
+        float indDiff = F.ssgi.x > 0.5 ? 0.0 : 1.0;
+#else
+        float indDiff = 1.0;
+#endif
+        col += (diffAlb / PI * F.indirect.rgb * (1.0 + s.transmission) * indDiff + specAmb * envSpec) * ao;
     } else {
         col += diffAlb / PI * ambientCube(s.N) * ao;
         vec3 R = reflect(-s.V, s.N);

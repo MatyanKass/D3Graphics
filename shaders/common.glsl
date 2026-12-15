@@ -47,6 +47,8 @@ layout(std140, set = 0, binding = 0) uniform Frame {
     vec4 bloom;             // x bloom strength (0 = off), y 1 / number of levels, z window glass plane z (0 none), w auto white balance strength (0 off)
     vec4 rt;                // ray tracing: x 1 = opaque uses the RT sun shadow mask, y dispersion mode (0/1/2), z max interfaces, w water instance index (-1 none)
     vec4 rtRect;            // RT glass/water pass: x, y first pixel, z, w size (screen box of the transmissive objects)
+    vec4 ssgi;              // SSGI spike: x mode (0 off, 1 SSGI, 2 SSGI + RT fallback), y RT budget (rays), z last frame HDR valid, w history valid
+    vec4 ssgi2;             // x thickness (m), y max ray length (m), z camera near plane, w Hi-Z levels (negative: GI debug view)
 } F;
 
 layout(std430, set = 0, binding = 4) buffer Exposure {

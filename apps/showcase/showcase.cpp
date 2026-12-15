@@ -676,6 +676,8 @@ void App::drawSettings() {
             ImGui::SliderFloat(tr("pileDensity"), &settings.pileDensity, 0.25f, 3.0f, "x%.2f");
             ImGui::Checkbox(tr("taa"), &settings.taa);
             ImGui::Checkbox(tr("gi"), &settings.gi);
+            ImGui::SliderInt("GI: 0 off 1 RSM 2 SSGI 3 SSGI+RT", &settings.giMode, 0, 3);
+            if (settings.giMode == 3) ImGui::SliderFloat("SSGI RT budget", &settings.ssgiRtBudget, 0.0f, 0.5f, "%.3f");
             ImGui::SliderFloat(tr("giStrength"), &settings.giStrength, 0.0f, 2.0f, "%.2f");
             ImGui::SliderInt(tr("giSamples"), &settings.giSamples, 8, 64);
             ImGui::EndTabItem();
@@ -813,7 +815,7 @@ void App::frame(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIndex, f
     io.DeltaTime = dt > 0 ? dt : 1.0f / 60.0f;
     ImGui_ImplVulkan_NewFrame();
     ImGui::NewFrame();
-    if (modelOnly.empty()) {  // model sheets are clean renders
+    if (modelOnly.empty() && !hideUi) {  // model sheets are clean renders
         drawOverlay();
         drawSettings();
     }

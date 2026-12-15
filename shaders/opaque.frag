@@ -3,6 +3,7 @@
 #define D3_FRAGMENT_DERIVATIVES
 #define D3_SSR
 #define D3_RT_SHADOW_MASK
+#define D3_SSGI_INPUT
 #include "lighting.glsl"
 #include "materials.glsl"
 
@@ -13,7 +14,8 @@ layout(location = 3) flat in uint vMaterial;
 
 layout(location = 0) out vec4 outColor;
 layout(set = 1, binding = 1) uniform sampler2D uAo;   // full or half resolution
-layout(set = 1, binding = 2) uniform sampler2D uGi;   // half resolution, one-bounce sun (lux)
+layout(set = 1, binding = 2) uniform sampler2D uGi;   // quarter resolution, one-bounce sun (lux)
+layout(set = 1, binding = 9) uniform sampler2D uSsgi; // half resolution SSGI irradiance (lux), a view distance
 
 void main() {
     Surface s;
@@ -38,15 +40,17 @@ void main() {
         aw += w;
     }
     ao /= aw;
-    // GI is quarter resolution: 3x3 depth-aware filter while upsampling (no light
-    // bleeding across silhouettes).
-    vec2 gt = 1.0 / vec2(textureSize(uGi, 0));
+    // GI (RSM: quarter, SSGI: half resolution): 3x3 depth-aware filter while upsampling
+    // (no light bleeding across silhouettes).
+    bool ssgiOn = F.ssgi.x > 0.5;
+    vec2 gt = 1.0 / vec2(ssgiOn ? textureSize(uSsgi, 0) : textureSize(uGi, 0));
     float myDist = length(vWorld - F.camPos.xyz);
     vec3 gi = vec3(0.0);
     float gw = 0.0;
     for (int y = -1; y <= 1; ++y)
         for (int x = -1; x <= 1; ++x) {
-            vec4 g = textureLod(uGi, uv + vec2(x, y) * gt, 0.0);
+            vec2 tuv = uv + vec2(x, y) * gt;
+            vec4 g = ssgiOn ? textureLod(uSsgi, tuv, 0.0) : textureLod(uGi, tuv, 0.0);
             float w = exp(-abs(g.a - myDist) / (0.03 * myDist + 0.01)) * (x == 0 && y == 0 ? 2.0 : 1.0);
             gi += g.rgb * w;
             gw += w;
@@ -54,6 +58,7 @@ void main() {
     gi /= max(gw, 1e-4);
     ao = aoMultiBounce(ao, (1.0 - s.metal) * s.albedo);
     vec3 L = shade(s, gl_FragCoord.xy, ao);
-    L += (1.0 - s.metal) * s.albedo / PI * gi * F.giParams.w * mix(1.0, ao, 0.5);
+    L += (1.0 - s.metal) * s.albedo / PI * gi * F.giParams.w * mix(1.0, ao, 0.5) * (ssgiOn ? 1.0 + s.transmission : 1.0);
+    if (F.ssgi2.w < 0.0) L = 0.5 / PI * gi * F.giParams.w * (ssgiOn ? 1.0 : (F.giParams.z > 0.5 ? 1.0 : 0.0));  // GI debug view
     outColor = vec4(min(L * E.exposure, vec3(60000.0)), 1.0);
 }

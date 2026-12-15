@@ -1,0 +1,8 @@
+#version 460
+#extension GL_EXT_ray_tracing : require
+#extension GL_GOOGLE_include_directive : require
+// SSGI spike: RT fallback for uncertain screen-space GI rays, ray tracing pipeline backend.
+#include "rt_backend_pipeline.glsl"
+#include "rt_gi.glsl"
+
+void main() { rtGiMain(gl_LaunchIDEXT.x); }

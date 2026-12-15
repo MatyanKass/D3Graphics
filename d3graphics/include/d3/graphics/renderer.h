@@ -77,6 +77,14 @@ struct RenderSettings {
     int rtDispersion = 1;         // 0 off, 1 differential (first-order R/B from the green path, no extra rays), 2 three paths
     int rtMaxBounces = 8;         // interfaces followed along the transmitted path
     int rtBackend = 0;            // 0 auto, 1 ray query (compute), 2 ray tracing pipeline, 3 none
+    // GI technique (spike/gi-ssgi), used when `gi` is on: 0 off, 1 RSM one-bounce sun (default),
+    // 2 screen-space GI (half res, Hi-Z rays, temporal + a-trous), 3 SSGI + selective RT fallback
+    // for uncertain rays (needs RT hardware; else behaves as 2).
+    int giMode = 1;
+    float ssgiRtBudget = 0.125f;  // max fraction of half-res pixels re-traced with RT per frame
+    float ssgiThickness = 0.25f;  // m: assumed depth of surfaces for screen-space hits
+    float ssgiMaxDistance = 8.0f; // m: screen-space ray length
+    bool giDebug = false;         // opaque surfaces show only the GI term (as on a 50 % grey)
 };
 
 struct FrameStats {
@@ -90,6 +98,11 @@ struct FrameStats {
     float rtMs = 0;               // part of gpuMs spent in RT work (AS builds + RT passes)
     float rtAsMs = 0, rtShadowMs = 0, rtTransMs = 0;  // its parts: AS builds, shadow pass, glass/water pass
     bool rtActive = false;        // RT was used in the frame being recorded
+    float giMs = 0, giRtMs = 0;   // GI passes (RSM render + gather, or SSGI incl. RT fallback); RT fallback part
+    uint32_t ssgiUncertain = 0;   // uncertain SSGI rays queued last frame (SSGI + RT mode)
+    uint32_t ssgiPixels = 0;      // half-res pixels
+    uint32_t ssgiBudget = 0;      // RT fallback budget (rays)
+    int giModeUsed = 0;
 };
 
 class Renderer {
@@ -280,8 +293,34 @@ private:
     std::array<VkDescriptorSet, kFramesInFlight> rtSets_{};
     VkPipeline rtShadowComp_ = VK_NULL_HANDLE, rtTransComp_ = VK_NULL_HANDLE;
     VkPipeline rtShadowPipe_ = VK_NULL_HANDLE, rtTransPipe_ = VK_NULL_HANDLE;
-    Buffer sbt_[2];
-    VkStridedDeviceAddressRegionKHR sbtRegion_[2][4]{};  // raygen, miss, hit, callable
+    Buffer sbt_[3];
+    VkStridedDeviceAddressRegionKHR sbtRegion_[3][4]{};  // raygen, miss, hit, callable (shadow, trans, SSGI fallback)
+    VkPipeline rtGiComp_ = VK_NULL_HANDLE, rtGiPipe_ = VK_NULL_HANDLE;
+    // ---- SSGI spike ----
+    static constexpr uint32_t kHizLevels = 7;
+    VkImage hizImage_ = VK_NULL_HANDLE;
+    VmaAllocation hizAlloc_ = nullptr;
+    VkImageView hizView_ = VK_NULL_HANDLE;
+    VkImageView hizMipViews_[kHizLevels] = {};
+    uint32_t hizW_[kHizLevels] = {}, hizH_[kHizLevels] = {};
+    uint32_t hizLevels_ = 0;
+    Image ssgiRaw_, ssgiGeo_, ssgiPrevGeo_, ssgiHist_, ssgiAcc_, ssgiTmpA_, ssgiTmpB_, ssgiOut_;
+    uint32_t ssgiW_ = 0, ssgiH_ = 0;
+    Buffer ssgiList_;
+    std::array<Buffer, kFramesInFlight> ssgiCountRb_{};
+    VkDescriptorSetLayout ssgiLayout_ = VK_NULL_HANDLE;
+    VkPipelineLayout ssgiPipeLayout_ = VK_NULL_HANDLE;
+    VkDescriptorPool ssgiPool_ = VK_NULL_HANDLE;
+    VkDescriptorSet ssgiSet_ = VK_NULL_HANDLE;
+    VkPipeline ssgiHizPipe_ = VK_NULL_HANDLE, ssgiTracePipe_ = VK_NULL_HANDLE, ssgiTemporalPipe_ = VK_NULL_HANDLE,
+               ssgiAtrousPipe_ = VK_NULL_HANDLE;
+    uint32_t ssgiFrames_ = 0;  // frames rendered since the size-dependent targets were made
+    bool ssgiPrevRan_ = false;
+    bool ssgiSlotRan_[kFramesInFlight] = {};
+    void createSsgiStatic();
+    void createSsgiSized();
+    void destroySsgiSized();
+    void destroySsgiStatic();
     Image rtShadow_;
     // GPU timestamps: per frame slot, see kTs* in renderer.cpp
     VkQueryPool queryPool_ = VK_NULL_HANDLE;
