@@ -1,5 +1,11 @@
 # D3Graphics
 
+Light and rendering engine of the D3 family (with D3Sound, D3Physics): real-time and offline
+rendering on one physical light model, from Mali phones to PC. Version 0.1, Vulkan 1.1,
+Apache-2.0 (see NOTICE). Used as the GPU renderer in [Kinex / D3 Engine](https://github.com/MatyanKass/D3Engine).
+
+*Документация ниже на русском.*
+
 Движок света и рендера семейства D3 (D3Sound, D3Physics, D3Graphics): реальное время и
 офлайн-рендер на одной физике света, от телефона на Mali до ПК.
 
