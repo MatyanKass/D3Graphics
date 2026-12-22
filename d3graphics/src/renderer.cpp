@@ -1,6 +1,7 @@
 #include "d3/graphics/renderer.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 #include "spv/water_vert.h"
@@ -20,6 +21,10 @@
 #include "spv/mesh_vert.h"
 #include "spv/opaque_frag.h"
 #include "spv/post_frag.h"
+#include "spv/opaque_flux_frag.h"
+#include "spv/strand_flux_frag.h"
+#include "spv/refl_flux_frag.h"
+#include "spv/probe_flux_frag.h"
 #include "spv/shadow_vert.h"
 #include "spv/sky_frag.h"
 #include "spv/skylut_frag.h"
@@ -74,6 +79,8 @@ struct FrameUBO {
     vec4 rtRect;  // RT glass/water pass: first pixel xy, size zw
     vec4 glassProbe;        // cube of the surroundings: centre, w valid
     mat4 probeViewProj[6];
+    vec4 fluxLevel[5];
+    vec4 fluxInfo;
 };
 
 // Matches `DrawInfo` in shaders/rt_core.glsl (std430).
@@ -671,11 +678,11 @@ void Renderer::createStaticResources() {
     D3_VK_CHECK(vkCreatePipelineLayout(dev, &plci, nullptr, &taaPipeLayout_));
 
     VkDescriptorPoolSize sizes[3] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 8},
-                                     {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 124 + 4 * 6},
+                                     {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 124 + 4 * 6 + 2 * 9},
                                      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16}};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-    dpci.maxSets = 28 + 4;
+    dpci.maxSets = 28 + 4 + 2;
     dpci.poolSizeCount = 3;
     dpci.pPoolSizes = sizes;
     D3_VK_CHECK(vkCreateDescriptorPool(dev, &dpci, nullptr, &descPool_));
@@ -698,6 +705,8 @@ void Renderer::createStaticResources() {
         ai.pSetLayouts = &hdrLayout_;
         D3_VK_CHECK(vkAllocateDescriptorSets(dev, &ai, &postSets_[i]));
     }
+    ai.pSetLayouts = &screenLayout_;
+    for (VkDescriptorSet& fs : fluxSets_) D3_VK_CHECK(vkAllocateDescriptorSets(dev, &ai, &fs));
     ai.pSetLayouts = &glassLayout_;
     for (auto& layer : glassSets_)
         for (VkDescriptorSet& gs : layer) D3_VK_CHECK(vkAllocateDescriptorSets(dev, &ai, &gs));
@@ -967,6 +976,12 @@ void Renderer::createPipelines() {
     opaquePipe_ = makePipeline(dev, d);
     d.cull = VK_CULL_MODE_NONE;
     opaque2Pipe_ = makePipeline(dev, d);
+    VkShaderModule opaqueFluxFs = ctx_->shaderModule(opaque_flux_frag, sizeof opaque_flux_frag), strandFluxFs = ctx_->shaderModule(strand_flux_frag, sizeof strand_flux_frag),
+                   reflFluxFs = ctx_->shaderModule(refl_flux_frag, sizeof refl_flux_frag);
+    d.fs = opaqueFluxFs;
+    opaque2FluxPipe_ = makePipeline(dev, d);
+    d.cull = VK_CULL_MODE_BACK_BIT;
+    opaqueFluxPipe_ = makePipeline(dev, d);
     d.cull = VK_CULL_MODE_BACK_BIT;
     d.depthOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
     // Glass: both faces, blended, no depth write
@@ -1001,11 +1016,16 @@ void Renderer::createPipelines() {
     d.layout = meshLayout_; d.vs = strandVs; d.fs = strandFs; d.pass = mainPass_; d.cull = VK_CULL_MODE_NONE;
     d.depthTest = true; d.depthWrite = false; d.depthOp = VK_COMPARE_OP_EQUAL;
     strandPipe_ = makePipeline(dev, d);
+    d.fs = strandFluxFs;
+    strandFluxPipe_ = makePipeline(dev, d);
     // Planar reflection: mirrored camera, reverse-Z, both faces (mirroring flips winding)
     d = PipeDesc{};
     d.layout = meshLayout_; d.vs = reflVs; d.fs = reflFs; d.pass = reflPass_; d.meshInput = true;
     d.depthTest = true; d.depthWrite = true; d.depthOp = VK_COMPARE_OP_GREATER_OR_EQUAL; d.cull = VK_CULL_MODE_NONE;
     reflPipe_ = makePipeline(dev, d);
+    d.fs = reflFluxFs;
+    reflFluxPipe_ = makePipeline(dev, d);
+    for (VkShaderModule m : {opaqueFluxFs, strandFluxFs, reflFluxFs}) vkDestroyShaderModule(dev, m, nullptr);
     // RSM: forward Z like the shadow map, two colour targets
     d = PipeDesc{};
     d.layout = meshLayout_; d.vs = rsmVs; d.fs = rsmFs; d.pass = rsmPass_; d.meshInput = true;
@@ -1149,6 +1169,7 @@ void Renderer::createSizeDependent() {
             }
             vkUpdateDescriptorSets(dev, 9, sw, 0, nullptr);
         }
+        writeFluxSets();
         // TAA sets: write into taa_[i], history taa_[1-i]; post set i reads taa_[i].
         for (int i = 0; i < 2; ++i) {
             VkDescriptorImageInfo ti[3] = {{linearClamp_, hdr_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
@@ -1295,6 +1316,21 @@ void Renderer::updateSkyLighting(vec3 sunDir) {
     windowRadiance_ = sum / float(cnt);
     skyVerticalRgb_ = Eaxis[4];  // facing +Z, the window's outward normal
     skyVerticalOnWindow_ = luminance(skyVerticalRgb_);
+    // The same sky in three colours for the volume of indirect light: zenith, horizon, ground, in between by the
+    // height of the direction. Scaled so that the window wall gets exactly the light computed above.
+    skyGround_ = Eaxis[3] / kPi;
+    skyZenith_ = skyRadiance(atmo_, h, vec3(0, 1, 0), sunDir, 12, 6, msLut_);
+    skyHorizon_ = vec3(0.0f);
+    for (int j = 0; j < 8; ++j) {
+        const float ph = (j + 0.5f) / 8 * 2 * kPi;
+        skyHorizon_ += skyRadiance(atmo_, h, normalize(vec3(std::cos(ph), 0.05f, std::sin(ph))), sunDir, 12, 6, msLut_) * 0.125f;
+    }
+    for (int k = 0; k < 3; ++k) {
+        const float have = kPi / 2 * skyHorizon_[k] + 2.0f / 3 * (skyZenith_[k] - skyHorizon_[k]);
+        const float f = std::fmax(0.0f, skyVerticalRgb_[k] - kPi / 2 * skyGround_[k]) / std::fmax(have, 1e-9f);
+        skyZenith_[k] *= f;
+        skyHorizon_[k] *= f;
+    }
 }
 
 float Renderer::lastEV100() const { return stats_.ev100; }
@@ -1319,6 +1355,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     vec3 sunDir = normalize(transformPoint(rotateY((s.windowFacingDeg - 180.0f) * kDegToRad), sunWorld));
     updateSkyLighting(sunDir);
     float sunElev = std::asin(sunDir.y) / kDegToRad;
+    const bool fluxOn = s.flux && volume_ != nullptr;
     bool lampOn = s.lampMode == 1 || (s.lampMode == 0 && sunElev < 3.0f);
 
     // Glass transmittance for the sun through the window (normal +Z) and diffuse light.
@@ -1336,8 +1373,28 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     float rho = room.averageReflectance;
     // With the RSM gather the sun's first bounce is explicit (and local); the uniform
     // term then carries only its higher orders: multiply that flux by rho once more.
-    if (s.gi) phiSun *= rho;
+    if (s.gi && !fluxOn) phiSun *= rho;
     vec3 indirect = (phiSun + phiSky + phiLamp) * (rho / (area * (1 - rho)));
+
+    // Volume of indirect light: told what shines, then asked for the mean at the camera, which stands in for the
+    // uniform estimate where a shader has no room for the volume (water, thin panes) or lies outside it.
+    stats_.fluxActive = fluxOn;
+    if (fluxOn) {
+        const auto t0 = std::chrono::steady_clock::now();
+        IndirectLights l;
+        l.camera = cam.pos;
+        l.toSun = sunDir;
+        l.sunLux = sunDir.y > -0.01f ? sunGround_ : vec3(0.0f);
+        l.skyZenith = skyZenith_; l.skyHorizon = skyHorizon_; l.skyGround = skyGround_;
+        l.lampOn = lampOn;
+        l.lampPos = room.lampPos - vec3(0.0f, room.lampDisk ? 0.05f : 0.0f, 0.0f);
+        l.lampCandela = lampRgb * (room.lampLumens / (room.lampDisk ? kPi : 4 * kPi));
+        l.lampDisk = room.lampDisk;
+        volume_->update(l);
+        indirect = volume_->meanAt(cam.pos);
+        uploadFlux(cmd, frameSlot);
+        stats_.fluxCpuMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
 
     // Lamp material emission: luminance of a diffusing sphere = Phi / (4 pi^2 r^2).
     {
@@ -1524,7 +1581,11 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     for (int i = 0; i < 6; ++i) u.ambientCube[i] = ambientCube_[i];
     u.windowMin = vec4(room.windowMin, Tsun);
     u.windowMax = vec4(room.windowMax, Tdiff);
-    u.windowRadiance = vec4(windowRadiance_, 1.0f);
+    u.windowRadiance = vec4(windowRadiance_, fluxOn ? 0.0f : 1.0f);  // the volume holds the light of the sky already
+    if (fluxOn) {
+        for (int i = 0; i < fluxShown_.levels; ++i) u.fluxLevel[i] = vec4(fluxShown_.level[i].corner, fluxShown_.level[i].cell);
+        u.fluxInfo = vec4(float(fluxShown_.cells), float(fluxShown_.levels), fluxShown_.luxPerUnit, 1.0f);
+    }
     u.roomMin = vec4(room.interiorMin, 0.0f);
     u.roomMax = vec4(room.interiorMax, 0.0f);
     u.indirect = vec4(indirect, 0.0f);
@@ -1568,7 +1629,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     u.prevViewProj = reset ? vpUnjittered : prevViewProj_;
     u.invShadowViewProj = inverse(svp);
     u.taa = vec4(jx, jy, float(frameIndex_ % 1024u), reset ? 1.0f : 0.0f);
-    bool giOn = s.gi && sunDir.y > -0.01f;
+    bool giOn = s.gi && !fluxOn && sunDir.y > -0.01f;
     u.giParams = vec4(s.giRadius, float(std::clamp(s.giSamples, 4, 64)), giOn ? 1.0f : 0.0f, s.giStrength);
     u.sunRadiance = vec4(sunDir.y > -0.01f ? sunGround_ : vec3(0.0f), 2.0f * R);
     prevViewProj_ = vpUnjittered;
@@ -1778,7 +1839,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         }
     };
     // Previous resolved frame for SSR: TAA wrote taa_[taaCur_ ^ 1] last frame.
-    VkDescriptorSet meshSets[2] = {gset, (taaCur_ ^ 1) ? screenSetB_ : screenSet_};
+    VkDescriptorSet meshSets[2] = {gset, fluxOn ? fluxSets_[taaCur_ ^ 1] : ((taaCur_ ^ 1) ? screenSetB_ : screenSet_)};
     VkDeviceSize zero = 0;
     // sided: 0 = one-sided only, 1 = two-sided only, 2 = all
     // mask: 0 = not alpha-masked only, 1 = masked only, 2 = all
@@ -1958,7 +2019,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
                     for (int o : out) if (o == 8) return false;
                     return true;
                 };
-                drawGlass(probePipe_, meshLayout_, meshSets[1], uint32_t(f), seen);
+                drawGlass(fluxOn ? probeFluxPipe_ : probePipe_, meshLayout_, meshSets[1], uint32_t(f), seen);
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, probeSkyPipe_);
                 PushConstants pc{mat4::identity(), 0, uint32_t(f), {0, 0}};
                 vkCmdPushConstants(cmd, meshLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
@@ -2027,7 +2088,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         bi.pClearValues = cv;
         vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
         setViewport(cmd, reflW_, reflH_);
-        drawMeshes(reflPipe_, DrawKind::Opaque, false);
+        drawMeshes(fluxOn ? reflFluxPipe_ : reflPipe_, DrawKind::Opaque, false);
         vkCmdEndRenderPass(cmd);
     }
     fullBarrier(cmd);
@@ -2039,9 +2100,9 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         bi.renderArea = {{0, 0}, {renderW_, renderH_}};
         vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
         setViewport(cmd, renderW_, renderH_);
-        drawMeshesSided(opaquePipe_, DrawKind::Opaque, false, 0);
-        drawMeshesSided(opaque2Pipe_, DrawKind::Opaque, false, 1);
-        drawPiles(strandPipe_);
+        drawMeshesSided(fluxOn ? opaqueFluxPipe_ : opaquePipe_, DrawKind::Opaque, false, 0);
+        drawMeshesSided(fluxOn ? opaque2FluxPipe_ : opaque2Pipe_, DrawKind::Opaque, false, 1);
+        drawPiles(fluxOn ? strandFluxPipe_ : strandPipe_);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, skyPipe_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, meshLayout_, 0, 2, meshSets, 0, nullptr);
         vkCmdDraw(cmd, 3, 1, 0, 0);
@@ -2227,6 +2288,90 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     ts(kTsFrameEnd);
 }
 
+// ---- Volume of indirect light -----------------------------------------------------------------
+
+void Renderer::setIndirectVolume(IndirectVolume* v) {
+    if (v == volume_) return;
+    vkDeviceWaitIdle(ctx_->device);
+    destroyFluxTexture();
+    volume_ = v;
+}
+
+void Renderer::destroyFluxTexture() {
+    ctx_->destroyImage(fluxTex_);
+    for (Buffer& b : fluxStaging_) ctx_->destroyBuffer(b);
+    fluxShown_ = {};
+    fluxFilled_ = false;
+}
+
+void Renderer::writeFluxSets() {
+    if (!fluxTex_.image) return;
+    for (int k = 0; k < 2; ++k) {
+        VkCopyDescriptorSet c[9]{};
+        for (uint32_t i = 0; i < 9; ++i) {
+            c[i].sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
+            c[i].srcSet = k ? screenSetB_ : screenSet_;
+            c[i].dstSet = fluxSets_[k];
+            c[i].srcBinding = c[i].dstBinding = i;
+            c[i].descriptorCount = 1;
+        }
+        vkUpdateDescriptorSets(ctx_->device, 0, nullptr, 9, c);
+        const VkDescriptorImageInfo vol{linearClamp_, fluxTex_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = fluxSets_[k];
+        w.dstBinding = 2;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        w.pImageInfo = &vol;
+        vkUpdateDescriptorSets(ctx_->device, 1, &w, 0, nullptr);
+    }
+}
+
+void Renderer::createFluxTexture(const IndirectVolume::Info& info) {
+    vkDeviceWaitIdle(ctx_->device);
+    destroyFluxTexture();
+    ImageDesc d;
+    d.width = uint32_t(3 * info.cells);
+    d.height = uint32_t(2 * info.cells);
+    d.depth = uint32_t(info.cells * info.levels);
+    d.format = VK_FORMAT_E5B9G9R9_UFLOAT_PACK32;
+    d.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    fluxTex_ = ctx_->createImage(d);
+    for (Buffer& b : fluxStaging_)
+        b = ctx_->createBuffer(VkDeviceSize(d.width) * d.height * d.depth * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
+    fluxShown_ = info;
+    writeFluxSets();
+}
+
+void Renderer::uploadFlux(VkCommandBuffer cmd, uint32_t frameSlot) {
+    const IndirectVolume::Info info = volume_->info();
+    if (!fluxTex_.image || info.cells != fluxShown_.cells || info.levels != fluxShown_.levels) createFluxTexture(info);
+    const bool all = !fluxFilled_;
+    const VkDeviceSize slices = VkDeviceSize(fluxTex_.width) * fluxTex_.height * uint32_t(info.cells) * 4;
+    VkBufferImageCopy copy[5]{};
+    uint32_t n = 0;
+    for (int i = 0; i < info.levels && (all || n == 0); ++i) {
+        const int l = (fluxNext_ + i) % info.levels;
+        if (!all && volume_->version(l) == fluxVersion_[l]) continue;
+        // Each frame slot has a buffer of its own: the graphics card has finished with this one.
+        volume_->fill(l, static_cast<uint32_t*>(fluxStaging_[frameSlot].mapped));
+        fluxVersion_[l] = volume_->version(l);
+        fluxShown_.level[l] = info.level[l];  // place and content change together
+        copy[n].bufferOffset = slices * uint32_t(l);
+        copy[n].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy[n].imageOffset = {0, 0, l * info.cells};
+        copy[n].imageExtent = {fluxTex_.width, fluxTex_.height, uint32_t(info.cells)};
+        ++n;
+        if (!all) fluxNext_ = (l + 1) % info.levels;
+    }
+    if (n == 0) return;
+    vmaFlushAllocation(ctx_->allocator, fluxStaging_[frameSlot].alloc, 0, VK_WHOLE_SIZE);
+    imageBarrier(cmd, fluxTex_.image, VK_IMAGE_ASPECT_COLOR_BIT, all ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdCopyBufferToImage(cmd, fluxStaging_[frameSlot].buffer, fluxTex_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, n, copy);
+    imageBarrier(cmd, fluxTex_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    fluxFilled_ = true;
+}
+
 // ---- Solid glass in screen space --------------------------------------------------------------
 
 void Renderer::classifyGlass() {
@@ -2262,7 +2407,7 @@ void Renderer::createGlassPipelines() {
                           VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, false);
     VkShaderModule meshVs = ctx_->shaderModule(mesh_vert, sizeof mesh_vert), backVs = ctx_->shaderModule(glass_back_vert, sizeof glass_back_vert), backFs = ctx_->shaderModule(glass_back_frag, sizeof glass_back_frag),
                    farFs = ctx_->shaderModule(glass_far_frag, sizeof glass_far_frag), probeVs = ctx_->shaderModule(probe_vert, sizeof probe_vert),
-                   probeFs = ctx_->shaderModule(probe_frag, sizeof probe_frag), skyFs = ctx_->shaderModule(probe_sky_frag, sizeof probe_sky_frag),
+                   probeFs = ctx_->shaderModule(probe_frag, sizeof probe_frag), probeFluxFs = ctx_->shaderModule(probe_flux_frag, sizeof probe_flux_frag), skyFs = ctx_->shaderModule(probe_sky_frag, sizeof probe_sky_frag),
                    fullVs = ctx_->shaderModule(fullscreen_vert, sizeof fullscreen_vert);
     PipeDesc d;
     d.layout = meshLayout_; d.vs = meshVs; d.pass = prepass_; d.meshInput = true;
@@ -2277,9 +2422,11 @@ void Renderer::createGlassPipelines() {
     d.layout = meshLayout_; d.vs = probeVs; d.fs = probeFs; d.pass = probePass_; d.meshInput = true;
     d.depthTest = true; d.depthWrite = true; d.cull = VK_CULL_MODE_NONE;
     probePipe_ = makePipeline(dev, d);
+    d.fs = probeFluxFs;
+    probeFluxPipe_ = makePipeline(dev, d);
     d.vs = fullVs; d.fs = skyFs; d.meshInput = false; d.depthWrite = false;  // at depth 0, where nothing was drawn
     probeSkyPipe_ = makePipeline(dev, d);
-    for (VkShaderModule m : {meshVs, backVs, backFs, farFs, probeVs, probeFs, skyFs, fullVs}) vkDestroyShaderModule(dev, m, nullptr);
+    for (VkShaderModule m : {meshVs, backVs, backFs, farFs, probeVs, probeFs, probeFluxFs, skyFs, fullVs}) vkDestroyShaderModule(dev, m, nullptr);
 }
 
 void Renderer::ensureGlass(int quality, int probeSize) {
@@ -2941,6 +3088,7 @@ void Renderer::shutdown() {
     vkDeviceWaitIdle(dev);
     destroySizeDependent();
     destroyProbe();
+    destroyFluxTexture();
     destroyRt();
     if (queryPool_) vkDestroyQueryPool(dev, queryPool_, nullptr);
     queryPool_ = VK_NULL_HANDLE;
@@ -2957,7 +3105,8 @@ void Renderer::shutdown() {
     if (texSampler_) vkDestroySampler(dev, texSampler_, nullptr);
     for (VkPipeline p : {shadowPipe_, prepassPipe_, aoPipe_, opaquePipe_, glassPipe_, skyPipe_, skyLutPipe_, exposurePipe_,
                          postPipe_, rsmPipe_, giPipe_, taaPipe_, waterPipe_, glassOuterPipe_, dropPipe_, opaque2Pipe_, prepass2Pipe_, strandPrepassPipe_, strandPipe_, lampShadowPipe_, prepassMaskedPipe_, shadowMaskedPipe_, reflPipe_, bloomDownPipe_, bloomUpPipe_, giBlurPipe_,
-                         glassFrontPipe_, glassBackPipe_, glassFarPipe_, glassRefractPipe_[1], glassRefractPipe_[2], glassRefractPipe_[3], probePipe_, probeSkyPipe_})
+                         glassFrontPipe_, glassBackPipe_, glassFarPipe_, glassRefractPipe_[1], glassRefractPipe_[2], glassRefractPipe_[3], probePipe_, probeSkyPipe_,
+                         opaqueFluxPipe_, opaque2FluxPipe_, strandFluxPipe_, reflFluxPipe_, probeFluxPipe_})
         if (p) vkDestroyPipeline(dev, p, nullptr);
     if (rsmFb_) vkDestroyFramebuffer(dev, rsmFb_, nullptr);
     ctx_->destroyImage(rsmFlux_);

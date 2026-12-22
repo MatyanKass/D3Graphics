@@ -3,11 +3,15 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "d3/graphics/renderer.h"
 #include "d3/physics/water.h"
+#ifdef D3_HAVE_FLUX
+#include "flux_volume.h"
+#endif
 
 struct ImDrawData;
 
@@ -64,17 +68,22 @@ public:
     d3::gfx::RenderSettings settings;
     bool settingsOpen = false;
     bool hideUi = false;    // clean pictures
+    int fluxCells = 0;      // set before init: cells per level of the indirect light, 0 = by device
     Lang lang = Lang::En;
     std::string gpuName;
     std::string modelOnly;  // set before init(): show one model in the studio instead of the room
     void resetHistory() { renderer_.resetHistory(); }
     bool rtAvailable() const { return renderer_.rtAvailable(); }
+    std::string fluxInfo() const;   // one line about the indirect light, empty without Flux
     const char* rtBackendName() const { return renderer_.rtBackendName(); }
 
 private:
     d3::gfx::Context* ctx_ = nullptr;
     d3::gfx::Scene scene_;
     d3::gfx::Renderer renderer_;
+#ifdef D3_HAVE_FLUX
+    std::unique_ptr<d3::gfx::FluxVolume> flux_;
+#endif
     uint32_t logicalW_ = 0, logicalH_ = 0, physW_ = 0, physH_ = 0;
     int transform_ = 0;
     float uiScale_ = 1.0f;

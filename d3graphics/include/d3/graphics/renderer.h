@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "d3/core/atmosphere.h"
+#include "d3/graphics/indirect_volume.h"
 #include "d3/graphics/scene.h"
 #include "d3/graphics/vk_context.h"
 
@@ -75,6 +76,9 @@ struct RenderSettings {
     int glassQuality = 2;
     int glassProbeSize = 128;     // cube of the surroundings for rays that leave the screen, texels per side
     int glassProbeInterval = 1;   // one of its six faces is redrawn every N frames
+    // Indirect light from the volume given to Renderer::setIndirectVolume, in place of the uniform
+    // estimate, the window polygon and the one-bounce sun. No effect without a volume.
+    bool flux = true;
     // Hardware ray tracing (an option: raster is used when it is off or the GPU lacks it).
     // Glass and water become ray traced (Snell, exact Fresnel, absorption, dispersion);
     // optionally the sun shadows too.
@@ -97,6 +101,8 @@ struct FrameStats {
     float rtAsMs = 0, rtShadowMs = 0, rtTransMs = 0;  // its parts: AS builds, shadow pass, glass/water pass
     // Screen-space glass: its back faces, its surroundings cube, the glass and water layers with their copies
     float glassFacesMs = 0, glassProbeMs = 0, glassDrawMs = 0;
+    bool fluxActive = false;      // indirect light came from the volume
+    float fluxCpuMs = 0;          // CPU time of its update and upload
     bool rtActive = false;        // RT was used in the frame being recorded
 };
 
@@ -128,6 +134,9 @@ public:
     // Droplets in flight: count * (x, y, z, radius) in the water body's local space.
     static constexpr size_t kMaxDroplets = 3000;
     void updateDroplets(const float* xyzr, size_t count);
+
+    // Source of indirect light, null: none. It must outlive its use here. `update` is called while recording.
+    void setIndirectVolume(IndirectVolume* v);
 
     // Ray tracing: available when the device has it and the RT resources were created.
     bool rtAvailable() const { return rtReady_; }
@@ -219,6 +228,23 @@ private:
     Image sceneColor_;
     VkRenderPass transPass_ = VK_NULL_HANDLE;
     VkPipeline waterPipe_ = VK_NULL_HANDLE, glassOuterPipe_ = VK_NULL_HANDLE;
+    // ---- Volume of indirect light (shaders/flux.glsl) ----
+    IndirectVolume* volume_ = nullptr;
+    Image fluxTex_;
+    std::array<Buffer, kFramesInFlight> fluxStaging_{};
+    IndirectVolume::Info fluxShown_;      // what the texture holds
+    uint32_t fluxVersion_[5] = {};
+    int fluxNext_ = 0;                    // level that is looked at first in the next frame
+    bool fluxFilled_ = false;
+    VkDescriptorSet fluxSets_[2] = {};    // the screen sets with the volume at binding 2
+    VkPipeline opaqueFluxPipe_ = VK_NULL_HANDLE, opaque2FluxPipe_ = VK_NULL_HANDLE, strandFluxPipe_ = VK_NULL_HANDLE,
+               reflFluxPipe_ = VK_NULL_HANDLE, probeFluxPipe_ = VK_NULL_HANDLE;
+    void createFluxTexture(const IndirectVolume::Info& info);
+    void destroyFluxTexture();
+    void writeFluxSets();
+    vec3 skyZenith_, skyHorizon_, skyGround_;  // cd/m^2
+    void uploadFlux(VkCommandBuffer cmd, uint32_t frameSlot);  // never waits: at most one level per frame after the first
+
     // ---- Solid glass in screen space (shaders/glass_refract.frag) ----
     struct GlassDraw {               // one per Scene::draws, made on first use
         vec3 mn{1, 1, 1}, mx{-1, -1, -1};  // local bounds (empty: opaque or invalid)

@@ -167,6 +167,45 @@ vec3 behind(vec3 P, vec3 d, float cone) {
     return ok > 0.99 ? c : mix(probeRadiance(P, d, cone), c, ok);
 }
 
+// What the water takes from a ray that enters it at P in direction d: its way to the walls, the bottom or the surface
+// (taken as flat at the level above P).
+vec3 waterShare(vec3 P, vec3 d) {
+    mat3 M = mat3(Wt.toWorld);
+    vec3 p = transpose(M) * (P - Wt.toWorld[3].xyz), v = transpose(M) * d;
+    v = mix(v, vec3(1e-5), lessThan(abs(v), vec3(1e-5)));
+    vec2 n = Wt.size.zw;
+    float h = waterH(ivec2((p.xz / Wt.size.xy + 0.5) * (n - 1.0)));
+    vec3 lo = vec3(-0.5 * Wt.size.x, 0.0, -0.5 * Wt.size.y), hi = vec3(0.5 * Wt.size.x, h, 0.5 * Wt.size.y);
+    vec3 t = max((lo - p) / v, (hi - p) / v);
+    return exp(-Wt.absorb.rgb * max(min(t.x, min(t.y, t.z)), 0.0));
+}
+// What an eye ray sees through the tank's bottom, met from inside the water at P. (The eye ray d is drawn unbent, so its
+// slope in the water has to be found first.) In through the surface: it always leaves through the bottom. In through a
+// side wall: it is too flat to leave the water and runs on between bottom and surface to another wall. Unfolded, that is
+// one straight line: the number of folds says at which height, and whether up or down, it comes out. Outside it has the
+// slope it had before, for the walls are upright. Changes P and d to where it is outside; returns the water's share.
+vec3 waterGuide(inout vec3 P, inout vec3 d) {
+    mat3 M = mat3(Wt.toWorld);
+    vec3 p = transpose(M) * (P - Wt.toWorld[3].xyz), v = transpose(M) * d;
+    v = mix(v, vec3(1e-5), lessThan(abs(v), vec3(1e-5)));
+    vec2 n = Wt.size.zw, wall = 0.5 * Wt.size.xy;
+    float h = max(waterH(ivec2((p.xz / Wt.size.xy + 0.5) * (n - 1.0))), 1e-3);
+    vec2 back = (sign(v.xz) * wall + p.xz) / v.xz;  // ways back to the side walls
+    // Which way in: the glass nearest to the eye at this pixel is the tank's wall below the water line, or it is not.
+    float zf = texelFetch(uFrontDepth, ivec2(gl_FragCoord.xy), 0).r;
+    vec3 f = transpose(M) * (worldAt(gl_FragCoord.xy * F.screen.zw, zf) - Wt.toWorld[3].xyz);
+    if (zf <= 0.0 || f.y > h) return exp(-Wt.absorb.rgb * (p.y - h) / min(v.y, -0.05));
+    vec3 w = v / kWaterIor.x;  // refracted at the wall it came through
+    if (back.x < back.y) w.x = sign(v.x) * sqrt(max(1.0 - w.y * w.y - w.z * w.z, 1e-4));
+    else w.z = sign(v.z) * sqrt(max(1.0 - w.y * w.y - w.x * w.x, 1e-4));
+    vec2 side = (sign(w.xz) * wall - p.xz) / w.xz;
+    float t = max(min(side.x, side.y), 0.0), y = p.y + w.y * t, k = floor(y / h);
+    y -= k * h;
+    if (mod(k, 2.0) > 0.5) { y = h - y; v.y = -v.y; }
+    P = Wt.toWorld[3].xyz + M * vec3(p.x + w.x * t, y, p.z + w.z * t);
+    d = M * v;
+    return exp(-Wt.absorb.rgb * t);
+}
 // Newton's method on the back faces: where P + d t leaves the glass. uv, z: first guess in the picture.
 // Returns the distance between the last two answers (m).
 float leaveBack(vec3 P, vec3 d, float tMax, float z, inout vec2 uv, inout float t, inout vec3 N) {
@@ -285,7 +324,12 @@ void main() {
             }
         }
         trans = mix(pr, c, ok) * A * (1.0 - R2);
+        if (n2 > 1.01) trans *= waterShare(P1, d2);
         if (kQuality >= 2 && R2 > 0.01) trans += probeRadiance(P1 + dIn * t1, dBack, cone) * A * A * R2;
+    } else if (wet) {
+        vec3 P2 = P0, dw = -V;
+        vec3 w = waterGuide(P2, dw);
+        trans = behind(P2, dw, cone) * w * A * A;
     } else {
         // All of it stays inside, so the third point matters: look for it. Total reflection there too: give up
         // and let the ray out unbent.

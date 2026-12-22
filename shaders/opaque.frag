@@ -13,7 +13,9 @@ layout(location = 3) flat in uint vMaterial;
 
 layout(location = 0) out vec4 outColor;
 layout(set = 1, binding = 1) uniform sampler2D uAo;   // full or half resolution
+#ifndef D3_FLUX  // else the volume, see flux.glsl
 layout(set = 1, binding = 2) uniform sampler2D uGi;   // half resolution, one-bounce sun (lux)
+#endif
 
 void main() {
     Surface s;
@@ -38,6 +40,7 @@ void main() {
         aw += w;
     }
     ao /= aw;
+#ifndef D3_FLUX
     // GI is quarter resolution: 3x3 depth-aware filter while upsampling (no light
     // bleeding across silhouettes).
     vec2 gt = 1.0 / vec2(textureSize(uGi, 0));
@@ -52,8 +55,11 @@ void main() {
             gw += w;
         }
     gi /= max(gw, 1e-4);
+#endif
     ao = aoMultiBounce(ao, (1.0 - s.metal) * s.albedo);
     vec3 L = shade(s, gl_FragCoord.xy, ao);
+#ifndef D3_FLUX
     L += (1.0 - s.metal) * s.albedo / PI * gi * F.giParams.w * mix(1.0, ao, 0.5);
+#endif
     outColor = vec4(min(L * E.exposure, vec3(60000.0)), 1.0);
 }

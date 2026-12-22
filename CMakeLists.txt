@@ -40,6 +40,18 @@ foreach(SH ${D3_SHADERS})
     VERBATIM)
   list(APPEND D3_SPV_HEADERS ${OUT})
 endforeach()
+# Variants that take indirect light from a volume (IndirectVolume) instead of the uniform estimate.
+foreach(SH opaque.frag strand.frag refl.frag probe.frag)
+  string(REPLACE "." "_flux_" VAR ${SH})
+  set(OUT ${D3_SPV_DIR}/${VAR}.h)
+  add_custom_command(
+    OUTPUT ${OUT}
+    COMMAND ${GLSLANG_VALIDATOR} -V --target-env vulkan1.1 -DD3_FLUX -I${D3_SHADER_DIR} --vn ${VAR} -o ${OUT} ${D3_SHADER_DIR}/${SH}
+    DEPENDS ${D3_SHADER_DIR}/${SH} ${D3_SHADER_INCLUDES}
+    COMMENT "SPIR-V ${SH} (D3_FLUX)"
+    VERBATIM)
+  list(APPEND D3_SPV_HEADERS ${OUT})
+endforeach()
 # Ray tracing shaders (optional at runtime): SPIR-V 1.4, needs VK_KHR_spirv_1_4 on a 1.1 device.
 set(D3_RT_SHADERS rt_shadow.rgen rt_trans.rgen rt.rmiss rt_shadow.rmiss rt.rchit rt_shadow_query.comp rt_trans_query.comp)
 foreach(SH ${D3_RT_SHADERS})
@@ -86,6 +98,31 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(d3graphics PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 endif()
 
+# ---- Flux: indirect light from D3 Physics (optional) ---------------------------------
+# Both repositories have a namespace d3, headers d3/core/*.h and targets d3core and d3physics. So its sources are
+# compiled here into a library of their own with `d3` renamed, and one file (flux_bridge) speaks plain numbers.
+set(D3_FLUX_DIR "" CACHE PATH "Folder of the D3Physics repository; empty: build without Flux")
+if(D3_FLUX_DIR)
+  if(NOT EXISTS ${D3_FLUX_DIR}/d3physics/include/d3/physics/d3/flux.h)
+    message(FATAL_ERROR "D3_FLUX_DIR has no d3physics/include/d3/physics/d3/flux.h: ${D3_FLUX_DIR}")
+  endif()
+  find_package(Threads REQUIRED)
+  file(GLOB D3_FLUX_SOURCES CONFIGURE_DEPENDS ${D3_FLUX_DIR}/d3physics/src/d3/*.cpp ${D3_FLUX_DIR}/d3core/src/*.cpp)
+  # Only what a World of fixed shapes and Flux need
+  list(FILTER D3_FLUX_SOURCES EXCLUDE REGEX "/(c_api|character|env_|fracture|governor|matter_|ocean|particles|ragdoll|simulation|soft|spray|vehicle|water)[^/]*$")
+  add_library(d3flux_physics STATIC ${D3_FLUX_SOURCES} d3flux/flux_bridge.cpp)
+  target_compile_definitions(d3flux_physics PRIVATE d3=d3fluxns)
+  target_include_directories(d3flux_physics PRIVATE ${D3_FLUX_DIR}/d3physics/include ${D3_FLUX_DIR}/d3core/include)
+  target_link_libraries(d3flux_physics PUBLIC Threads::Threads)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(d3flux_physics PRIVATE -ffp-contract=off -fno-fast-math)
+  endif()
+  add_library(d3flux STATIC d3flux/flux_volume.cpp)
+  target_include_directories(d3flux PUBLIC d3flux)
+  target_link_libraries(d3flux PUBLIC d3graphics PRIVATE d3flux_physics)
+  target_compile_definitions(d3flux PUBLIC D3_HAVE_FLUX)
+endif()
+
 # ---- Showcase -----------------------------------------------------------------
 # Models register themselves through static objects, so the showcase is an OBJECT
 # library: every model object file is linked even though nothing references it.
@@ -93,6 +130,9 @@ file(GLOB D3_MODEL_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/apps/sh
 add_library(showcase_core OBJECT apps/showcase/showcase.cpp apps/showcase/room.cpp ${D3_MODEL_SOURCES})
 target_include_directories(showcase_core PUBLIC apps/showcase)
 target_link_libraries(showcase_core PUBLIC d3graphics d3physics imgui)
+if(D3_FLUX_DIR)
+  target_link_libraries(showcase_core PUBLIC d3flux)
+endif()
 
 if(ANDROID)
   add_library(native_app_glue STATIC ${ANDROID_NDK}/sources/android/native_app_glue/android_native_app_glue.c)
@@ -120,4 +160,9 @@ if(D3_BUILD_TESTS AND NOT ANDROID)
   add_executable(d3_water_tests tests/test_water.cpp)
   target_link_libraries(d3_water_tests PRIVATE d3physics)
   add_test(NAME water COMMAND d3_water_tests)
+  if(D3_FLUX_DIR)
+    add_executable(d3_flux_tests tests/test_flux.cpp)
+    target_link_libraries(d3_flux_tests PRIVATE d3flux)
+    add_test(NAME flux COMMAND d3_flux_tests)
+  endif()
 endif()

@@ -8,6 +8,7 @@
 //          --tab NAME  --lamp 0|1|2  --ev EV100
 //          --rt 0|1  --rt-backend auto|query|pipeline|none  --rt-shadows 0|1  --rt-dispersion 0|1|2
 //          --glass 0..3 (glass without rays: flat, phone, high, ultra)  --no-ui  --fov DEG
+//          --flux 0|1  --flux-cells 32|64 (indirect light; needs a build with D3_FLUX_DIR)
 //          --rt-bounces N  --validation  --bench N (GPU timings over N frames after warm-up)
 #include <algorithm>
 #include <chrono>
@@ -59,6 +60,7 @@ struct Options {
     int rtShadows = -1, rtDispersion = -1, rtBounces = -1;
     int glass = -1;         // --glass 0..3
     bool noUi = false;
+    int flux = -1, fluxCells = 0;
     float fov = 0;          // --fov DEG (vertical)
     bool validation = false;
     int bench = 0;          // --bench N
@@ -105,6 +107,8 @@ Options parse(int argc, char** argv) {
         else if (a == "--rt-bounces") o.rtBounces = std::atoi(next());
         else if (a == "--glass") o.glass = std::atoi(next());
         else if (a == "--no-ui") o.noUi = true;
+        else if (a == "--flux") o.flux = std::atoi(next());
+        else if (a == "--flux-cells") o.fluxCells = std::atoi(next());
         else if (a == "--fov") o.fov = float(std::atof(next()));
         else if (a == "--validation") o.validation = true;
         else if (a == "--bench") o.bench = std::clamp(std::atoi(next()), 0, 100000);  // warmup + N must not overflow
@@ -134,6 +138,7 @@ void applyOptions(showcase::App& app, const Options& o) {
     if (o.rtDispersion >= 0) app.settings.rtDispersion = o.rtDispersion;
     if (o.glass >= 0) app.settings.glassQuality = std::min(o.glass, 3);
     app.hideUi = o.noUi;
+    if (o.flux >= 0) app.settings.flux = o.flux != 0;
     if (o.fov > 0) app.camera.fovY = o.fov * kDegToRad;
     if (o.rtBounces > 0) app.settings.rtMaxBounces = o.rtBounces;
 }
@@ -176,6 +181,7 @@ int runHeadless(const Options& o) {
         for (auto& m : showcase::modelRegistry()) std::fprintf(stderr, "  %s - %s\n", m.name, m.summary);
         return 2;
     }
+    app.fluxCells = o.fluxCells;
     if (!app.init(ctx, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, o.uiScale, findFont(), 1)) return 1;
     app.setOutputs({target.view}, pw, ph, o.transform);  // first: it applies the preset, which the options then change
     if (o.preset >= 0) app.setPreset(o.preset);
@@ -269,6 +275,9 @@ int runHeadless(const Options& o) {
         logf("BENCH %s %ux%u, %zu frames: GPU total mean %.3f ms median %.3f ms; RT mean %.3f ms median %.3f ms; backend %s",
              ctx.deviceName.c_str(), pw, ph, gpuMs.size(), mean(gpuMs), median(gpuMs), mean(rtMs), median(rtMs), app.rtBackendName());
     if (o.bench > 0)
+        logf("BENCH glass without rays, last frame: faces %.3f ms, surroundings %.3f ms, layers and copies %.3f ms", app.stats().glassFacesMs,
+             app.stats().glassProbeMs, app.stats().glassDrawMs);
+    if (o.bench > 0)
         logf("BENCH RT parts (median): AS build %.3f ms, shadow pass %.3f ms, glass/water pass %.3f ms", median(asMs), median(shMs),
              median(trMs));
     vmaInvalidateAllocation(ctx.allocator, readback.alloc, 0, VK_WHOLE_SIZE);
@@ -282,6 +291,7 @@ int runHeadless(const Options& o) {
          pw, ph, ms, ctx.deviceName.c_str(), app.stats().sunElevationDeg, app.stats().interiorIndirectLux,
          app.stats().lampOn ? "on" : "off");
     logf("RT: available %s, last frame backend %s", app.rtAvailable() ? "yes" : "no", app.rtBackendName());
+    if (!app.fluxInfo().empty()) logf("Flux: %s", app.fluxInfo().c_str());
     ctx.destroyBuffer(readback);
     app.shutdown();
     ctx.destroyImage(target);
@@ -318,6 +328,7 @@ int runWindow(const Options& o) {
     glfwGetWindowContentScale(win, &xs, &ys);
     showcase::App app;
     g_app = &app;
+    app.fluxCells = o.fluxCells;
     if (!app.init(ctx, sc.format, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, xs * o.uiScale, findFont(), uint32_t(sc.images.size()))) return 1;
     app.setOutputs(sc.views, sc.extent.width, sc.extent.height, sc.transform);
     applyOptions(app, o);

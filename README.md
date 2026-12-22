@@ -29,6 +29,8 @@ Licence: Apache-2.0, see NOTICE. Used as the GPU renderer in [Kinex / D3 Engine]
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
+# optional: indirect light that follows the sun and the lamp, computed on the CPU by D3 Physics (no ray tracing)
+#   cmake -S . -B build -DD3_FLUX_DIR=<folder of D3Physics>
 ./build/d3_tests                       # проверки физики неба и математики
 ./build/d3_showcase                    # окно: WASD, ПКМ — обзор, ЛКМ — интерфейс
 ./build/d3_showcase --headless out.png --time 14 --day 300   # кадр без окна

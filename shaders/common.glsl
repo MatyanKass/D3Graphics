@@ -49,6 +49,8 @@ layout(std140, set = 0, binding = 0) uniform Frame {
     vec4 rtRect;            // RT glass/water pass: x, y first pixel, z, w size (screen box of the transmissive objects)
     vec4 glassProbe;        // cube of the surroundings for bent rays: xyz centre, w 1 = all six faces drawn
     mat4 probeViewProj[6];  // its faces, +X -X +Y -Y +Z -Z, reverse-Z infinite
+    vec4 fluxLevel[5];      // volume of indirect light: corner of each level (world, m), w its cell (m)
+    vec4 fluxInfo;          // x cells per side, y levels, z lux per unit, w 1 = in use (shaders with D3_FLUX)
 } F;
 
 layout(std430, set = 0, binding = 4) buffer Exposure {

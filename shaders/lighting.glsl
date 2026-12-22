@@ -264,6 +264,10 @@ vec4 traceSSR(vec3 P, vec3 R, float rough, vec2 pixel) {
 
 vec3 skyLut(vec3 d) { return textureLod(uSkyLut, skyLutUv(d), 0.0).rgb * 1000.0 + F.nightSky.rgb; }
 
+#ifdef D3_FLUX
+#include "flux.glsl"
+#endif
+
 // Full shading in absolute units (cd/m2). Caller applies pre-exposure.
 vec3 shade(Surface s, vec2 pixel, float ao) {
     vec3 col = s.emission;
@@ -295,6 +299,24 @@ vec3 shade(Surface s, vec2 pixel, float ao) {
         col += s.albedo / PI * s.transmission * E * sh;
     }
 
+#ifdef D3_FLUX
+    // Light from surfaces and from the sky, both from the volume; beyond it the open air.
+    {
+        vec3 R = reflect(-s.V, s.N);
+        vec4 e = fluxIrradiance(s.P, s.N), er = fluxIrradiance(s.P, R);
+        vec3 far = inside ? F.indirect.rgb : ambientCube(s.N);
+        vec3 farR = inside ? F.indirect.rgb / PI : skyLut(normalize(vec3(R.x, max(R.y, 0.01), R.z)));
+        vec3 E = mix(far, e.rgb, e.a);
+        // Outdoors a glossy surface keeps the sky's own picture: a cell knows only a cosine average.
+        vec3 envSpec = inside ? mix(farR, er.rgb / PI, er.a) : farR;
+#ifdef D3_SSR
+        vec4 rr = traceSSR(s.P, R, s.rough, pixel);
+        envSpec = mix(envSpec, rr.rgb, rr.a);
+#endif
+        if (s.transmission > 0.0) { vec4 b = fluxIrradiance(s.P, -s.N); E += mix(far, b.rgb, b.a) * s.transmission; }
+        col += (diffAlb / PI * E + specAmb * envSpec) * ao;
+    }
+#else
     if (inside) {
         // Sky (and ground) seen through the window, as a polygon light.
         if (F.windowRadiance.w > 0.5) {
@@ -328,6 +350,7 @@ vec3 shade(Surface s, vec2 pixel, float ao) {
 #endif
         col += specAmb * envSpec * ao;
     }
+#endif
 
     // Lamp: sphere light, representative-point widening of the lobe (Karis 2013).
     if (F.lampIntensity.w > 0.5) {

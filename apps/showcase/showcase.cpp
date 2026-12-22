@@ -116,6 +116,7 @@ const TrEntry kTr[] = {
     {"depthMm", "depth, mm", "глубина, мм"},
     {"waterVolume", "Water volume", "Объём воды"},
     {"waveSpeed", "Fastest flow", "Макс. скорость потока"},
+    {"flux", "Indirect light from Flux (follows sun and lamp)", "Непрямой свет Flux (следует за солнцем и лампой)"},
     {"glass", "Glass bends the picture", "Стекло преломляет картинку"},
     {"glassFlat", "No (flat)", "Нет (плоское)"},
     {"glassPhone", "Phone", "Телефон"},
@@ -161,6 +162,14 @@ bool App::init(Context& ctx, VkFormat outFormat, VkImageLayout outLayout, float 
         flagshipAdreno = model >= 730;
     }
     applyPreset((flagshipAdreno || !mobileGpu) ? 2 : 1);
+#ifdef D3_HAVE_FLUX
+    {
+        FluxOptions fo;
+        if (fluxCells ? fluxCells < 64 : (mobileGpu && !flagshipAdreno)) { fo.cells = 32; fo.cellSize = 0.25f; fo.budget = 350; }
+        flux_ = makeFluxVolume(scene_, fo);
+        renderer_.setIndirectVolume(flux_.get());
+    }
+#endif
     camera.pos = vec3(6.62f, 1.06f, 7.05f);
     camera.yaw = 0.70f;
     camera.pitch = -0.52f;
@@ -213,6 +222,20 @@ bool App::init(Context& ctx, VkFormat outFormat, VkImageLayout outLayout, float 
     if (!ImGui_ImplVulkan_Init(&ii)) return false;
     imguiReady_ = true;
     return true;
+}
+
+std::string App::fluxInfo() const {
+#ifdef D3_HAVE_FLUX
+    if (flux_) {
+        const FluxVolumeStats f = flux_->stats();
+        char b[256];
+        std::snprintf(b, sizeof b, "%s, %d meshes, %d triangles, %d materials, %d skipped, settle %.0f ms, update %.2f ms, update + upload %.2f ms, %.1f MB",
+                      renderer_.stats().fluxActive ? "on" : "off", f.meshes, f.triangles, f.materials, f.skipped, double(f.settleMs), double(f.updateMs),
+                      double(renderer_.stats().fluxCpuMs), double(f.bytes) / 1048576);
+        return b;
+    }
+#endif
+    return {};
 }
 
 void App::shutdown() {
@@ -692,6 +715,9 @@ void App::drawSettings() {
             ImGui::SliderFloat(tr("pileRadius"), &settings.pileRadius, 0.3f, 2.5f, "%.1f m");
             ImGui::SliderFloat(tr("pileDensity"), &settings.pileDensity, 0.25f, 3.0f, "x%.2f");
             ImGui::Checkbox(tr("taa"), &settings.taa);
+#ifdef D3_HAVE_FLUX
+            ImGui::Checkbox(tr("flux"), &settings.flux);
+#endif
             ImGui::Checkbox(tr("gi"), &settings.gi);
             ImGui::SliderFloat(tr("giStrength"), &settings.giStrength, 0.0f, 2.0f, "%.2f");
             ImGui::SliderInt(tr("giSamples"), &settings.giSamples, 8, 64);
