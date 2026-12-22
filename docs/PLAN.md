@@ -238,6 +238,47 @@ desktop. Temporal reconstruction everywhere.
    leaves is looked up in the frame, and where the frame has no answer in a cube of the
    surroundings (one face per frame) marched for parallax. Closed meshes with outward normals are
    needed; `thinGlass` panes stay blended. Item 3 works as real geometry only (`glass_lab`).
+   **Pictures** (400 x 250 each, lavapipe): [glass-lab](renders/glass-lab.png), [glass-set](renders/glass-set.png),
+   [glass-tank](renders/glass-tank.png), [flux-room](renders/flux-room.png). The RT path is a reference for shapes only: it
+   ignores roughness, leaves out the part reflected inside the glass, and lights what is off screen with the uniform estimate.
+   Still wrong in ours:
+   - The ball's lower half misses the fine checkers that RT shows; phone level shows dark or streaky patches at the
+     outline of the ball and dotted walls in the tumbler.
+   - Tank from a low side: light and dark bands under the water line where RT is even; its far corner is simplified.
+   - Edges of thick blocks are soft (filtered normals), two thin bright lines on the block; frosted glass blurs in lumps,
+     most on phones, and glass seen through frosted glass is not blurred by its own distance.
+   - Three pieces of glass in a row: the farthest is missing. No caustics, no coloured shadows.
+   - Flux: faint blotches on large even walls and a small dark wedge in one room corner (cell size); no light from what is
+     smaller than half a cell; behind sheer cloth the sky is too bright (see 7.1).
+
+   **Cost, counted from the source.** Reads per glass pixel, at most, without material textures and sun shadow:
+
+   | | 1 phone | 2 high | 3 ultra |
+   |---|---|---|---|
+   | nearest front and back face | 2 | 2 | 2 |
+   | exit point | 3 | 5 | 7 |
+   | frame lookup, polished | 4 | 5 | 6 |
+   | colour fringes | 0 | 2 | 2 |
+   | cube, per ray that needs it (reflection always) | 9 | 14 | 14 |
+   | screen-space reflection | 0 | up to 22 | up to 46 |
+   | layers that pay this | 1 | 2 | 2 |
+   | geometry passes: faces + layers | 2 + 1 | 3 + 2 | 3 + 2 |
+   | frame copies (first whole, rest the box of the glass), dry / with water | 1 / 2 | 2 / 3 | 2 / 3 |
+   | cube faces per frame | 1/2 of 64² | 1 of 128² | 1 of 256² |
+
+   Frosted glass in the scene adds the mip chain to every copy. Flux: 3 reads per direction, two directions per opaque
+   pixel (6; 12 where two levels blend), in place of 9 reads of the one-bounce sun and the window polygon; upload of at
+   most one level per frame, 0.8 MB with 32 cells, 6.3 MB with 64, nothing while the light stands still.
+
+   **Relative times, lavapipe**, 480 x 300 x 0.8, glass on 14 % of the picture, machine shared (load 10 on 4 cores), least of
+   five runs: faces 2.6 / 6.2 / 4.1 ms, cube 1.4 / 1.5 / 1.4 ms, layers with copies and water 22 / 65 / 43 ms for levels
+   1 / 2 / 3. The spread is up to twofold, so levels 2 and 3 cannot be ranked. RT glass and water in the same view: 132 ms
+   plus 32 ms for its structures. Whole frame in the empty room, four runs: 95-161 ms before, 59-98 ms with Flux (the window polygon goes).
+
+   **Mali-G76 MC4: an estimate, nothing was measured** [NEEDS TEST]. Assumed [FROM MEMORY]: 800 MHz, 8 bilinear reads per clock,
+   a third of that reached; 1520 x 700 shaded pixels; glass on 15 % of them. Level 1: about 30-40 reads per glass pixel, 2-4 ms, plus
+   1-2 ms for copies and extra passes. Flux: 1-1.1 million pixels x 6 volume reads (each counts double), 5-7 ms at that rate, less what
+   it replaces. That is much for 60 frames per second: at Low (render scale 0.5) it falls by about 40 %.
 4. **Shadows through glass**: shadow lookups multiply by transmittance (colored, Beer–Lambert).
    Patterned / frosted glass also widens the penumbra by the spread angle of item 3 — this gives
    the owner's "diffuse shadow with faint bright/dark variation".
@@ -347,6 +388,17 @@ not identical. Determinism with identical settings is guaranteed (D6).
   effects). Notes from 2026-11-24: Iris supports only OpenGL up to 26.3; its Vulkan successor
   Aperture is in private beta [VERIFIED via web, 2026-11-24]. MatyanRT is a Complementary
   Reimagined fork under the Complementary License — its code must not be reused [VERIFIED].
+
+### 7.1 Flux in the renderer: what it lacks (2026-12-22)
+
+- Clear meshes (cloth, single panes) do not weaken the light of the sky, only of the sun; clear solids do both. The window is
+  therefore a 5 mm box here.
+- `shaders/flux_sample.glsl` uses loose uniforms (GLSL ES 3.00), which Vulkan does not accept; ours is `shaders/flux.glsl`.
+- The texture cannot tell a cell behind a wall from one before it, so hardware filtering leaks at room corners. We keep samples
+  a cell away from the walls of the known room box; other walls and furniture are not protected.
+- Openings are rounded to whole cells: +-7 % light in the test room, by where the grid falls.
+- 255 materials, one flat colour each; the sky has three colours, so the glow around the sun is spread evenly.
+- The same names as in this repository (namespace, headers, targets). Works through renaming, a namespace of its own would be better.
 
 ---
 
