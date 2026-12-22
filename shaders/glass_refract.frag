@@ -44,13 +44,14 @@ layout(set = 1, binding = 1) uniform sampler2D uBackNormal;   // view-space norm
 layout(set = 1, binding = 2) uniform sampler2D uBackDepth;    // their depth (reverse-Z, 0 = none)
 layout(set = 1, binding = 3) uniform sampler2D uFrontDepth;   // nearest glass front faces
 layout(set = 1, binding = 4) uniform samplerCube uProbe;      // rgb pre-exposed radiance, a distance (m)
+layout(set = 1, binding = 5) uniform samplerCube uProbeOld;   // the cube before it, for some frames
 
 const int kExitSteps = kQuality >= 3 ? 3 : (kQuality == 2 ? 2 : 1);
 const int kSceneSteps = kQuality >= 3 ? 4 : (kQuality == 2 ? 3 : 2);
 const int kProbeSteps = kQuality >= 2 ? 7 : 4;
 const float kProbeGrow = kQuality >= 2 ? 2.8 : 6.0;
 const int kProbeHalvings = kQuality >= 2 ? 4 : 2;
-const int kTaps = kQuality >= 3 ? 4 : (kQuality == 2 ? 2 : 1);
+const int kTaps = kQuality >= 3 ? 12 : (kQuality == 2 ? 8 : 4);  // frosted glass only
 
 vec3 viewForward() { return -vec3(F.view[0][2], F.view[1][2], F.view[2][2]); }
 float linearDepth(float d) { return d > 1e-7 ? F.ssr.w / d : 1e5; }  // m along the view axis; sky: far
@@ -63,11 +64,21 @@ bool project(vec3 p, out vec2 uv) {
     uv = c.xy / max(c.w, 1e-5) * 0.5 + 0.5;
     return c.w > 1e-3;
 }
+// Pictures of the glass hold this frame only inside the box that was drawn.
+float glassDepth(sampler2D pic, vec2 uv) {
+    vec2 p = uv * F.screen.xy - F.rtRect.xy;
+    return all(greaterThanEqual(p, vec2(0.0))) && all(lessThan(p, F.rtRect.zw)) ? textureLod(pic, uv, 0.0).r : 0.0;
+}
 vec3 backNormal(vec2 uv) {
     vec2 n = textureLod(uBackNormal, uv, 0.0).rg;
     vec3 nv = vec3(n, -sqrt(max(0.0, 1.0 - dot(n, n))));  // back faces look away from the eye
     return normalize(transpose(mat3(F.view)) * nv);
 }
+
+// While a new cube takes over, each pixel picks one of the two; TAA makes a blend of it.
+bool gOldProbe = false;
+vec3 probeCentre() { return gOldProbe ? F.probeOther.xyz : F.glassProbe.xyz; }
+vec4 probeTexel(vec3 q, float lod) { return gOldProbe ? textureLod(uProbeOld, q, lod) : textureLod(uProbe, q, lod); }
 
 // ---- What a ray that left the glass sees, pre-exposed ---------------------------------------
 // The surroundings from the cube. tan of the cone half width `cone` blurs (frosted glass).
@@ -76,14 +87,14 @@ vec3 probeRadiance(vec3 P, vec3 d, float cone) {
     // Parallax: walk along the ray in growing steps until it passes behind the surface the cube holds in that
     // direction, then halve the last step. Solving for the distance by iteration instead jumps between a table
     // next to the glass and the wall behind it.
-    vec3 r = P - F.glassProbe.xyz;
+    vec3 r = P - probeCentre();
     float texel = 1.5708 / float(textureSize(uProbe, 0).x);
     float lod = cone > 0.0 ? max(log2(2.0 * cone / texel), 0.0) : 0.0;
     float lo = 0.0, hi = 0.03, dist = 1.0, gLo = -0.01, gHi = 0.0;  // g: how far behind the surface (m)
     bool hit = false;
     for (int i = 0; i < kProbeSteps && !hit; ++i) {
         vec3 q = r + d * hi;
-        dist = textureLod(uProbe, q, lod).a;
+        dist = probeTexel(q, lod).a;
         float g = length(q) - dist;
         hit = g >= 0.0;
         if (hit) gHi = g;
@@ -94,19 +105,19 @@ vec3 probeRadiance(vec3 P, vec3 d, float cone) {
         for (int i = 0; i < kProbeHalvings; ++i) {
             float mid = 0.5 * (lo + hi);
             vec3 qm = r + d * mid;
-            float dm = textureLod(uProbe, qm, lod).a;
+            float dm = probeTexel(qm, lod).a;
             float g = length(qm) - dm;
             if (g >= 0.0) { hi = mid; gHi = g; } else { lo = mid; gLo = g; }
         }
         // A straight line between the ends finds a smooth surface; at a jump in depth it stays inside the bracket.
         q = r + d * mix(lo, hi, clamp(gLo / min(gLo - gHi, -1e-6), 0.0, 1.0));
     }
-    vec4 c = textureLod(uProbe, q, lod);
+    vec4 c = probeTexel(q, lod);
     // A point that the camera sees as well: the frame has it sharper and with all its light. This serves the
     // rays that turn back towards the eye, e.g. through the lower half of a ball on a table.
     vec2 uv;
-    if (hit && cone < 0.02 && project(F.glassProbe.xyz + q, uv) && all(equal(uv, clamp(uv, 0.0, 1.0)))) {
-        float want = dot(F.glassProbe.xyz + q - F.camPos.xyz, viewForward());
+    if (hit && cone < 0.02 && project(probeCentre() + q, uv) && all(equal(uv, clamp(uv, 0.0, 1.0)))) {
+        float want = dot(probeCentre() + q - F.camPos.xyz, viewForward());
         float w = 1.0 - smoothstep(0.01, 0.03, abs(linearDepth(textureLod(uSceneDepth, uv, 0.0).r) - want) / want);
         vec2 e = min(uv, 1.0 - uv);
         w *= smoothstep(0.0, 0.05, min(e.x, e.y));
@@ -150,13 +161,15 @@ vec3 sceneRadiance(vec3 P, vec3 d, float cone, out float ok, out float t, out ve
     // Cone width in pixels at the hit; the mips do most of the blur, a few turned taps hide their squares.
     float focal = 0.5 * F.screen.y * length(vec3(F.viewProj[0][1], F.viewProj[1][1], F.viewProj[2][1]));
     float rpx = cone * t * focal / max(ds, 0.05);
-    if (kTaps == 1) return textureLod(uScene, uvHit, log2(max(2.0 * rpx, 1.0))).rgb;
-    float a = ignT(gl_FragCoord.xy) * 6.2831853;
+    // Samples on a sunflower over the disk. One sample of a coarse mip would do for a still picture, but its texels stay
+    // where they are while the picture slides over them: it pulses. Phones: a fixed pattern; others turn it for TAA.
+    float a = kQuality >= 2 ? ignT(gl_FragCoord.xy) * 6.2831853 : 0.6;
+    float lod = log2(max(rpx * (kTaps > 4 ? 0.7 : 1.0), 1.0));
     vec3 sum = vec3(0.0);
     for (int i = 0; i < kTaps; ++i) {
-        float ph = a + 6.2831853 * float(i) / float(kTaps);
-        vec2 o = vec2(cos(ph), sin(ph)) * rpx * F.screen.zw;
-        sum += textureLod(uScene, clamp(uvHit + o, vec2(0.001), vec2(0.999)), log2(max(1.3 * rpx, 1.0))).rgb;
+        float ph = a + 2.3999632 * float(i), rr = sqrt((float(i) + 0.5) / float(kTaps)) * rpx;
+        vec2 o = vec2(cos(ph), sin(ph)) * rr * F.screen.zw;
+        sum += textureLod(uScene, clamp(uvHit + o, vec2(0.001), vec2(0.999)), lod).rgb;
     }
     return sum / float(kTaps);
 }
@@ -221,10 +234,10 @@ float leaveBack(vec3 P, vec3 d, float tMax, float z, inout vec2 uv, inout float 
         if (i == kExitSteps) break;
         vec2 q;
         if (!project(P + d * t, q)) break;
-        z = textureLod(uBackDepth, q, 0.0).r;
+        z = glassDepth(uBackDepth, q);
         if (z <= 0.0) {  // past the outline: half way back
             q = mix(uv, q, 0.5);
-            z = textureLod(uBackDepth, q, 0.0).r;
+            z = glassDepth(uBackDepth, q);
             if (z <= 0.0) break;
         }
         uv = q;
@@ -240,8 +253,8 @@ bool leaveFront(vec3 P, vec3 d, float tGuess, out float t, out vec3 N) {
     for (int i = 0; i < max(kExitSteps, 2); ++i) {
         vec2 q;
         if (!project(P + d * t, q)) return false;
-        float z = textureLod(uFrontDepth, q, 0.0).r;
-        float zx = textureLod(uFrontDepth, q + vec2(F.screen.z, 0.0), 0.0).r, zy = textureLod(uFrontDepth, q + vec2(0.0, F.screen.w), 0.0).r;
+        float z = glassDepth(uFrontDepth, q);
+        float zx = glassDepth(uFrontDepth, q + vec2(F.screen.z, 0.0)), zy = glassDepth(uFrontDepth, q + vec2(0.0, F.screen.w));
         if (min(z, min(zx, zy)) <= 0.0) return false;
         vec3 S = worldAt(q, z);
         vec3 n = normalize(cross(worldAt(q + vec2(F.screen.z, 0.0), zx) - S, worldAt(q + vec2(0.0, F.screen.w), zy) - S));
@@ -259,6 +272,7 @@ bool leaveFront(vec3 P, vec3 d, float tGuess, out float t, out vec3 N) {
 
 void main() {
     ivec2 px = ivec2(gl_FragCoord.xy);
+    gOldProbe = ignT(gl_FragCoord.xy) < F.probeOther.w;
     vec3 V = normalize(F.camPos.xyz - vWorld);
     vec3 N = normalize(vNormal);
     bool wet = insideWater(vWorld + N * 1e-3);  // glass under water is drawn before the water
@@ -340,7 +354,7 @@ void main() {
             vec2 q;
             bool found = leaveFront(Ps, dIn, 0.5 * t1, tx, Nx);
             if (!found && project(Ps + dIn * 0.5 * t1, q)) {
-                float z = textureLod(uBackDepth, q, 0.0).r;
+                float z = glassDepth(uBackDepth, q);
                 tx = t1;
                 found = z > 0.0 && leaveBack(Ps, dIn, 4.0 * t1 + 0.01, z, q, tx, Nx) < 0.1 * tx + 1e-3 && dot(dIn, Nx) > 0.08;
             }

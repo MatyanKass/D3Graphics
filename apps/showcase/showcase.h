@@ -73,6 +73,8 @@ public:
     std::string gpuName;
     std::string modelOnly;  // set before init(): show one model in the studio instead of the room
     void resetHistory() { renderer_.resetHistory(); }
+    d3::gfx::Renderer& renderer() { return renderer_; }  // for the measuring tools of the desktop program
+    d3::gfx::Scene& scene() { return scene_; }
     bool rtAvailable() const { return renderer_.rtAvailable(); }
     std::string fluxInfo() const;   // one line about the indirect light, empty without Flux
     const char* rtBackendName() const { return renderer_.rtBackendName(); }

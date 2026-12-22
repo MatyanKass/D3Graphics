@@ -14,7 +14,7 @@ void main() {
     Surface s;
     s.P = vWorld;
     s.N = normalize(vNormal);
-    vec3 v = F.glassProbe.xyz - vWorld;
+    vec3 v = F.probeOther.xyz - vWorld;
     s.V = normalize(v);
     if (dot(s.N, s.V) < 0.0) s.N = -s.N;  // no winding here: cube faces mirror it
     evalMaterialUv(vMaterial, vWorld, vUv, s.N, s.albedo, s.rough, s.metal, s.emission);

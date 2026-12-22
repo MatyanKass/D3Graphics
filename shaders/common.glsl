@@ -48,6 +48,7 @@ layout(std140, set = 0, binding = 0) uniform Frame {
     vec4 rt;                // ray tracing: x 1 = opaque uses the RT sun shadow mask, y dispersion mode (0/1/2), z max interfaces, w water instance index (-1 none)
     vec4 rtRect;            // RT glass/water pass: x, y first pixel, z, w size (screen box of the transmissive objects)
     vec4 glassProbe;        // cube of the surroundings for bent rays: xyz centre, w 1 = all six faces drawn
+    vec4 probeOther;        // xyz: centre of the other cube, being drawn; or w > 0: the share it still has in the picture
     mat4 probeViewProj[6];  // its faces, +X -X +Y -Y +Z -Z, reverse-Z infinite
     vec4 fluxLevel[5];      // volume of indirect light: corner of each level (world, m), w its cell (m)
     vec4 fluxInfo;          // x cells per side, y levels, z lux per unit, w 1 = in use (shaders with D3_FLUX)

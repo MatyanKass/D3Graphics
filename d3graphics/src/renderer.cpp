@@ -78,6 +78,7 @@ struct FrameUBO {
     vec4 rt;  // x RT shadow mask on, y dispersion mode, z max interfaces, w water instance (-1 none)
     vec4 rtRect;  // RT glass/water pass: first pixel xy, size zw
     vec4 glassProbe;        // cube of the surroundings: centre, w valid
+    vec4 probeOther;        // centre of the other cube: being drawn, or w > 0: share it still has in the picture
     mat4 probeViewProj[6];
     vec4 fluxLevel[5];
     vec4 fluxInfo;
@@ -651,11 +652,10 @@ void Renderer::createStaticResources() {
     D3_VK_CHECK(vkCreateDescriptorSetLayout(dev, &lci, nullptr, &taaLayout_));
 
     // Glass set: the numbers of the screen set where they mean the same (0 depth, 6 previous colour); 1, 2 back
-    // faces of the layer (normal, depth), 3 depth of the nearest front faces, 4 cube of the surroundings. A set
-    // of its own keeps the pipeline within the 16 samplers per stage that Vulkan guarantees.
-    const uint32_t glassBind[6] = {0, 1, 2, 3, 4, 6};
-    for (uint32_t i = 0; i < 6; ++i) sb[i].binding = glassBind[i];
-    lci.bindingCount = 6;
+    // faces of the layer (normal, depth), 3 depth of the nearest front faces, 4 cube of the surroundings, 5 the cube before
+    // it. A set of its own keeps the pipeline within the 16 samplers per stage that Vulkan guarantees.
+    for (uint32_t i = 0; i < 7; ++i) sb[i].binding = i;
+    lci.bindingCount = 7;
     D3_VK_CHECK(vkCreateDescriptorSetLayout(dev, &lci, nullptr, &glassLayout_));
 
     VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(PushConstants)};
@@ -678,11 +678,11 @@ void Renderer::createStaticResources() {
     D3_VK_CHECK(vkCreatePipelineLayout(dev, &plci, nullptr, &taaPipeLayout_));
 
     VkDescriptorPoolSize sizes[3] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 8},
-                                     {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 124 + 4 * 6 + 2 * 9},
+                                     {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 124 + 8 * 7 + 2 * 9},
                                      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16}};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-    dpci.maxSets = 28 + 4 + 2;
+    dpci.maxSets = 28 + 8 + 2;
     dpci.poolSizeCount = 3;
     dpci.pPoolSizes = sizes;
     D3_VK_CHECK(vkCreateDescriptorPool(dev, &dpci, nullptr, &descPool_));
@@ -708,8 +708,9 @@ void Renderer::createStaticResources() {
     ai.pSetLayouts = &screenLayout_;
     for (VkDescriptorSet& fs : fluxSets_) D3_VK_CHECK(vkAllocateDescriptorSets(dev, &ai, &fs));
     ai.pSetLayouts = &glassLayout_;
-    for (auto& layer : glassSets_)
-        for (VkDescriptorSet& gs : layer) D3_VK_CHECK(vkAllocateDescriptorSets(dev, &ai, &gs));
+    for (auto& cube : glassSets_)
+        for (auto& layer : cube)
+            for (VkDescriptorSet& gs : layer) D3_VK_CHECK(vkAllocateDescriptorSets(dev, &ai, &gs));
     ai.pSetLayouts = &hdrLayout_;
     for (VkDescriptorSet& bs : bloomSets_) D3_VK_CHECK(vkAllocateDescriptorSets(dev, &ai, &bs));
     D3_VK_CHECK(vkAllocateDescriptorSets(dev, &ai, &giBlurSet_));
@@ -1103,7 +1104,9 @@ void Renderer::createSizeDependent() {
         while (scd.mips < 8 && (std::max(renderW_, renderH_) >> scd.mips) > 0) ++scd.mips;
     sceneColor_ = ctx_->createImage(scd);
     depth_ = ctx_->createImage(renderW_, renderH_, depthFormat_,
-                               VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
+                               VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                   (depthCapture_ ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0),
+                               VK_IMAGE_ASPECT_DEPTH_BIT);
     aoW_ = std::max(1u, aoFull_ ? renderW_ : renderW_ / 2);
     aoH_ = std::max(1u, aoFull_ ? renderH_ : renderH_ / 2);
     ao_ = ctx_->createImage(aoW_, aoH_, VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
@@ -1486,6 +1489,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     VkRect2D glassBox{{0, 0}, {0, 0}};
     bool glassOuterLeft = false;  // flat blended outer shells, whatever the water
     std::vector<uint8_t> thinInFront;
+    int probeFaces = 0;  // faces of the cube to draw in this frame
     if (glassQ > 0) {
         float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f, nearest = 1e30f, probeDist = 1e30f, keptDist = 1e30f;
         vec3 probeAt(0.0f), keptAt(0.0f);
@@ -1525,12 +1529,24 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         if (x1 > x0 && y1 > y0) {
             glassBox = {{int32_t(x0), int32_t(y0)}, {uint32_t(x1 - x0), uint32_t(y1 - y0)}};
             ensureGlass(glassQ, std::clamp(s.glassProbeSize, 32, 512));
-            if (!probeValid_ || probeDist < 0.6f * keptDist || length(keptAt - probeCenter_) > 0.5f) {
-                probeCenter_ = probeAt;
-                probeDraw_ = probeDraw;
-                probeValid_ = false;  // all six faces this frame
+            if (!probeValid_ || probeDist < 0.6f * keptDist) { probeDraw_ = probeDraw; keptAt = probeAt; }
+            // The first cube, or one that stands far off: all six faces at once and no blending. Else one face now and
+            // then, and the full cube takes over within some frames.
+            if (!probeValid_ || length(keptAt - probeCenter_[probeShown_]) > 3.0f) {
+                probeNext_ = 0;
+                probeFaces = 6;
+                probeFade_ = 0;
+                probeShown_ ^= 1;
+                probeCenter_[probeShown_] = keptAt;
             } else {
-                probeCenter_ = keptAt;  // glass in motion takes the cube along; its faces catch up one by one
+                if (probeNext_ == 6) {
+                    probeNext_ = 0;
+                    probeShown_ ^= 1;
+                    probeFade_ = kProbeFadeFrames;
+                }
+                if (probeFade_ > 0) --probeFade_;  // the old cube is still read
+                else if (probeTick_++ % uint32_t(std::max(1, s.glassProbeInterval)) == 0) probeFaces = 1;
+                if (probeNext_ == 0 && probeFaces > 0) probeCenter_[probeShown_ ^ 1] = keptAt;
             }
             // Thin panes are blended before the frame is copied; those nearer than all solid glass, after it.
             thinInFront.assign(scene_->draws.size(), 0);
@@ -1546,12 +1562,16 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
             glassQ = 0;  // nothing in view: thin panes only, blended
         }
     }
+    glassShown_ = glassQ > 0;
+    if (glassQ > 0) glassCleared_ = glassBox;
     if (!rtOn && glassQ == 0)
         for (const DrawItem& d : scene_->draws) glassOuterLeft = glassOuterLeft || d.kind == DrawKind::GlassOuter;
 
     FrameUBO u{};
     if (glassQ > 0) {
-        u.glassProbe = vec4(probeCenter_, 1.0f);
+        const vec3 drawn = probeCenter_[probeFaces == 6 ? probeShown_ : probeShown_ ^ 1];
+        u.glassProbe = vec4(probeCenter_[probeShown_], 1.0f);
+        u.probeOther = vec4(drawn, float(probeFade_) / float(kProbeFadeFrames));
         // Face axes of a Vulkan cube map: right and down of the picture, forward.
         const vec3 ax[6][3] = {{{0, 0, -1}, {0, -1, 0}, {1, 0, 0}}, {{0, 0, 1}, {0, -1, 0}, {-1, 0, 0}}, {{1, 0, 0}, {0, 0, 1}, {0, 1, 0}},
                                {{1, 0, 0}, {0, 0, -1}, {0, -1, 0}}, {{1, 0, 0}, {0, -1, 0}, {0, 0, 1}}, {{-1, 0, 0}, {0, -1, 0}, {0, 0, -1}}};
@@ -1561,13 +1581,14 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
             for (int r = 0; r < 3; ++r) {
                 const vec3& a = ax[f][r];
                 const int row = r == 2 ? 3 : r;  // clip w = distance along the forward axis
-                m.at(row, 0) = a.x; m.at(row, 1) = a.y; m.at(row, 2) = a.z; m.at(row, 3) = -dot(a, probeCenter_);
+                m.at(row, 0) = a.x; m.at(row, 1) = a.y; m.at(row, 2) = a.z; m.at(row, 3) = -dot(a, drawn);
             }
             m.at(2, 0) = m.at(2, 1) = m.at(2, 2) = 0.0f;
             m.at(2, 3) = 0.01f;  // near plane, reverse-Z infinite
         }
     }
     u.rtRect = vec4(float(rtX0), float(rtY0), float(rtX1 - rtX0), float(rtY1 - rtY0));
+    if (glassQ > 0) u.rtRect = vec4(float(glassBox.offset.x), float(glassBox.offset.y), float(glassBox.extent.width), float(glassBox.extent.height));
     u.rt = rtOn ? vec4(rtShadowOn ? 1.0f : 0.0f, float(std::clamp(s.rtDispersion, 0, 2)), float(std::clamp(s.rtMaxBounces, 1, 32)),
                        hasWaterBody ? float(scene_->draws.size()) : -1.0f)
                 : vec4(0.0f, 0.0f, 0.0f, -1.0f);
@@ -1943,7 +1964,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     }
     fullBarrier(cmd);
     // Solid glass draws of one kind of pass: `want` filters by draw index.
-    const VkDescriptorSet glassPrev[2] = {glassSets_[0][taaCur_ ^ 1], glassSets_[1][taaCur_ ^ 1]};
+    const VkDescriptorSet glassPrev[2] = {glassSets_[probeShown_][0][taaCur_ ^ 1], glassSets_[probeShown_][1][taaCur_ ^ 1]};
     auto drawGlass = [&](VkPipeline pipe, VkPipelineLayout layout, VkDescriptorSet set1, uint32_t flags, auto want) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
         VkDescriptorSet sets[2] = {gset, set1};
@@ -1989,18 +2010,17 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         fullBarrier(cmd);
         ts(kTsGlassFaces + 1);
 
-        // Cube of the surroundings: all faces when it is new, then one at a time.
-        const int every = std::max(1, s.glassProbeInterval);
-        const bool all = !probeValid_;
-        if (all || frameIndex_ % uint32_t(every) == 0) {
+        if (probeFaces > 0) {
             ts(kTsProbe);
-            const uint32_t size = probe_.width;
-            const int first = all ? 0 : int(probeTick_++ % 6u), count = all ? 6 : 1;
+            const int first = probeNext_, count = probeFaces;
+            const int cube = count == 6 ? probeShown_ : probeShown_ ^ 1;
+            probeNext_ = count == 6 ? 0 : first + 1;
+            const uint32_t size = probe_[cube].width;
             for (int f = first; f < first + count; ++f) {
                 VkClearValue pcv[2]{};
                 VkRenderPassBeginInfo pb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
                 pb.renderPass = probePass_;
-                pb.framebuffer = probeFb_[f];
+                pb.framebuffer = probeFb_[cube][f];
                 pb.renderArea = {{0, 0}, {size, size}};
                 pb.clearValueCount = 2;
                 pb.pClearValues = pcv;
@@ -2026,7 +2046,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
                 vkCmdDraw(cmd, 3, 1, 0, 0);
                 vkCmdEndRenderPass(cmd);
             }
-            buildMips(cmd, probe_, uint32_t(first), uint32_t(count));
+            buildMips(cmd, probe_[cube], uint32_t(first), uint32_t(count));
             probeValid_ = true;
             ts(kTsProbe + 1);
         }
@@ -2445,10 +2465,11 @@ void Renderer::ensureGlass(int quality, int probeSize) {
         vkDestroyShaderModule(dev, fs, nullptr);
     }
     const int layers = quality >= 2 ? 2 : 1;
-    const bool newTargets = glassLayers_ < layers, newProbe = !probe_.image || probe_.width != uint32_t(probeSize);
+    const bool newTargets = glassLayers_ < layers, newProbe = !probe_[0].image || probe_[0].width != uint32_t(probeSize);
     if (!newTargets && !newProbe) return;
     vkDeviceWaitIdle(dev);
-    const VkImageUsageFlags depthUse = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    const VkImageUsageFlags depthUse = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                       (depthCapture_ ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
     if (newTargets) {
         destroyGlassTargets();
         glassLayers_ = layers;
@@ -2476,49 +2497,74 @@ void Renderer::ensureGlass(int quality, int probeSize) {
         pd.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         pd.cube = true;
         while ((probeSize >> pd.mips) >= 2) ++pd.mips;
-        probe_ = ctx_->createImage(pd);
         probeDepth_ = ctx_->createImage(pd.width, pd.height, depthFormat_, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
-        for (uint32_t f = 0; f < 6; ++f) {
-            VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-            vci.image = probe_.image;
-            vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-            vci.format = hdrFormat_;
-            vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, f, 1};
-            D3_VK_CHECK(vkCreateImageView(dev, &vci, nullptr, &probeFaceView_[f]));
-            probeFb_[f] = makeFb(dev, probePass_, {probeFaceView_[f], probeDepth_.view}, pd.width, pd.height);
-        }
         VkCommandBuffer cmd = ctx_->beginOneShot();
-        imageBarrier(cmd, probe_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        for (int c = 0; c < 2; ++c) {
+            probe_[c] = ctx_->createImage(pd);
+            for (uint32_t f = 0; f < 6; ++f) {
+                VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+                vci.image = probe_[c].image;
+                vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                vci.format = hdrFormat_;
+                vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, f, 1};
+                D3_VK_CHECK(vkCreateImageView(dev, &vci, nullptr, &probeFaceView_[c][f]));
+                probeFb_[c][f] = makeFb(dev, probePass_, {probeFaceView_[c][f], probeDepth_.view}, pd.width, pd.height);
+            }
+            imageBarrier(cmd, probe_[c].image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
         ctx_->endOneShot(cmd);
+        probeNext_ = 0;
         probeValid_ = false;
     }
     writeGlassSets();
 }
 
+void Renderer::captureDepth(VkCommandBuffer cmd, VkBuffer dst) {
+    if (!depthCapture_) return;
+    const VkDeviceSize bytes = VkDeviceSize(renderW_) * renderH_ * 4;
+    vkCmdFillBuffer(cmd, dst, 0, bytes * 2, 0);
+    fullBarrier(cmd);
+    const Image* src[2] = {&depth_, glassShown_ ? &glassFrontD_ : nullptr};
+    for (int i = 0; i < 2; ++i) {
+        if (!src[i]) continue;
+        // The glass depth is only cleared inside the box that was drawn.
+        const VkRect2D r = i == 0 ? VkRect2D{{0, 0}, {renderW_, renderH_}} : glassCleared_;
+        VkBufferImageCopy c{};
+        c.bufferOffset = bytes * VkDeviceSize(i) + (VkDeviceSize(r.offset.y) * renderW_ + VkDeviceSize(r.offset.x)) * 4;
+        c.bufferRowLength = renderW_;
+        c.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+        c.imageOffset = {r.offset.x, r.offset.y, 0};
+        c.imageExtent = {r.extent.width, r.extent.height, 1};
+        imageBarrier(cmd, src[i]->image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        vkCmdCopyImageToBuffer(cmd, src[i]->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, 1, &c);
+        imageBarrier(cmd, src[i]->image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+    }
+}
+
 void Renderer::writeGlassSets() {
-    for (int l = 0; l < 2; ++l)
-        for (int k = 0; k < 2; ++k) {
-            // A layer that does not exist reads the scene depth in its place: valid, and never used.
-            const bool have = l < glassLayers_;
-            const VkDescriptorImageInfo info[6] = {
-                {nearestClamp_, depth_.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
-                {linearClamp_, have ? glassBackN_[l].view : ao_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-                {nearestClamp_, have ? glassBackD_[l].view : depth_.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
-                {nearestClamp_, glassFrontD_.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
-                {trilinearClamp_, probe_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-                {linearClamp_, taa_[k].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
-            const uint32_t bind[6] = {0, 1, 2, 3, 4, 6};
-            VkWriteDescriptorSet w[6]{};
-            for (int i = 0; i < 6; ++i) {
-                w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                w[i].dstSet = glassSets_[l][k];
-                w[i].dstBinding = bind[i];
-                w[i].descriptorCount = 1;
-                w[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                w[i].pImageInfo = &info[i];
-            }
-            vkUpdateDescriptorSets(ctx_->device, 6, w, 0, nullptr);
+    for (int n = 0; n < 8; ++n) {
+        const int c = n >> 2, l = (n >> 1) & 1, k = n & 1;
+        // A layer that does not exist reads the scene depth in its place: valid, and never used.
+        const bool have = l < glassLayers_;
+        const VkDescriptorImageInfo info[7] = {
+            {nearestClamp_, depth_.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
+            {linearClamp_, have ? glassBackN_[l].view : ao_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            {nearestClamp_, have ? glassBackD_[l].view : depth_.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
+            {nearestClamp_, glassFrontD_.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
+            {trilinearClamp_, probe_[c].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            {trilinearClamp_, probe_[c ^ 1].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            {linearClamp_, taa_[k].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+        VkWriteDescriptorSet w[7]{};
+        for (int i = 0; i < 7; ++i) {
+            w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w[i].dstSet = glassSets_[c][l][k];
+            w[i].dstBinding = uint32_t(i);
+            w[i].descriptorCount = 1;
+            w[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            w[i].pImageInfo = &info[i];
         }
+        vkUpdateDescriptorSets(ctx_->device, 7, w, 0, nullptr);
+    }
 }
 
 void Renderer::destroyGlassTargets() {
@@ -2537,13 +2583,15 @@ void Renderer::destroyGlassTargets() {
 
 void Renderer::destroyProbe() {
     VkDevice dev = ctx_->device;
-    for (int f = 0; f < 6; ++f) {
-        if (probeFb_[f]) vkDestroyFramebuffer(dev, probeFb_[f], nullptr);
-        if (probeFaceView_[f]) vkDestroyImageView(dev, probeFaceView_[f], nullptr);
-        probeFb_[f] = VK_NULL_HANDLE;
-        probeFaceView_[f] = VK_NULL_HANDLE;
+    for (int c = 0; c < 2; ++c) {
+        for (int f = 0; f < 6; ++f) {
+            if (probeFb_[c][f]) vkDestroyFramebuffer(dev, probeFb_[c][f], nullptr);
+            if (probeFaceView_[c][f]) vkDestroyImageView(dev, probeFaceView_[c][f], nullptr);
+            probeFb_[c][f] = VK_NULL_HANDLE;
+            probeFaceView_[c][f] = VK_NULL_HANDLE;
+        }
+        ctx_->destroyImage(probe_[c]);
     }
-    ctx_->destroyImage(probe_);
     ctx_->destroyImage(probeDepth_);
     probeValid_ = false;
 }

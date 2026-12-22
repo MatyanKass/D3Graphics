@@ -59,7 +59,9 @@ void main() {
     float d = textureLod(uDepth, vUv, 0.0).r;
     vec4 w = F.invViewProj * vec4(vUv * 2.0 - 1.0, d, 1.0);
     vec4 pc = F.prevViewProj * w;
-    vec2 puv = pc.xy / pc.w * 0.5 + 0.5;
+    // The pixel shows a point that belongs jitter pixels beside it. The history holds no jitter, so the way back is the
+    // motion of that point alone: without this the whole picture shakes with the jitter and blurs.
+    vec2 puv = pc.xy / pc.w * 0.5 + 0.5 + F.taa.xy * texel;
     bool valid = F.taa.w < 0.5 && all(greaterThanEqual(puv, vec2(0.0))) && all(lessThanEqual(puv, vec2(1.0)));
     if (!valid) { outColor = vec4(cur, 1.0); return; }
 

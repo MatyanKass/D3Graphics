@@ -128,7 +128,15 @@ public:
     const FrameStats& stats() const { return stats_; }
     // Reads back the exposure state written by the GPU in earlier frames (for the HUD).
     float lastEV100() const;
-    void resetHistory() { historyValid_ = false; }
+    // After a cut of the camera: nothing is taken over from the frames before.
+    void resetHistory() { historyValid_ = probeValid_ = false; }
+    // For measuring tools. Set before setOutputs(): depth pictures can then be copied out after record():
+    // 32-bit floats, reverse-Z (0 = none), renderWidth() * renderHeight(); first the opaque scene, then the nearest solid
+    // glass (0 everywhere when no glass was drawn).
+    void setDepthCapture(bool on) { depthCapture_ = on; }
+    void captureDepth(VkCommandBuffer cmd, VkBuffer dst);
+    uint32_t renderWidth() const { return renderW_; }
+    uint32_t renderHeight() const { return renderH_; }
     // Water surface heights for Scene::waters[0]: nx * nz depths above the bottom, m.
     void updateWater(const float* depth, size_t count);
     // Droplets in flight: count * (x, y, z, radius) in the water body's local space.
@@ -146,6 +154,8 @@ public:
     const char* rtUnavailableReason() const { return rtReason_.c_str(); }
 
 private:
+    bool depthCapture_ = false, glassShown_ = false;  // glassShown_: solid glass was drawn in the last frame
+    VkRect2D glassCleared_{};                         // the part of the glass pictures that holds this frame
     Context* ctx_ = nullptr;
     const Scene* scene_ = nullptr;
     VkFormat outFormat_ = VK_FORMAT_B8G8R8A8_UNORM;
@@ -259,14 +269,19 @@ private:
     VkRenderPass glassBackPass_ = VK_NULL_HANDLE, probePass_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout glassLayout_ = VK_NULL_HANDLE;
     VkPipelineLayout glassPipeLayout_ = VK_NULL_HANDLE;
-    VkDescriptorSet glassSets_[2][2] = {};  // [layer][previous colour]
+    VkDescriptorSet glassSets_[2][2][2] = {};  // [cube shown][layer][previous colour]
     VkPipeline glassFrontPipe_ = VK_NULL_HANDLE, glassBackPipe_ = VK_NULL_HANDLE, glassFarPipe_ = VK_NULL_HANDLE,
                glassRefractPipe_[4] = {}, probePipe_ = VK_NULL_HANDLE, probeSkyPipe_ = VK_NULL_HANDLE;
     VkSampler trilinearClamp_ = VK_NULL_HANDLE;
-    Image probe_, probeDepth_;
-    VkImageView probeFaceView_[6] = {};
-    VkFramebuffer probeFb_[6] = {};
-    vec3 probeCenter_{0, 0, 0};
+    // Two cubes: one is shown, the other is drawn face by face about a centre that stays put, then takes over by a blend.
+    // (Faces of one cube drawn at different places make every glass flash while one of them moves.)
+    Image probe_[2], probeDepth_;
+    VkImageView probeFaceView_[2][6] = {};
+    VkFramebuffer probeFb_[2][6] = {};
+    vec3 probeCenter_[2];
+    static constexpr int kProbeFadeFrames = 8;
+    int probeShown_ = 0, probeNext_ = 0;  // probeNext_: next face of the hidden cube, 6: it is full
+    int probeFade_ = 0;                   // frames until the old cube has left the picture
     bool probeValid_ = false;
     int probeDraw_ = -1;  // the glass it stands in
     uint32_t probeTick_ = 0;

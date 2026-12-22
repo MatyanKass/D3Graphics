@@ -64,6 +64,13 @@ struct Options {
     float fov = 0;          // --fov DEG (vertical)
     bool validation = false;
     int bench = 0;          // --bench N
+    // Pictures in motion, measured by tools/motion_diff.py. The first `still` frames settle, the rest move.
+    std::string seq;        // --seq DIR: write every frame after the first `still` ones
+    int still = 32;         // --still N
+    float fps = 30;         // --fps N
+    float pan[2] = {0, 0};  // --pan YAW,PITCH: degrees per frame
+    float track[3] = {0, 0, 0};  // --track X,Y,Z: metres per frame
+    std::string turn;       // --turn MATERIAL,YAW[,X,Y,Z]: draws whose material name holds MATERIAL turn (deg) and move (m) per frame
 };
 
 Options parse(int argc, char** argv) {
@@ -110,6 +117,12 @@ Options parse(int argc, char** argv) {
         else if (a == "--flux") o.flux = std::atoi(next());
         else if (a == "--flux-cells") o.fluxCells = std::atoi(next());
         else if (a == "--fov") o.fov = float(std::atof(next()));
+        else if (a == "--seq") o.seq = next();
+        else if (a == "--still") o.still = std::atoi(next());
+        else if (a == "--fps") o.fps = std::fmax(float(std::atof(next())), 1.0f);
+        else if (a == "--pan") std::sscanf(next(), "%f,%f", &o.pan[0], &o.pan[1]);
+        else if (a == "--track") std::sscanf(next(), "%f,%f,%f", &o.track[0], &o.track[1], &o.track[2]);
+        else if (a == "--turn") o.turn = next();
         else if (a == "--validation") o.validation = true;
         else if (a == "--bench") o.bench = std::clamp(std::atoi(next()), 0, 100000);  // warmup + N must not overflow
     }
@@ -163,6 +176,29 @@ const char* findFont() {
     return nullptr;
 }
 
+// The draws that --turn moves: about the middle of their bounds.
+struct Turning {
+    size_t draw;
+    mat4 start;
+    vec3 middle;
+};
+std::vector<Turning> findTurning(const Scene& sc, const std::string& name) {
+    std::vector<Turning> out;
+    for (size_t i = 0; i < sc.draws.size(); ++i) {
+        const DrawItem& d = sc.draws[i];
+        if (sc.materials[d.material].name.find(name) == std::string::npos) continue;
+        vec3 mn(1e30f), mx(-1e30f);
+        for (uint32_t k = 0; k < d.indexCount; ++k) {
+            const Vertex& v = sc.vertices[size_t(int64_t(sc.indices[d.firstIndex + k]) + d.vertexOffset)];
+            const vec3 p(v.px, v.py, v.pz);
+            mn = vec3(std::fmin(mn.x, p.x), std::fmin(mn.y, p.y), std::fmin(mn.z, p.z));
+            mx = vec3(std::fmax(mx.x, p.x), std::fmax(mx.y, p.y), std::fmax(mx.z, p.z));
+        }
+        out.push_back({i, d.model, transformPoint(d.model, (mn + mx) * 0.5f)});
+    }
+    return out;
+}
+
 int runHeadless(const Options& o) {
     Context ctx;
     ContextDesc cd;
@@ -182,6 +218,7 @@ int runHeadless(const Options& o) {
         return 2;
     }
     app.fluxCells = o.fluxCells;
+    app.renderer().setDepthCapture(!o.seq.empty());
     if (!app.init(ctx, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, o.uiScale, findFont(), 1)) return 1;
     app.setOutputs({target.view}, pw, ph, o.transform);  // first: it applies the preset, which the options then change
     if (o.preset >= 0) app.setPreset(o.preset);
@@ -201,6 +238,14 @@ int runHeadless(const Options& o) {
     VkCommandBuffer cmd;
     D3_VK_CHECK(vkAllocateCommandBuffers(ctx.device, &ai, &cmd));
     Buffer readback = ctx.createBuffer(VkDeviceSize(pw) * ph * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    char turnName[64] = "";
+    float turnBy[4] = {0, 0, 0, 0};
+    std::vector<Turning> turning;
+    if (!o.turn.empty() && std::sscanf(o.turn.c_str(), "%63[^,],%f,%f,%f,%f", turnName, &turnBy[0], &turnBy[1], &turnBy[2], &turnBy[3]) >= 2)
+        turning = findTurning(app.scene(), turnName);
+    if (!o.turn.empty()) logf("--turn: %zu draws", turning.size());
+    Buffer depthBack{};
+    if (!o.seq.empty()) depthBack = ctx.createBuffer(VkDeviceSize(app.renderer().renderWidth()) * app.renderer().renderHeight() * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
     // Model sheet: four views (front, front-left, back-right, top) of the studio model.
     const bool sheet = !o.model.empty() && !o.hasCam;
     const int views = sheet ? 4 : 1;
@@ -240,7 +285,17 @@ int runHeadless(const Options& o) {
             bool fl = f < o.tossAt + 6;
             app.setDeviceMotion(vec3(fl ? 3.0f : 0.0f, fl ? 2.0f : 0.0f, fl ? 14.0f : -9.81f), 0.0f);
         }
-        app.frame(cmd, uint32_t(f % Renderer::kFramesInFlight), 0, 1.0f / 30.0f);
+        const int moved = f - o.still + 1;
+        if (moved > 0) {
+            app.camera.yaw += o.pan[0] * kDegToRad;
+            app.camera.pitch += o.pan[1] * kDegToRad;
+            app.camera.pos = app.camera.pos + vec3(o.track[0], o.track[1], o.track[2]);
+            for (const Turning& t : turning)
+                app.scene().draws[t.draw].model = translate(t.middle + vec3(turnBy[1], turnBy[2], turnBy[3]) * float(moved)) *
+                                                  rotateY(turnBy[0] * kDegToRad * float(moved)) * translate(-t.middle) * t.start;
+        }
+        app.frame(cmd, uint32_t(f % Renderer::kFramesInFlight), 0, 1.0f / o.fps);
+        const bool keep = !o.seq.empty() && f >= o.still;
         if (o.bench > 0 && f >= warmup + Renderer::kFramesInFlight) {  // stats lag one slot cycle
             gpuMs.push_back(app.stats().gpuMs);
             rtMs.push_back(app.stats().rtMs);
@@ -248,7 +303,8 @@ int runHeadless(const Options& o) {
             shMs.push_back(app.stats().rtShadowMs);
             trMs.push_back(app.stats().rtTransMs);
         }
-        if (f == frames - 1) {  // last frame of this view
+        if (keep) app.renderer().captureDepth(cmd, depthBack.buffer);
+        if (keep || f == frames - 1) {  // last frame of this view
             fullBarrier(cmd);
             VkBufferImageCopy region{};
             region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -261,6 +317,22 @@ int runHeadless(const Options& o) {
         si.pCommandBuffers = &cmd;
         D3_VK_CHECK(vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE));
         vkQueueWaitIdle(ctx.queue);
+        if (keep) {  // colour (rgba8), depth of the scene and of the glass (float), and the camera as text
+            const std::string base = o.seq + "/" + std::to_string(f - o.still);
+            const uint32_t rw = app.renderer().renderWidth(), rh = app.renderer().renderHeight();
+            vmaInvalidateAllocation(ctx.allocator, readback.alloc, 0, VK_WHOLE_SIZE);
+            vmaInvalidateAllocation(ctx.allocator, depthBack.alloc, 0, VK_WHOLE_SIZE);
+            FILE* fc = std::fopen((base + ".rgba").c_str(), "wb");
+            FILE* fd = std::fopen((base + ".depth").c_str(), "wb");
+            FILE* ft = std::fopen((base + ".txt").c_str(), "w");
+            if (!fc || !fd || !ft) { std::fprintf(stderr, "cannot write %s.*\n", base.c_str()); return 1; }
+            std::fwrite(readback.mapped, 4, size_t(pw) * ph, fc);
+            std::fwrite(depthBack.mapped, 4, size_t(rw) * rh * 2, fd);
+            const mat4 vp = perspectiveRevZ(app.camera.fovY, float(rw) / float(rh), 0.03f) * lookDir(app.camera.pos, app.camera.forward(), app.camera.up);
+            std::fprintf(ft, "%u %u %u %u\n", pw, ph, rw, rh);
+            for (int r = 0; r < 4; ++r) std::fprintf(ft, "%.9g %.9g %.9g %.9g\n", vp.at(r, 0), vp.at(r, 1), vp.at(r, 2), vp.at(r, 3));
+            std::fclose(fc); std::fclose(fd); std::fclose(ft);
+        }
     }
     if (sheet) {
         vmaInvalidateAllocation(ctx.allocator, readback.alloc, 0, VK_WHOLE_SIZE);
@@ -293,6 +365,7 @@ int runHeadless(const Options& o) {
     logf("RT: available %s, last frame backend %s", app.rtAvailable() ? "yes" : "no", app.rtBackendName());
     if (!app.fluxInfo().empty()) logf("Flux: %s", app.fluxInfo().c_str());
     ctx.destroyBuffer(readback);
+    if (depthBack.buffer) ctx.destroyBuffer(depthBack);
     app.shutdown();
     ctx.destroyImage(target);
     ctx.shutdown();

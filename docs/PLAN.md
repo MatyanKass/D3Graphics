@@ -251,6 +251,21 @@ desktop. Temporal reconstruction everywhere.
    - Flux: faint blotches on large even walls and a small dark wedge in one room corner (cell size); no light from what is
      smaller than half a cell; behind sheer cloth the sky is too bright (see 7.1).
 
+   **In motion** (2026-12-22, 480 x 300, lavapipe, 60 frames per second, [picture](renders/motion.png): frame, change before, change
+   after, x 12). `tools/motion_diff.py` follows every pixel into the frame before; steps of 255. "Out of range": change that the
+   5 x 5 pixels around the old place do not explain.
+
+   | view | level | what | before | after |
+   |---|---|---|---|---|
+   | glass_lab, still | 1 / 3 | change of the opaque picture, mean | 1.88 / 1.31 | 0.27 / 0.18 |
+   | glass_lab, still | 1 / 3 | change in glass, mean | 3.14 / 2.72 | 0.91 / 0.62 |
+   | glass_lab, pan 0.12 degrees a frame | 1 | glass out of range, worst frame | 0.28 | 0.11 |
+   | glass_lab, a ball moves 0.24 m/s | 1 / 2 | the same | 0.96 / 0.24 | 0.11 / 0.08 |
+   | empty room with Flux: still, pan, walk 1.2 m/s | 2 | out of range, mean | - | 0.000 / 0.002 / 0.001 |
+
+   Causes found: TAA read its history beside the place by the jitter of the frame, so the whole picture shook and blurred (old fault,
+   not of the glass); one sample of a coarse mip pulsed in frosted glass; the cube moved with the glass while its faces were older.
+
    **Cost, counted from the source.** Reads per glass pixel, at most, without material textures and sun shadow:
 
    | | 1 phone | 2 high | 3 ultra |
@@ -552,3 +567,4 @@ Next steps for D3Graphics (in order):
 | 2026-11-26 | Reference video analysed. Owner answers: phone first, replicate the video, C++/Vulkan, Apache-2.0, EN default UI, graphics then physics. v0.1 renderer + showcase written and verified headless; sky model calibrated (multiple scattering added after tests showed single scattering 2-3x too dark). |
 | 2026-12-22 | Glass without rays: two layers (near glass over water over far glass), Snell and exact Fresnel at both faces, Beer-Lambert per material (`Material::absorption`), total reflection inside, colour fringes, frosted glass from the frame's mips, surroundings cube. Levels: Low/Medium 1, High 2, Ultra 3. Compared with the RT path: ball, prism, tumbler and tank agree in shape. The RT path drops the part reflected inside the glass (`T *= 1 - R` in `rt_core.glsl`), so its ball is darker than ours; it also ignores roughness. Undo: `--glass 0` or `glassQuality = 0`. |
 | 2026-12-22 | Indirect light from D3 Physics' Flux as an option (`D3_FLUX_DIR`): the renderer knows only `IndirectVolume`; `d3flux/` turns the scene into meshes and flat materials and is compiled with `d3` renamed, because both repositories define the same namespace, headers and targets. The volume replaces the uniform estimate, the window polygon and the one-bounce sun, never adds to them, and takes the binding of the latter (still 16 samplers). Upload: one level per frame through a buffer per frame slot, no waiting. `tests/test_flux.cpp` compares with an independent path tracer in a small room: rms error 10 % by day and 3 % by lamp with 64 cells, 13 % and 4 % with 32; the best uniform value would give 32 % and 14 %. Undo: build without the option, or `--flux 0`. |
+| 2026-12-22 | Motion measured (5.2): TAA no longer shakes with the jitter; two cubes of surroundings that blend over 8 frames in place of one whose faces lag; frosted glass takes 4 / 8 / 12 samples; pictures of the glass are read only inside the box drawn in this frame. New: `--seq --still --fps --pan --track --turn` in the headless showcase, `tools/motion_diff.py`. Undo: revert the commit; only the blend: `kProbeFadeFrames`. |
