@@ -2311,6 +2311,15 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
 // ---- Volume of indirect light -----------------------------------------------------------------
 
 void Renderer::setIndirectVolume(IndirectVolume* v) {
+    if (v) {
+        // A phone need not take more than 256 texels along an axis: such a volume is refused, the scene keeps its other light.
+        const IndirectVolume::Info info = v->info();
+        const int most = int(ctx_->props.limits.maxImageDimension3D);
+        if (3 * info.cells > most || info.cells * (info.levels + 1) > most) {
+            std::fprintf(stderr, "[d3] indirect light: %d cells and %d levels need more than the %d texels this device allows\n", info.cells, info.levels, most);
+            v = nullptr;
+        }
+    }
     if (v == volume_) return;
     vkDeviceWaitIdle(ctx_->device);
     destroyFluxTexture();
@@ -2353,7 +2362,7 @@ void Renderer::createFluxTexture(const IndirectVolume::Info& info) {
     ImageDesc d;
     d.width = uint32_t(3 * info.cells);
     d.height = uint32_t(2 * info.cells);
-    d.depth = uint32_t(info.cells * info.levels);
+    d.depth = uint32_t(info.cells * (info.levels + 1));
     d.format = VK_FORMAT_E5B9G9R9_UFLOAT_PACK32;
     d.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     fluxTex_ = ctx_->createImage(d);
@@ -2368,7 +2377,7 @@ void Renderer::uploadFlux(VkCommandBuffer cmd, uint32_t frameSlot) {
     if (!fluxTex_.image || info.cells != fluxShown_.cells || info.levels != fluxShown_.levels) createFluxTexture(info);
     const bool all = !fluxFilled_;
     const VkDeviceSize slices = VkDeviceSize(fluxTex_.width) * fluxTex_.height * uint32_t(info.cells) * 4;
-    VkBufferImageCopy copy[5]{};
+    VkBufferImageCopy copy[10]{};
     uint32_t n = 0;
     for (int i = 0; i < info.levels && (all || n == 0); ++i) {
         const int l = (fluxNext_ + i) % info.levels;
@@ -2381,6 +2390,15 @@ void Renderer::uploadFlux(VkCommandBuffer cmd, uint32_t frameSlot) {
         copy[n].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         copy[n].imageOffset = {0, 0, l * info.cells};
         copy[n].imageExtent = {fluxTex_.width, fluxTex_.height, uint32_t(info.cells)};
+        ++n;
+        // Which cells see each other: a block of the last slices.
+        const uint32_t cells = uint32_t(info.cells), bx = uint32_t(l % 3) * cells, by = uint32_t(l / 3) * cells;
+        copy[n].bufferOffset = slices * uint32_t(info.levels) + (VkDeviceSize(by) * fluxTex_.width + bx) * 4;
+        copy[n].bufferRowLength = fluxTex_.width;
+        copy[n].bufferImageHeight = fluxTex_.height;
+        copy[n].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy[n].imageOffset = {int32_t(bx), int32_t(by), info.levels * info.cells};
+        copy[n].imageExtent = {cells, cells, cells};
         ++n;
         if (!all) fluxNext_ = (l + 1) % info.levels;
     }

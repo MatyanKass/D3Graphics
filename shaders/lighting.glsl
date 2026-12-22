@@ -303,17 +303,18 @@ vec3 shade(Surface s, vec2 pixel, float ao) {
     // Light from surfaces and from the sky, both from the volume; beyond it the open air.
     {
         vec3 R = reflect(-s.V, s.N);
-        vec4 e = fluxIrradiance(s.P, s.N), er = fluxIrradiance(s.P, R);
+        vec3 lit, glossy;
+        float known = fluxLight(s.P, s.N, s.V, R, true, lit, glossy);
         vec3 far = inside ? F.indirect.rgb : ambientCube(s.N);
         vec3 farR = inside ? F.indirect.rgb / PI : skyLut(normalize(vec3(R.x, max(R.y, 0.01), R.z)));
-        vec3 E = mix(far, e.rgb, e.a);
+        vec3 E = mix(far, lit, known);
         // Outdoors a glossy surface keeps the sky's own picture: a cell knows only a cosine average.
-        vec3 envSpec = inside ? mix(farR, er.rgb / PI, er.a) : farR;
+        vec3 envSpec = inside ? mix(farR, glossy / PI, known) : farR;
 #ifdef D3_SSR
         vec4 rr = traceSSR(s.P, R, s.rough, pixel);
         envSpec = mix(envSpec, rr.rgb, rr.a);
 #endif
-        if (s.transmission > 0.0) { vec4 b = fluxIrradiance(s.P, -s.N); E += mix(far, b.rgb, b.a) * s.transmission; }
+        if (s.transmission > 0.0) { known = fluxLight(s.P, -s.N, -s.V, R, false, lit, glossy); E += mix(far, lit, known) * s.transmission; }
         col += (diffAlb / PI * E + specAmb * envSpec) * ao;
     }
 #else

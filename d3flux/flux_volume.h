@@ -13,7 +13,7 @@ struct FluxOptions {
     float cellSize = 0.125f; // m, the finest level; each further level is twice as coarse
     int levels = 3;
     int budget = 700;        // work per frame, about 2 us per unit on one 2 GHz core
-    int settleCycles = 8;    // finished at the first frame, so that nothing fades in; 0: none
+    int settleCycles = 16;   // finished at the first frame, so that nothing fades in and walls are even; 0: none
     int threads = 1;
 };
 struct FluxVolumeStats {

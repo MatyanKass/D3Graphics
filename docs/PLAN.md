@@ -250,8 +250,11 @@ desktop. Temporal reconstruction everywhere.
      and streaks stay where rays leave the picture and meet the table at a flat angle in the cube.
    - Edges of thick blocks are soft (filtered normals); glass seen through frosted glass is not blurred by its own distance.
    - Three pieces of glass in a row: the farthest is missing. No caustics, no coloured shadows.
-   - Flux: faint blotches on large even walls and a small dark wedge in one room corner (cell size); no light from what is
-     smaller than half a cell; behind sheer cloth the sky is too bright (see 7.1).
+   - Flux ([before left, after right](renders/flux-second.png), 32 cells above, 64 below): the dark wedge in the corner and the
+     light through walls are gone in any room. Faint blotches stay at 64 cells: variation of cell size on the left wall
+     0.99 -> 0.82 steps of 255 in the first frame, 0.70 after 600 frames; 0.17 -> 0.10 at 32 cells; no gain on the floor. They
+     are in Flux's values (more cycles lower them), not in the lookup. No light from what is smaller than half a cell; behind
+     sheer cloth the sky is too bright (see 7.1).
 
    **In motion** (2026-12-22, 480 x 300, lavapipe, 60 frames per second, [picture](renders/motion.png): frame, change before, change
    after, x 12). `tools/motion_diff.py` follows every pixel into the frame before; steps of 255. "Out of range": change that the
@@ -408,14 +411,34 @@ not identical. Determinism with identical settings is guaranteed (D6).
 
 ### 7.1 Flux in the renderer: what it lacks (2026-12-22)
 
-- Clear meshes (cloth, single panes) do not weaken the light of the sky, only of the sun; clear solids do both. The window is
-  therefore a 5 mm box here.
-- `shaders/flux_sample.glsl` uses loose uniforms (GLSL ES 3.00), which Vulkan does not accept; ours is `shaders/flux.glsl`.
-- The texture cannot tell a cell behind a wall from one before it, so hardware filtering leaks at room corners. We keep samples
-  a cell away from the walls of the known room box; other walls and furniture are not protected.
-- Openings are rounded to whole cells: +-7 % light in the test room, by where the grid falls.
-- 255 materials, one flat colour each; the sky has three colours, so the glow around the sun is spread evenly.
-- The same names as in this repository (namespace, headers, targets). Works through renaming, a namespace of its own would be better.
+The lookup (`shaders/flux.glsl`): the first cell whose centre lies in front of the surface, moved to the other side of a corner's
+wall if that stands between, then hardware filtering only towards neighbours that no surface cuts off. `tests/test_flux.cpp`
+mirrors it. rms error against a path tracer, old -> new:
+
+| | 64 cells, day / lamp | 32 cells, day / lamp |
+|---|---|---|
+| open places | 10.1 -> 11.7 % / 2.9 -> 2.0 % | 12.8 -> 10.4 % / 3.8 -> 2.9 % |
+| 3 cm from a corner | 38.6 -> 22.1 % / 24.4 -> 5.2 % | 32.1 -> 7.6 % / 34.9 -> 9.9 % |
+| dark room behind a 2 cm wall, share of the lit side | 17 -> 10 % | 50 -> 0 % |
+
+Wanted in D3 Physics, exactly:
+
+1. `Flux::fillTexture`: one more block of `cells` slices per texture that says, per cell and axis, how far the nearest surface is
+   towards both neighbours (`Field::open` and `Field::cut`; our packing: `indirect_volume.h`). We read them through the private
+   header `flux_impl.h`, which breaks with any change inside.
+2. A leak in the solver: 2 cm wall at x = 3 in a closed room 6 x 2.5 x 3 m, cells of 0.125 m, lamp on one side. The cells behind
+   it, next to the floor, hold up to 12 lx where the lit side has 47; at half height 0.2-1.4 lx. With 0.25 m cells: 0. Running the wall
+   into the floor changes nothing. Cause not found [OPEN]. `d3_flux_tests` prints it as KNOWN.
+3. Clear meshes (cloth, single panes) must weaken the light of the sky in the sweeps as they do the sun's; a mesh of one skin
+   weakens by half of its thickness. The window is therefore a 5 mm box here.
+4. `shaders/flux_sample.glsl` for Vulkan: `layout(set, binding)`, a uniform block in place of loose uniforms, `textureLod`. Its
+   advice to read one cell off the surface hits the estimate from the lattice of every fourth cell: read the first cell in front.
+5. Values of the first layer: more or better spread directions per cycle, so that even walls have no blotches after `settle(8)`.
+   Here `settleCycles` is 16 at the start (twice the time), 48 at rest, `movingAverage` 16.
+6. `setSun`: a sun that creeps every frame keeps the solver awake and its average short. We tell it only steps of 0.1 degree.
+7. A namespace and target names of its own: both repositories use `d3`, `d3/core`; we compile Flux with `d3` renamed.
+8. Openings are rounded to whole cells: +-7 % light in the test room, by where the grid falls.
+9. 255 materials, one flat colour each; the sky has three colours, so the glow around the sun is spread evenly.
 
 ---
 
@@ -571,3 +594,4 @@ Next steps for D3Graphics (in order):
 | 2026-12-22 | Indirect light from D3 Physics' Flux as an option (`D3_FLUX_DIR`): the renderer knows only `IndirectVolume`; `d3flux/` turns the scene into meshes and flat materials and is compiled with `d3` renamed, because both repositories define the same namespace, headers and targets. The volume replaces the uniform estimate, the window polygon and the one-bounce sun, never adds to them, and takes the binding of the latter (still 16 samplers). Upload: one level per frame through a buffer per frame slot, no waiting. `tests/test_flux.cpp` compares with an independent path tracer in a small room: rms error 10 % by day and 3 % by lamp with 64 cells, 13 % and 4 % with 32; the best uniform value would give 32 % and 14 %. Undo: build without the option, or `--flux 0`. |
 | 2026-12-22 | Motion measured (5.2): TAA no longer shakes with the jitter; two cubes of surroundings that blend over 8 frames in place of one whose faces lag; frosted glass takes 4 / 8 / 12 samples; pictures of the glass are read only inside the box drawn in this frame. New: `--seq --still --fps --pan --track --turn` in the headless showcase, `tools/motion_diff.py`. Undo: revert the commit; only the blend: `kProbeFadeFrames`. |
 | 2026-12-22 | Second look at the glass (5.2). Tank: the way through the water starts at the wall where the ray enters (it began at the point where the unbent eye ray met the bottom) and is solved in the nearest layer, so all levels have it. Dark and bright lines: the march in the cube took thin things (the cut rim of the tank) for what lay behind them; a jump in depth is now an edge to pass. The frame is not read where glass is drawn over it. Phone level: 2 exit steps and a finer march, no dark patches on the ball. Undo: revert the commit. |
+| 2026-12-22 | Flux lookup (5.2, 7.1): knows the walls between cells, for any room; the clamp to the known box is gone. The texture has one more block of `cells` slices; a volume that exceeds the device's 3D limit is refused with a message. 16 cycles at the start in place of 8: settling takes about twice as long. New tests: corners, dark room behind a thin wall. Undo: revert the commit; only the start: `FluxOptions::settleCycles`. |
