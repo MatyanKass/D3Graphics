@@ -130,6 +130,11 @@ public:
     float lastEV100() const;
     // After a cut of the camera: nothing is taken over from the frames before.
     void resetHistory() { historyValid_ = probeValid_ = false; }
+    // Scene::draws may change between frames without a call: moved (`model`), removed, or added from geometry and materials
+    // that the renderer already has. With ray tracing on, the frames after that are drawn without it until this call.
+    // Call it after a change of vertices, indices or materials: the next record() waits for the GPU, uploads them whole and
+    // rebuilds what depends on them, so expect a hitch. Textures, piles and water bodies are only read by init().
+    void sceneChanged() { sceneDirty_ = true; }
     // For measuring tools. Set before setOutputs(): depth pictures can then be copied out after record():
     // 32-bit floats, reverse-Z (0 = none), renderWidth() * renderHeight(); first the opaque scene, then the nearest solid
     // glass (0 everywhere when no glass was drawn).
@@ -154,6 +159,7 @@ public:
     const char* rtUnavailableReason() const { return rtReason_.c_str(); }
 
 private:
+    bool sceneDirty_ = false;
     bool depthCapture_ = false, glassShown_ = false;  // glassShown_: solid glass was drawn in the last frame
     VkRect2D glassCleared_{};                         // the part of the glass pictures that holds this frame
     Context* ctx_ = nullptr;
@@ -259,9 +265,16 @@ private:
     struct GlassDraw {               // one per Scene::draws, made on first use
         vec3 mn{1, 1, 1}, mx{-1, -1, -1};  // local bounds (empty: opaque or invalid)
         bool solid = false, thin = false;
+        DrawItem of;                 // what it was made from; `model` is not looked at
+        bool known = false;
     };
     std::vector<GlassDraw> glassDraws_;
-    size_t glassDrawsFor_ = size_t(-1);  // Scene::draws.size() they were made for
+    static bool sameThing(const DrawItem& a, const DrawItem& b) {
+        return a.firstIndex == b.firstIndex && a.indexCount == b.indexCount && a.vertexOffset == b.vertexOffset && a.material == b.material && a.kind == b.kind;
+    }
+    std::vector<DrawItem> rtDraws_;  // the draws that the ray tracing structures were made for
+    void uploadScene();              // vertices, indices, materials
+    void rebuildScene();             // see sceneChanged()
     bool glassRough_ = false;            // some glass is frosted: the scene copy needs mips
     int glassLayers_ = 0;                // render targets made for so many layers
     Image glassFrontD_, glassBackN_[2], glassBackD_[2];

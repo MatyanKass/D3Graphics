@@ -246,7 +246,8 @@ desktop. Temporal reconstruction everywhere.
      are there; at levels 2 and 3 the window behind the viewer, reflected once inside, lies over them. RT drops that light. It
      fills most of a ball rightly: once reflected, the ray turns by 2 i - 4 r = -0.63 i for n = 1.52, a third of the front reflection.
    - Tank: even as in RT now ([before and after](renders/glass-second.png): phone before, after, ultra before, after, RT). Its
-     inner edges and the colours of the far corner are missing under water, the surface seen from the side is paler than in RT,
+     water is bluer than in RT, a pale patch at its left end (table view) is larger, its inner edges and the colours of the far corner
+     are missing under water, the surface seen from the side is paler than in RT,
      and streaks stay where rays leave the picture and meet the table at a flat angle in the cube.
    - Edges of thick blocks are soft (filtered normals); glass seen through frosted glass is not blurred by its own distance.
    - Three pieces of glass in a row: the farthest is missing. No caustics, no coloured shadows.
@@ -327,6 +328,12 @@ desktop. Temporal reconstruction everywhere.
    for the picture at two or one operation per lane and clock; glass 5100 in the whole shader, how many a pixel runs was not counted,
    so 4 ms is met by the count of reads only. Low (scale 0.5) takes 0.6 of all this. Not done: a copy at half resolution (about
    -0.7 ms, but everything behind clear glass gets soft) and Flux at half resolution (saves little: the way back up costs 4 reads itself).
+   **Changes at run time.** Draws may be moved, removed or added from geometry the renderer has, without a call; new vertices, indices or
+   materials need `Renderer::sceneChanged()`, which waits for the GPU and uploads the scene whole (a hitch: for loading, not for every
+   frame). Ray tracing steps aside until that call. `tests/test_runtime.cpp` (ctest `runtime`, under validation, lavapipe) adds clear
+   and frosted glass, swaps and removes, moves glass past the eye, resizes from 160 x 20 to 1 x 1, and compares each picture at rest with
+   a renderer started on that scene: at most 0.8 steps of 255, mean over the picture; it takes about 11 minutes on this shared machine. The cube of the surroundings keeps the exposure it
+   was drawn with: after a sudden change of light, glass follows within about 20 frames.
 4. **Shadows through glass**: shadow lookups multiply by transmittance (colored, Beer–Lambert).
    Patterned / frosted glass also widens the penumbra by the spread angle of item 3 — this gives
    the owner's "diffuse shadow with faint bright/dark variation".
@@ -624,3 +631,4 @@ Next steps for D3Graphics (in order):
 | 2026-12-22 | Second look at the glass (5.2). Tank: the way through the water starts at the wall where the ray enters (it began at the point where the unbent eye ray met the bottom) and is solved in the nearest layer, so all levels have it. Dark and bright lines: the march in the cube took thin things (the cut rim of the tank) for what lay behind them; a jump in depth is now an edge to pass. The frame is not read where glass is drawn over it. Phone level: 2 exit steps and a finer march, no dark patches on the ball. Undo: revert the commit. |
 | 2026-12-22 | Flux lookup (5.2, 7.1): knows the walls between cells, for any room; the clamp to the known box is gone. The texture has one more block of `cells` slices; a volume that exceeds the device's 3D limit is refused with a message. 16 cycles at the start in place of 8: settling takes about twice as long. New tests: corners, dark room behind a thin wall. Undo: revert the commit; only the start: `FluxOptions::settleCycles`. |
 | 2026-12-22 | Phone cost of glass and Flux cut by about 40 % by count (5.2). Undo: `fluxInfo.w = 1` brings the gloss reads back, `probeQuick` out of `glass_refract.frag` the exact reflections. The lookup starts 0.1 cell towards the eye (0.05 left single bright dots in a corner: walls are stored in twentieths of a cell). |
+| 2026-12-22 | Scenes that change at run time (5.2): draws are known by content, not by place; `Renderer::sceneChanged()` for new geometry and materials. Before, the GPU read past the end of the index buffer, a swap of two draws kept the old glass, the first frosted glass had no blur, and Flux kept the light of a removed thing. Textures, piles and water stay as at the start [OPEN]. Undo: revert the commit. |

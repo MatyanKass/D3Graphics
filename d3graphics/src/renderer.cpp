@@ -497,11 +497,10 @@ bool Renderer::init(Context& ctx, const Scene& scene, VkFormat outputFormat, VkI
     return true;
 }
 
-void Renderer::createStaticResources() {
-    VkDevice dev = ctx_->device;
+void Renderer::uploadScene() {
     const Scene& sc = *scene_;
     // Geometry
-    VkDeviceSize vb = sc.vertices.size() * sizeof(Vertex), ib = sc.indices.size() * sizeof(uint32_t);
+    const VkDeviceSize vb = sc.vertices.size() * sizeof(Vertex), ib = sc.indices.size() * sizeof(uint32_t);
     // With ray tracing the same buffers are BLAS build inputs and storage buffers for the
     // RT shaders (vertex fetch at hits).
     const VkBufferUsageFlags rtGeom = ctx_->rt.any() ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
@@ -518,6 +517,25 @@ void Renderer::createStaticResources() {
         MaterialGPU g = sc.materials[i].gpu();
         std::memcpy(static_cast<char*>(materials_.mapped) + i * sizeof(MaterialGPU), &g, sizeof g);
     }
+}
+
+void Renderer::rebuildScene() {
+    vkDeviceWaitIdle(ctx_->device);
+    sceneDirty_ = false;
+    destroySizeDependent();
+    destroyRt();
+    for (Buffer* b : {&vbo_, &ibo_, &materials_}) ctx_->destroyBuffer(*b);
+    uploadScene();
+    writeGlobalSets();
+    createRt();
+    for (GlassDraw& g : glassDraws_) g.known = false;
+    createSizeDependent();
+}
+
+void Renderer::createStaticResources() {
+    VkDevice dev = ctx_->device;
+    const Scene& sc = *scene_;
+    uploadScene();
     for (auto& u : ubo_) u = ctx_->createBuffer(sizeof(FrameUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
     for (auto& pb : pileBuf_) pb = ctx_->createBuffer(sizeof(PileGPU) * kMaxPiles, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
     {
@@ -1341,6 +1359,14 @@ float Renderer::lastEV100() const { return stats_.ev100; }
 void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIndex, const Camera& cam,
                       const RenderSettings& s, float dt, const std::function<void(VkCommandBuffer)>& ui) {
     const RoomInfo& room = scene_->room;
+    // Before anything is recorded: these wait for the GPU and make new targets.
+    if (sceneDirty_) rebuildScene();
+    classifyGlass();
+    if (glassRough_ && sceneColor_.mips == 1 && std::max(renderW_, renderH_) > 1) {  // the first frosted glass
+        vkDeviceWaitIdle(ctx_->device);
+        destroySizeDependent();
+        createSizeDependent();
+    }
     if (s.shadowResolution != shadowRes_) {
         vkDeviceWaitIdle(ctx_->device);
         createShadowMap(s.shadowResolution);
@@ -1433,14 +1459,15 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
 
     // Ray tracing this frame? Otherwise everything below is the plain raster frame.
     int rtBackend = chooseRtBackend(s);
-    // The RT draw table / instance buffers / drawBlas_ were sized for the draws at init: if
-    // the scene grew since, raster this frame rather than write past them.
-    if (rtBackend != 0 && (scene_->draws.size() + 1 > rtDrawCapacity_ || scene_->draws.size() > drawBlas_.size())) {
-        if (!rtCapacityLogged_)
-            logf("RT: scene has %zu draws, RT buffers were made for %u; rendering raster (re-init the renderer to use RT)",
-                 scene_->draws.size(), rtDrawCapacity_ ? rtDrawCapacity_ - 1 : 0u);
-        rtCapacityLogged_ = true;
-        rtBackend = 0;
+    // The structures belong to the draws they were made for (moving is fine): after a change, raster until sceneChanged().
+    if (rtBackend != 0) {
+        bool same = rtDraws_.size() == scene_->draws.size();
+        for (size_t i = 0; same && i < rtDraws_.size(); ++i) same = sameThing(rtDraws_[i], scene_->draws[i]);
+        if (!same) {
+            if (!rtCapacityLogged_) logf("RT: the draws of the scene changed; rendering raster until Renderer::sceneChanged() is called");
+            rtCapacityLogged_ = true;
+            rtBackend = 0;
+        }
     }
     const bool rtOn = rtBackend != 0;
     const bool rtShadowOn = rtOn && s.rtShadows && sunDir.y > -0.02f;
@@ -1484,7 +1511,6 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     const bool rtTransOn = rtOn && rtX1 > rtX0 && rtY1 > rtY0;
 
     // Solid glass without ray tracing: its screen box, how it is drawn, and the cube of its surroundings.
-    if (glassDrawsFor_ != scene_->draws.size()) classifyGlass();
     int glassQ = rtOn ? 0 : std::clamp(s.glassQuality, 0, 3);
     VkRect2D glassBox{{0, 0}, {0, 0}};
     bool glassOuterLeft = false;  // flat blended outer shells, whatever the water
@@ -2414,11 +2440,17 @@ void Renderer::uploadFlux(VkCommandBuffer cmd, uint32_t frameSlot) {
 
 void Renderer::classifyGlass() {
     const Scene& sc = *scene_;
-    const size_t before = glassDrawsFor_ == size_t(-1) ? 0 : std::min(glassDrawsFor_, glassDraws_.size());
+    // The glass that the cube stands in is gone or has another place in the list: the nearest one takes over.
+    if (probeDraw_ >= 0 && (size_t(probeDraw_) >= sc.draws.size() || size_t(probeDraw_) >= glassDraws_.size() ||
+                            !sameThing(glassDraws_[size_t(probeDraw_)].of, sc.draws[size_t(probeDraw_)])))
+        probeDraw_ = -1;
     glassDraws_.resize(sc.draws.size());
-    for (size_t i = sc.draws.size() < before ? 0 : before; i < sc.draws.size(); ++i) {
+    for (size_t i = 0; i < sc.draws.size(); ++i) {
         const DrawItem& d = sc.draws[i];
+        if (glassDraws_[i].known && sameThing(glassDraws_[i].of, d)) continue;
         GlassDraw g;
+        g.of = d;
+        g.known = true;
         if (d.material < sc.materials.size() && size_t(d.firstIndex) + d.indexCount <= sc.indices.size()) {
             for (uint32_t k = 0; k < d.indexCount; ++k) {
                 const Vertex& v = sc.vertices[size_t(int64_t(sc.indices[d.firstIndex + k]) + d.vertexOffset)];
@@ -2434,7 +2466,6 @@ void Renderer::classifyGlass() {
         }
         glassDraws_[i] = g;
     }
-    glassDrawsFor_ = sc.draws.size();
 }
 
 void Renderer::createGlassPipelines() {
@@ -2749,6 +2780,8 @@ bool Renderer::createRtResources(std::string& why) {
     std::vector<In> ins;
     std::map<std::tuple<uint32_t, uint32_t, int32_t>, int> seen;
     drawBlas_.assign(sc.draws.size(), -1);
+    rtDraws_ = sc.draws;
+    rtCapacityLogged_ = false;
     uint32_t instances = 0;
     for (size_t i = 0; i < sc.draws.size(); ++i) {
         const DrawItem& d = sc.draws[i];

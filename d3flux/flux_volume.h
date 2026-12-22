@@ -25,7 +25,8 @@ class FluxVolume : public IndirectVolume {
 public:
     virtual FluxVolumeStats stats() const = 0;
 };
-// `scene` must outlive the volume. A draw whose model matrix changes is taken over at the next update.
+// `scene` must outlive the volume. Draws that are moved, added or removed, and materials that are added, are taken over at the
+// next update; a change inside a material that was there before is not.
 std::unique_ptr<FluxVolume> makeFluxVolume(const Scene& scene, const FluxOptions& options);
 
 }  // namespace d3::gfx

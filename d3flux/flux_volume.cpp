@@ -70,16 +70,21 @@ public:
     FluxVolumeStats stats() const override { FluxVolumeStats s = stats_; s.bytes = bridge_.bytes(); return s; }
 
 private:
-    struct Entry { mat4 model; int mesh = -1; };
+    struct Entry { DrawItem of; int mesh = -1; };
     const Scene& scene_;
     FluxOptions opt_;
     fluxbridge::Bridge bridge_;
     std::vector<int> row_;        // scene material -> Flux surface
+    std::vector<fluxbridge::Surface> rows_;  // what Flux was told
     std::vector<Entry> entries_;  // per draw
+    static bool same(const fluxbridge::Surface& a, const fluxbridge::Surface& b) {
+        return std::memcmp(a.albedo, b.albedo, sizeof a.albedo) == 0 && std::memcmp(a.exitance, b.exitance, sizeof a.exitance) == 0 && a.through == b.through && a.solid == b.solid;
+    }
     bool first_ = true, pane_ = false;
     FluxVolumeStats stats_;
 
     void materials() {
+        row_.clear();
         std::vector<Mean> tex;
         for (const Texture& t : scene_.textures) tex.push_back(meanOf(t));
         std::vector<fluxbridge::Surface> rows(2);  // 0: Flux's default, 1: the window opening
@@ -112,10 +117,14 @@ private:
         rows[1] = {};
         rows[1].solid = true;
         rows[1].through = 0.80f;  // Renderer: diffuse transmittance of the window
-        for (size_t r = 1; r < rows.size(); ++r) bridge_.setSurface(int(r), rows[r]);
+        // Only what differs: a material that is told again, even the same, makes Flux start its averages anew.
+        for (size_t r = 1; r < rows.size(); ++r)
+            if (r >= rows_.size() || !same(rows[r], rows_[r])) bridge_.setSurface(int(r), rows[r]);
+        rows_ = rows;
         stats_.materials = int(rows.size()) - 1;
     }
     void sync() {
+        if (row_.size() != scene_.materials.size()) materials();
         if (!pane_) {  // the renderer takes the opening as glazed, whatever stands in it
             pane_ = true;
             const vec3 a = scene_.room.windowMin, b = scene_.room.windowMax;
@@ -128,10 +137,11 @@ private:
         for (size_t i = 0; i < scene_.draws.size(); ++i) {
             const DrawItem& d = scene_.draws[i];
             Entry& e = entries_[i];
-            if (i < old && std::memcmp(&e.model, &d.model, sizeof(mat4)) == 0) continue;
+            if (i < old && std::memcmp(&e.of.model, &d.model, sizeof(mat4)) == 0 && e.of.firstIndex == d.firstIndex && e.of.indexCount == d.indexCount &&
+                e.of.vertexOffset == d.vertexOffset && e.of.material == d.material && e.of.kind == d.kind) continue;
             if (e.mesh >= 0) bridge_.removeMesh(e.mesh);
             e.mesh = -1;
-            e.model = d.model;
+            e.of = d;
             // Glass and water are left out: they are clear and small. So is what is far smaller than a cell.
             if (d.kind != DrawKind::Opaque || d.indexCount < 3 || d.material >= row_.size() || size_t(d.firstIndex) + d.indexCount > scene_.indices.size()) continue;
             if (d.material == scene_.room.lampMaterial) continue;  // would stand in its own light
