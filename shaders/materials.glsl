@@ -8,7 +8,8 @@ struct Material {
     vec4 emission;      // rgb cd/m2, w unused
     vec4 tint;          // rgb secondary color for patterns, w variation amount
     vec4 tex;           // x albedo layer (-1 none), y normal layer (-1 none), z,w UV scale
-    vec4 extra;         // x diffuse transmission
+    vec4 extra;         // x diffuse transmission, y IOR, z Abbe number, w flags (bit 0 thin sheet)
+    vec4 glass;         // rgb absorption of the solid (1/m), w unused
 };
 
 layout(std430, set = 0, binding = 3) readonly buffer Materials { Material mats[]; };

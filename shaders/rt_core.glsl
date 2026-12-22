@@ -18,6 +18,7 @@
 #include "lighting.glsl"
 #include "materials.glsl"
 #include "water.glsl"
+#include "glass_optics.glsl"
 #undef texture
 #undef dFdx
 #undef dFdy
@@ -114,66 +115,6 @@ vec3 rtSky(vec3 d) {
 
 // Where a path runs out of interfaces: what the surroundings send on average.
 vec3 rtEnv(vec3 P, vec3 d) { return insideRoom(P) ? F.indirect.rgb / PI : rtSky(d); }
-
-// ---- Dielectrics -------------------------------------------------------------------
-// Exact unpolarised Fresnel reflectance; eta = n1 / n2. Returns 1 on total internal reflection.
-float rtFresnel(float cosI, float eta, out float cosT) {
-    float sinT2 = eta * eta * (1.0 - cosI * cosI);
-    if (sinT2 >= 1.0) { cosT = 0.0; return 1.0; }
-    cosT = sqrt(1.0 - sinT2);
-    float rs = (eta * cosI - cosT) / (eta * cosI + cosT);
-    float rp = (cosI - eta * cosT) / (cosI + eta * cosT);
-    return 0.5 * (rs * rs + rp * rp);
-}
-
-// (n_d, Abbe V_d). MaterialGPU::extra: y = IOR (0 -> 1.52), z = Abbe (0 = no dispersion),
-// w = flags (bit 0 thin sheet).
-vec2 materialIor(uint id) {
-    vec4 e = mats[id].extra;
-    return vec2(e.y > 0.0 ? e.y : 1.52, max(e.z, 0.0));
-}
-bool materialThin(uint id) { return (uint(mats[id].extra.w + 0.5) & 1u) != 0u; }
-const vec2 kWaterIor = vec2(1.333, 55.7);
-const vec2 kAirIor = vec2(1.0, 0.0);
-const vec3 kGlassAbsorb = vec3(9.0, 4.0, 7.0);  // 1/m: soda-lime, slightly green
-const float kThinGlassThickness = 0.004;         // m
-
-// Refractive index for colour channel ch (0 R 650 nm, 1 G 550 nm, 2 B 450 nm) from a
-// Cauchy fit n = A + B / lambda^2 through n_d (587.6 nm) and V_d = (n_d - 1) / (n_F - n_C).
-// ch < 0 or V = 0: n_d.
-float iorAt(vec2 ndV, int ch) {
-    if (ch < 0 || ndV.y <= 0.0) return ndV.x;
-    const float lF = 0.4861, lC = 0.6563, ld = 0.5876;
-    float B = (ndV.x - 1.0) / ndV.y / (1.0 / (lF * lF) - 1.0 / (lC * lC));
-    float A = ndV.x - B / (ld * ld);
-    float l = ch == 0 ? 0.65 : (ch == 1 ? 0.55 : 0.45);
-    return A + B / (l * l);
-}
-
-// Cauchy slope dn/ds, s = 1 / lambda^2 (um^-2): n(s) = A + B s. 0 without dispersion.
-float iorSlope(vec2 ndV) {
-    if (ndV.y <= 0.0) return 0.0;
-    const float lF = 0.4861, lC = 0.6563;
-    return (ndV.x - 1.0) / ndV.y / (1.0 / (lF * lF) - 1.0 / (lC * lC));
-}
-// s of the R and B samples relative to G (650 / 450 nm against 550 nm).
-const float kDsR = 1.0 / (0.65 * 0.65) - 1.0 / (0.55 * 0.55);
-const float kDsB = 1.0 / (0.45 * 0.45) - 1.0 / (0.55 * 0.55);
-
-// Is P inside the water body (local box under the height field)?
-bool rtInsideWater(vec3 P) {
-    if (F.rt.w < 0.0) return false;
-    mat4 M = Wt.toWorld;
-    vec3 l = transpose(mat3(M)) * (P - M[3].xyz);  // placement is rigid
-    vec2 hs = Wt.size.xy * 0.5;
-    if (abs(l.x) > hs.x + 1e-4 || abs(l.z) > hs.y + 1e-4 || l.y < -1e-4) return false;
-    vec2 n = Wt.size.zw;
-    vec2 g = clamp((l.xz / Wt.size.xy + 0.5) * (n - 1.0), vec2(0.0), n - 1.0);
-    ivec2 c = ivec2(floor(g));
-    vec2 f = g - vec2(c);
-    float h = mix(mix(waterH(c), waterH(c + ivec2(1, 0)), f.x), mix(waterH(c + ivec2(0, 1)), waterH(c + ivec2(1, 1)), f.x), f.y);
-    return l.y < h;
-}
 
 // ---- Hit decoding -------------------------------------------------------------------------
 struct HitInfo {
@@ -375,7 +316,7 @@ const int RT_END_ENV = 0, RT_END_SKY = 1, RT_END_OPAQUE = 2;
 void rtPath(vec3 o, vec3 d, Hit first, int ch, bool wantRefl, bool diff, ivec2 px, inout PathOut po) {
     vec3 T = vec3(1.0);
     vec3 dO = vec3(0.0), dD = vec3(0.0);
-    bool inWater = rtInsideWater(o);
+    bool inWater = insideWater(o);
     uint stack[RT_STACK];  // glass materials we are inside (innermost last)
     int sp = 0;
     Hit h = first;
@@ -393,7 +334,7 @@ void rtPath(vec3 o, vec3 d, Hit first, int ch, bool wantRefl, bool diff, ivec2 p
         if (b > 0 && !rtTraceClosest(o, d, 0.0, 1e4, last ? RT_MASK_OPAQUE : RT_MASK_ALL, h)) { end = RT_END_SKY; break; }
         // Beer-Lambert in the medium the segment ran through (not on the last ray: where it
         // leaves the medium is unknown)
-        vec3 absorb = inWater ? Wt.absorb.rgb : (sp > 0 ? kGlassAbsorb : vec3(0.0));
+        vec3 absorb = inWater ? Wt.absorb.rgb : (sp > 0 ? materialAbsorption(stack[sp - 1]) : vec3(0.0));
         if (!last) T *= exp(-absorb * h.t);
         hi = rtDecode(h);
         if (hi.kind == RT_KIND_OPAQUE) {
@@ -414,8 +355,8 @@ void rtPath(vec3 o, vec3 d, Hit first, int ch, bool wantRefl, bool diff, ivec2 p
             // Thin sheet (window pane): a slab, both faces, no bending, no dispersion.
             float n = materialIor(hi.material).x;
             float cosT;
-            float R1 = rtFresnel(cosI, 1.0 / n, cosT);
-            vec3 A = exp(-kGlassAbsorb * kThinGlassThickness / max(cosT, 0.2));
+            float R1 = fresnelExact(cosI, 1.0 / n, cosT);
+            vec3 A = exp(-materialAbsorption(hi.material) * kThinGlassThickness / max(cosT, 0.2));
             vec3 den = vec3(1.0) - R1 * R1 * A * A;
             vec3 Rs = R1 + (1.0 - R1) * (1.0 - R1) * R1 * A * A / den;
             vec3 Ts = (1.0 - R1) * (1.0 - R1) * A / den;
@@ -434,14 +375,14 @@ void rtPath(vec3 o, vec3 d, Hit first, int ch, bool wantRefl, bool diff, ivec2 p
             nextInWater = front;
             iorNext = front ? kWaterIor : (sp > 0 ? materialIor(stack[sp - 1]) : kAirIor);
         } else {
-            nextInWater = rtInsideWater(hi.P - Ngf * 5e-4);
+            nextInWater = insideWater(hi.P - Ngf * 5e-4);
             vec2 glassNext = front ? materialIor(hi.material) : (sp > 1 ? materialIor(stack[sp - 2]) : kAirIor);
             iorNext = nextInWater ? kWaterIor : glassNext;
         }
         if (ch >= 0 && (iorHere.y > 0.0 || iorNext.y > 0.0) && abs(iorHere.x - iorNext.x) > 1e-4) po.dispersed = true;
         float n1 = iorAt(iorHere, ch), n2 = iorAt(iorNext, ch);
         float cosT;
-        float R = rtFresnel(cosI, n1 / n2, cosT);
+        float R = fresnelExact(cosI, n1 / n2, cosT);
         if (b == 0 && wantRefl && R < 1.0) { reflW = T * R; reflO = hi.P + Ngf * eps; reflD = reflect(d, Nf); }
         // Derivatives of the facing shading normal and of a = dot(N, d) (dN = 0 when Nf is Ngf).
         vec3 dN = diff && useNs ? (front ? 1.0 : -1.0) * rtDiffNormal(hi, dP) : vec3(0.0);

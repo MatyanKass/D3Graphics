@@ -116,6 +116,10 @@ const TrEntry kTr[] = {
     {"depthMm", "depth, mm", "глубина, мм"},
     {"waterVolume", "Water volume", "Объём воды"},
     {"waveSpeed", "Fastest flow", "Макс. скорость потока"},
+    {"glass", "Glass bends the picture", "Стекло преломляет картинку"},
+    {"glassFlat", "No (flat)", "Нет (плоское)"},
+    {"glassPhone", "Phone", "Телефон"},
+    {"glassProbe", "Surroundings for glass, size", "Окружение для стекла, размер"},
     {"rt", "Ray tracing", "Трассировка лучей"},
     {"rtNo", "not supported here", "здесь не поддерживается"},
     {"rtShadows", "Ray traced sun shadows", "Тени от Солнца лучами"},
@@ -232,18 +236,22 @@ void App::applyPreset(int p) {
     switch (p) {
         case 0:  // Low: weak phones
             r.renderScale = 0.5f; r.shadowResolution = 1024; r.shadowSamples = 6; r.skySteps = 10;
+            r.glassQuality = 1; r.glassProbeSize = 64; r.glassProbeInterval = 2;
             r.ao = false; r.aoFullRes = false; r.ssr = false; r.bloom = false;
             break;
         case 1:  // Medium: mid-range phones
             r.renderScale = 0.65f; r.shadowResolution = 1024; r.shadowSamples = 8; r.skySteps = 12;
+            r.glassQuality = 1; r.glassProbeSize = 64; r.glassProbeInterval = 2;
             r.ao = true; r.aoFullRes = false; r.aoSamples = 6; r.ssr = false; r.bloom = true;
             break;
         case 2:  // High: flagship phones
             r.renderScale = 0.8f; r.shadowResolution = 2048; r.shadowSamples = 10; r.skySteps = 16;
+            r.glassQuality = 2; r.glassProbeSize = 128; r.glassProbeInterval = 1;
             r.ao = true; r.aoFullRes = false; r.aoSamples = 8; r.ssr = true; r.ssrSteps = 16; r.bloom = true;
             break;
         default:  // Ultra: desktop GPUs, screenshots
             r.renderScale = 1.0f; r.shadowResolution = 4096; r.shadowSamples = 16; r.skySteps = 24;
+            r.glassQuality = 3; r.glassProbeSize = 256; r.glassProbeInterval = 1;
             r.ao = true; r.aoFullRes = true; r.aoSamples = 16; r.ssr = true; r.ssrSteps = 40; r.bloom = true;
             break;
     }
@@ -268,6 +276,8 @@ void App::applyAdaptLevel(int level) {
         r.shadowSamples = std::max(8, int(float(b.shadowSamples) * std::max(0.5f, k)));
         r.ssr = b.ssr && level < 2;
         r.bloom = b.bloom && level < 4;
+        r.glassQuality = level >= 3 ? std::min(b.glassQuality, 1) : (level >= 1 ? std::min(b.glassQuality, 2) : b.glassQuality);
+        r.glassProbeInterval = b.glassProbeInterval * (level >= 2 ? 2 : 1);
         // last resort: resolution (a one-frame hitch when it changes)
         float rs = b.renderScale * (level >= 4 ? 0.7f : (level >= 3 ? 0.85f : 1.0f));
         if (rs != r.renderScale) {
@@ -651,6 +661,13 @@ void App::drawSettings() {
                     ImGui::TextDisabled("%s", renderer_.rtBackendName());
                 }
             }
+            if (!renderer_.stats().rtActive) {  // glass without rays
+                const char* gq[4] = {tr("glassFlat"), tr("glassPhone"), tr("high"), tr("ultra")};
+                ImGui::Combo(tr("glass"), &settings.glassQuality, gq, 4);
+                int ps = settings.glassProbeSize >= 256 ? 2 : settings.glassProbeSize >= 128 ? 1 : 0;
+                const char* sz3[3] = {"64", "128", "256"};
+                if (ImGui::Combo(tr("glassProbe"), &ps, sz3, 3)) settings.glassProbeSize = 64 << ps;
+            }
             if (ImGui::SliderFloat(tr("renderScale"), &settings.renderScale, 0.4f, 1.0f, "%.2f")) {
                 renderer_.resize(logicalW_, logicalH_, settings.renderScale, settings.aoFullRes);
             }
@@ -813,7 +830,7 @@ void App::frame(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIndex, f
     io.DeltaTime = dt > 0 ? dt : 1.0f / 60.0f;
     ImGui_ImplVulkan_NewFrame();
     ImGui::NewFrame();
-    if (modelOnly.empty()) {  // model sheets are clean renders
+    if (modelOnly.empty() && !hideUi) {  // model sheets are clean renders
         drawOverlay();
         drawSettings();
     }

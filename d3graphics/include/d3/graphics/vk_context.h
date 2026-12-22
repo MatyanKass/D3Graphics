@@ -77,6 +77,17 @@ struct Image {
     VmaAllocation alloc = nullptr;
     VkFormat format = VK_FORMAT_UNDEFINED;
     uint32_t width = 0, height = 0;
+    uint32_t depth = 1, mips = 1;
+};
+
+// Images beyond a plain 2D target.
+struct ImageDesc {
+    uint32_t width = 1, height = 1, depth = 1;  // depth > 1: a 3D image
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkImageUsageFlags usage = 0;
+    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    uint32_t mips = 1;
+    bool cube = false;                          // six layers, seen as a cube map
 };
 
 struct Buffer {
@@ -95,6 +106,7 @@ public:
     bool selectQueue(VkSurfaceKHR surface);
 
     Image createImage(uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage, VkImageAspectFlags aspect);
+    Image createImage(const ImageDesc& d);
     void destroyImage(Image& img);
     Buffer createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool hostVisible);
     // Like createBuffer, but returns the error instead of aborting (optional features that

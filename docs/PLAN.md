@@ -232,6 +232,12 @@ desktop. Temporal reconstruction everywhere.
    spreads transmitted light across roughly `±atan(p / (2f))` perpendicular to the ribs.
    Far away (rib pitch below a pixel) the pattern is replaced by its statistical equivalent:
    an **anisotropic roughness lobe** of that width. Near: the real pattern. Same physics, no seam.
+   *State 2026-12-22:* items 1 and 2 are built (`shaders/glass_refract.frag`, `RenderSettings::glassQuality`
+   0..3) and used whenever RT is not [VERIFIED on lavapipe only; phones and GTX 1660 NEEDS TEST].
+   The exit point comes from Newton steps on a back-face picture (depth + normal), the ray that
+   leaves is looked up in the frame, and where the frame has no answer in a cube of the
+   surroundings (one face per frame) marched for parallax. Closed meshes with outward normals are
+   needed; `thinGlass` panes stay blended. Item 3 works as real geometry only (`glass_lab`).
 4. **Shadows through glass**: shadow lookups multiply by transmittance (colored, Beer–Lambert).
    Patterned / frosted glass also widens the penumbra by the spread angle of item 3 — this gives
    the owner's "diffuse shadow with faint bright/dark variation".
@@ -492,3 +498,4 @@ Next steps for D3Graphics (in order):
 | 2026-11-26 | Requirements captured, plan written. |
 | 2026-11-26 | Room replica from the owner's photos: model pipeline (one file per model, studio sheets, prebuilt engine), 7 model groups x create/refine/polish by agents. Engine for realism (dev-engine): rug strands, lamp disk + PCSS, profiled skirting, full-res AO with accurate depth normals, alpha-masked sheers, SSR, planar window reflection, street + hallway, presets Low..Ultra, transmission, bloom, GI denoise, adaptive quality. |
 | 2026-11-26 | Reference video analysed. Owner answers: phone first, replicate the video, C++/Vulkan, Apache-2.0, EN default UI, graphics then physics. v0.1 renderer + showcase written and verified headless; sky model calibrated (multiple scattering added after tests showed single scattering 2-3x too dark). |
+| 2026-12-22 | Glass without rays: two layers (near glass over water over far glass), Snell and exact Fresnel at both faces, Beer-Lambert per material (`Material::absorption`), total reflection inside, colour fringes, frosted glass from the frame's mips, surroundings cube. Levels: Low/Medium 1, High 2, Ultra 3. Compared with the RT path: ball, prism, tumbler and tank agree in shape. The RT path drops the part reflected inside the glass (`T *= 1 - R` in `rt_core.glsl`), so its ball is darker than ours; it also ignores roughness. Undo: `--glass 0` or `glassQuality = 0`. |

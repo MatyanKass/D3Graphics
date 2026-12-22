@@ -69,6 +69,12 @@ struct RenderSettings {
     // Compass direction the room's window faces (0 N, 90 E, 180 S, 270 W). The room's
     // +Z axis points out of the window; the sun is rotated into that frame.
     float windowFacingDeg = 90.0f;
+    // Solid glass without ray tracing (used whenever ray tracing is not): it bends the picture at both
+    // surfaces from a picture of its back faces. 0 flat blended glass (no bending), 1 phones, 2 high
+    // (second layer, colour fringes, reflection inside the glass), 3 ultra (more steps).
+    int glassQuality = 2;
+    int glassProbeSize = 128;     // cube of the surroundings for rays that leave the screen, texels per side
+    int glassProbeInterval = 1;   // one of its six faces is redrawn every N frames
     // Hardware ray tracing (an option: raster is used when it is off or the GPU lacks it).
     // Glass and water become ray traced (Snell, exact Fresnel, absorption, dispersion);
     // optionally the sun shadows too.
@@ -89,6 +95,8 @@ struct FrameStats {
     float gpuMs = 0;
     float rtMs = 0;               // part of gpuMs spent in RT work (AS builds + RT passes)
     float rtAsMs = 0, rtShadowMs = 0, rtTransMs = 0;  // its parts: AS builds, shadow pass, glass/water pass
+    // Screen-space glass: its back faces, its surroundings cube, the glass and water layers with their copies
+    float glassFacesMs = 0, glassProbeMs = 0, glassDrawMs = 0;
     bool rtActive = false;        // RT was used in the frame being recorded
 };
 
@@ -211,6 +219,37 @@ private:
     Image sceneColor_;
     VkRenderPass transPass_ = VK_NULL_HANDLE;
     VkPipeline waterPipe_ = VK_NULL_HANDLE, glassOuterPipe_ = VK_NULL_HANDLE;
+    // ---- Solid glass in screen space (shaders/glass_refract.frag) ----
+    struct GlassDraw {               // one per Scene::draws, made on first use
+        vec3 mn{1, 1, 1}, mx{-1, -1, -1};  // local bounds (empty: opaque or invalid)
+        bool solid = false, thin = false;
+    };
+    std::vector<GlassDraw> glassDraws_;
+    size_t glassDrawsFor_ = size_t(-1);  // Scene::draws.size() they were made for
+    bool glassRough_ = false;            // some glass is frosted: the scene copy needs mips
+    int glassLayers_ = 0;                // render targets made for so many layers
+    Image glassFrontD_, glassBackN_[2], glassBackD_[2];
+    VkFramebuffer glassFrontFb_ = VK_NULL_HANDLE, glassBackFb_[2] = {};
+    VkRenderPass glassBackPass_ = VK_NULL_HANDLE, probePass_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout glassLayout_ = VK_NULL_HANDLE;
+    VkPipelineLayout glassPipeLayout_ = VK_NULL_HANDLE;
+    VkDescriptorSet glassSets_[2][2] = {};  // [layer][previous colour]
+    VkPipeline glassFrontPipe_ = VK_NULL_HANDLE, glassBackPipe_ = VK_NULL_HANDLE, glassFarPipe_ = VK_NULL_HANDLE,
+               glassRefractPipe_[4] = {}, probePipe_ = VK_NULL_HANDLE, probeSkyPipe_ = VK_NULL_HANDLE;
+    VkSampler trilinearClamp_ = VK_NULL_HANDLE;
+    Image probe_, probeDepth_;
+    VkImageView probeFaceView_[6] = {};
+    VkFramebuffer probeFb_[6] = {};
+    vec3 probeCenter_{0, 0, 0};
+    bool probeValid_ = false;
+    int probeDraw_ = -1;  // the glass it stands in
+    uint32_t probeTick_ = 0;
+    void classifyGlass();
+    void ensureGlass(int quality, int probeSize);  // pipelines and targets, made when first needed
+    void destroyGlassTargets();
+    void destroyProbe();
+    void writeGlassSets();
+    void createGlassPipelines();
     int lampShadowRes_ = 0;
     void createLampShadow(int res);
     std::array<Buffer, kFramesInFlight> pileBuf_{};

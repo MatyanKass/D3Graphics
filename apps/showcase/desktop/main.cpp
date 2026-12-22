@@ -7,6 +7,7 @@
 //          --frames N  --preset 0..3  --ui-scale S  --settings  --ru  --transform 0..3
 //          --tab NAME  --lamp 0|1|2  --ev EV100
 //          --rt 0|1  --rt-backend auto|query|pipeline|none  --rt-shadows 0|1  --rt-dispersion 0|1|2
+//          --glass 0..3 (glass without rays: flat, phone, high, ultra)  --no-ui  --fov DEG
 //          --rt-bounces N  --validation  --bench N (GPU timings over N frames after warm-up)
 #include <algorithm>
 #include <chrono>
@@ -56,6 +57,9 @@ struct Options {
     int rt = -1;            // --rt 0|1
     int rtBackend = 0;      // --rt-backend auto|query|pipeline|none -> 0..3
     int rtShadows = -1, rtDispersion = -1, rtBounces = -1;
+    int glass = -1;         // --glass 0..3
+    bool noUi = false;
+    float fov = 0;          // --fov DEG (vertical)
     bool validation = false;
     int bench = 0;          // --bench N
 };
@@ -99,6 +103,9 @@ Options parse(int argc, char** argv) {
         else if (a == "--rt-shadows") o.rtShadows = std::atoi(next());
         else if (a == "--rt-dispersion") o.rtDispersion = std::atoi(next());
         else if (a == "--rt-bounces") o.rtBounces = std::atoi(next());
+        else if (a == "--glass") o.glass = std::atoi(next());
+        else if (a == "--no-ui") o.noUi = true;
+        else if (a == "--fov") o.fov = float(std::atof(next()));
         else if (a == "--validation") o.validation = true;
         else if (a == "--bench") o.bench = std::clamp(std::atoi(next()), 0, 100000);  // warmup + N must not overflow
     }
@@ -125,6 +132,9 @@ void applyOptions(showcase::App& app, const Options& o) {
     app.settings.rtBackend = o.rtBackend;
     if (o.rtShadows >= 0) app.settings.rtShadows = o.rtShadows != 0;
     if (o.rtDispersion >= 0) app.settings.rtDispersion = o.rtDispersion;
+    if (o.glass >= 0) app.settings.glassQuality = std::min(o.glass, 3);
+    app.hideUi = o.noUi;
+    if (o.fov > 0) app.camera.fovY = o.fov * kDegToRad;
     if (o.rtBounces > 0) app.settings.rtMaxBounces = o.rtBounces;
 }
 
@@ -167,6 +177,7 @@ int runHeadless(const Options& o) {
         return 2;
     }
     if (!app.init(ctx, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, o.uiScale, findFont(), 1)) return 1;
+    app.setOutputs({target.view}, pw, ph, o.transform);  // first: it applies the preset, which the options then change
     if (o.preset >= 0) app.setPreset(o.preset);
     applyOptions(app, o);
     if (o.noShadows) app.settings.shadows = false;
@@ -176,7 +187,6 @@ int runHeadless(const Options& o) {
     if (o.noPile) app.settings.pileDetail = false;
     if (o.noSsr) app.settings.ssr = false;
     if (o.noBloom) app.settings.bloom = false;
-    app.setOutputs({target.view}, pw, ph, o.transform);
 
     VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     ai.commandPool = ctx.pool;
@@ -309,8 +319,8 @@ int runWindow(const Options& o) {
     showcase::App app;
     g_app = &app;
     if (!app.init(ctx, sc.format, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, xs * o.uiScale, findFont(), uint32_t(sc.images.size()))) return 1;
-    applyOptions(app, o);
     app.setOutputs(sc.views, sc.extent.width, sc.extent.height, sc.transform);
+    applyOptions(app, o);
 
     glfwSetMouseButtonCallback(win, [](GLFWwindow*, int b, int action, int) {
         if (b == GLFW_MOUSE_BUTTON_LEFT) {

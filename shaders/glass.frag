@@ -1,10 +1,11 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-// Thin flat glass pane (v0.1): Fresnel reflection of what the pane faces, the rest
+// Thin flat glass pane (and, with RenderSettings::glassQuality = 0, any glass): Fresnel reflection of what the pane faces, the rest
 // transmitted by blending (src = reflected radiance, dst *= transmittance).
 // A flat pane shifts the image by ~1 mm, so no refraction offset is applied.
 #define D3_SSR
 #include "lighting.glsl"
+#include "materials.glsl"
 
 layout(location = 0) in vec3 vWorld;
 layout(location = 1) in vec3 vNormal;
@@ -27,7 +28,7 @@ void main() {
     float rp = sq((n * cosI - cosT) / (n * cosI + cosT));
     float R1 = 0.5 * (rs + rp);
     float T1 = 1.0 - R1;
-    float absorb = exp(-0.004 / max(cosT, 0.2) * 9.0);     // 4 mm soda-lime, slight
+    float absorb = exp(-0.004 / max(cosT, 0.2) * luma(mats[vMaterial].glass.rgb));  // 4 mm
     float R = R1 + T1 * T1 * R1 * absorb * absorb / (1.0 - R1 * R1 * absorb * absorb);
     float T = T1 * T1 * absorb / (1.0 - R1 * R1 * absorb * absorb);
 

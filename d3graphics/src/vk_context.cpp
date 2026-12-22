@@ -337,28 +337,42 @@ void Context::shutdown() {
 }
 
 Image Context::createImage(uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage, VkImageAspectFlags aspect) {
+    ImageDesc d;
+    d.width = w;
+    d.height = h;
+    d.format = fmt;
+    d.usage = usage;
+    d.aspect = aspect;
+    return createImage(d);
+}
+
+Image Context::createImage(const ImageDesc& d) {
     Image img;
-    img.format = fmt;
-    img.width = w;
-    img.height = h;
+    img.format = d.format;
+    img.width = d.width;
+    img.height = d.height;
+    img.depth = d.depth;
+    img.mips = d.mips;
+    const uint32_t layers = d.cube ? 6 : 1;
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-    ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = fmt;
-    ici.extent = {w, h, 1};
-    ici.mipLevels = 1;
-    ici.arrayLayers = 1;
+    ici.flags = d.cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
+    ici.imageType = d.depth > 1 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
+    ici.format = d.format;
+    ici.extent = {d.width, d.height, d.depth};
+    ici.mipLevels = d.mips;
+    ici.arrayLayers = layers;
     ici.samples = VK_SAMPLE_COUNT_1_BIT;
     ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = usage;
+    ici.usage = d.usage;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     VmaAllocationCreateInfo aci{};
     aci.usage = VMA_MEMORY_USAGE_AUTO;
     D3_VK_CHECK(vmaCreateImage(allocator, &ici, &aci, &img.image, &img.alloc, nullptr));
     VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vci.image = img.image;
-    vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    vci.format = fmt;
-    vci.subresourceRange = {aspect, 0, 1, 0, 1};
+    vci.viewType = d.cube ? VK_IMAGE_VIEW_TYPE_CUBE : (d.depth > 1 ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D);
+    vci.format = d.format;
+    vci.subresourceRange = {d.aspect, 0, d.mips, 0, layers};
     D3_VK_CHECK(vkCreateImageView(device, &vci, nullptr, &img.view));
     return img;
 }
@@ -506,7 +520,7 @@ void imageBarrier(VkCommandBuffer cmd, VkImage img, VkImageAspectFlags aspect, V
     b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.image = img;
-    b.subresourceRange = {aspect, 0, 1, 0, 1};
+    b.subresourceRange = {aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
                          nullptr, 1, &b);
 }

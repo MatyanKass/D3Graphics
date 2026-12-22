@@ -63,6 +63,7 @@ public:
     d3::gfx::Camera camera;
     d3::gfx::RenderSettings settings;
     bool settingsOpen = false;
+    bool hideUi = false;    // clean pictures
     Lang lang = Lang::En;
     std::string gpuName;
     std::string modelOnly;  // set before init(): show one model in the studio instead of the room
