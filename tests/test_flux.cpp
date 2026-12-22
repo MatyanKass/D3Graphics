@@ -23,7 +23,7 @@ static vec3 sample(const IndirectVolume::Info& in, const std::vector<uint32_t>& 
         const vec3 q0 = (p - in.level[l].corner) * (1 / in.level[l].cell);
         if (std::fmin(q0.x, std::fmin(q0.y, q0.z)) < 1.5f || std::fmax(q0.x, std::fmax(q0.y, q0.z)) > float(c) - 1.5f) continue;
         const auto inside = [&](vec3 v) { for (int k = 0; k < 3; ++k) v[k] = clampf(v[k], 1.01f, float(c) - 1.01f); return v; };
-        vec3 q = inside(q0 + n * 0.5f + normalize(eye - p) * 0.05f), f, at;
+        vec3 q = inside(q0 + n * 0.5f + normalize(eye - p) * 0.1f), f, at;
         int cell[3], way[3][2];  // way: twentieths to a surface, + and - side, 21: none
         const auto look = [&] {
             const uint32_t t = tex[size_t(l % 3 * c + cell[0]) + W * (size_t(l / 3 * c + cell[1]) + H * size_t(in.levels * c + cell[2]))];

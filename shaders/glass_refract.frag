@@ -141,6 +141,16 @@ vec3 probeRadiance(vec3 P, vec3 d, float cone) {
     return c.rgb;
 }
 
+// The same for little weight: three reads, the distance found by iteration. Wrong at jumps in depth.
+vec3 probeQuick(vec3 P, vec3 d, float cone) {
+    vec3 r = P - probeCentre();
+    float lod = cone > 0.0 ? max(log2(2.0 * cone / 1.5708 * float(textureSize(uProbe, 0).x)), 0.0) : 0.0;
+    float b = dot(r, d), c = dot(r, r), a = probeTexel(d, lod).a;
+    vec3 q = r + d * max(sqrt(max(b * b - c + a * a, 0.0)) - b, 0.0);
+    a = probeTexel(q, lod).a;
+    return probeTexel(r + d * max(sqrt(max(b * b - c + a * a, 0.0)) - b, 0.0), lod).rgb;
+}
+
 // The frame at the place where the ray P + d t meets the visible scene. `ok`: how far that is to be
 // trusted, 0..1; `t`: the distance found (m).
 vec3 sceneRadiance(vec3 P, vec3 d, float cone, out float ok, out float t, out vec2 uvHit) {
@@ -391,7 +401,9 @@ void main() {
 
     // ---- reflection at the front surface: surroundings, sun and lamp
     vec3 Rd = reflect(-V, N);
-    vec3 env = probeRadiance(P0, Rd, rough > 0.05 ? rough * rough : 0.0);
+    float coneR = rough > 0.05 ? rough * rough : 0.0;
+    // Phones: looked at from the front, glass mirrors 4 to 8 % of the light, too little to show where exactly it comes from.
+    vec3 env = kQuality < 2 && R1 < 0.08 && F.glassProbe.w > 0.5 ? probeQuick(P0, Rd, coneR) : probeRadiance(P0, Rd, coneR);
     if (kQuality >= 2) {
         vec4 rr = traceSSR(P0, Rd, rough, gl_FragCoord.xy);
         env = mix(env, rr.rgb * E.exposure, rr.a);

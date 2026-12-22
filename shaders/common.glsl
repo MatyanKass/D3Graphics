@@ -51,7 +51,7 @@ layout(std140, set = 0, binding = 0) uniform Frame {
     vec4 probeOther;        // xyz: centre of the other cube, being drawn; or w > 0: the share it still has in the picture
     mat4 probeViewProj[6];  // its faces, +X -X +Y -Y +Z -Z, reverse-Z infinite
     vec4 fluxLevel[5];      // volume of indirect light: corner of each level (world, m), w its cell (m)
-    vec4 fluxInfo;          // x cells per side, y levels, z lux per unit, w 1 = in use (shaders with D3_FLUX)
+    vec4 fluxInfo;          // x cells per side, y levels, z lux per unit, w roughness from which gloss takes the diffuse light
 } F;
 
 layout(std430, set = 0, binding = 4) buffer Exposure {

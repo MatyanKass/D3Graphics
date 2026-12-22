@@ -1605,7 +1605,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     u.windowRadiance = vec4(windowRadiance_, fluxOn ? 0.0f : 1.0f);  // the volume holds the light of the sky already
     if (fluxOn) {
         for (int i = 0; i < fluxShown_.levels; ++i) u.fluxLevel[i] = vec4(fluxShown_.level[i].corner, fluxShown_.level[i].cell);
-        u.fluxInfo = vec4(float(fluxShown_.cells), float(fluxShown_.levels), fluxShown_.luxPerUnit, 1.0f);
+        u.fluxInfo = vec4(float(fluxShown_.cells), float(fluxShown_.levels), fluxShown_.luxPerUnit, s.glassQuality < 2 ? 0.35f : 0.6f);
     }
     u.roomMin = vec4(room.interiorMin, 0.0f);
     u.roomMax = vec4(room.interiorMax, 0.0f);

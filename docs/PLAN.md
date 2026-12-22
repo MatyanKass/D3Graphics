@@ -280,25 +280,53 @@ desktop. Temporal reconstruction everywhere.
    | frame lookup, polished | 4 | 5 | 6 |
    | colour fringes | 0 | 2 | 2 |
    | cube, per ray that needs it (reflection always); a second edge on the way adds 4 | 12 | 14 | 14 |
+   | reflection in place of the cube march where glass mirrors less than 8 % | 3 | - | - |
    | screen-space reflection | 0 | up to 22 | up to 46 |
    | layers that pay this | 1 | 2 | 2 |
    | geometry passes: faces + layers | 2 + 1 | 3 + 2 | 3 + 2 |
    | frame copies (first whole, rest the box of the glass), dry / with water | 1 / 2 | 2 / 3 | 2 / 3 |
    | cube faces per frame | 1/2 of 64² | 1 of 128² | 1 of 256² |
 
-   Frosted glass in the scene adds the mip chain to every copy. Flux: 3 reads per direction, two directions per opaque
-   pixel (6; 12 where two levels blend), in place of 9 reads of the one-bounce sun and the window polygon; upload of at
-   most one level per frame, 0.8 MB with 32 cells, 6.3 MB with 64, nothing while the light stands still.
+   Frosted glass in the scene adds the mip chain to every copy. Flux: one read of the walls between cells, then 1 to 3 of the light
+   (flat walls: 1), up to 5 with gloss; twice that where two levels blend. It stands in place of 9 reads of the one-bounce sun and the
+   window polygon. Upload: at most one level per frame, 1.0 MB with 32 cells, 7.3 MB with 64, nothing while the light stands still.
 
    **Relative times, lavapipe**, 480 x 300 x 0.8, glass on 14 % of the picture, machine shared (load 10 on 4 cores), least of
    five runs: faces 2.6 / 6.2 / 4.1 ms, cube 1.4 / 1.5 / 1.4 ms, layers with copies and water 22 / 65 / 43 ms for levels
    1 / 2 / 3. The spread is up to twofold, so levels 2 and 3 cannot be ranked. RT glass and water in the same view: 132 ms
    plus 32 ms for its structures. Whole frame in the empty room, four runs: 95-161 ms before, 59-98 ms with Flux (the window polygon goes).
 
-   **Mali-G76 MC4: an estimate, nothing was measured** [NEEDS TEST]. Assumed [FROM MEMORY]: 800 MHz, 8 bilinear reads per clock,
-   a third of that reached; 1520 x 700 shaded pixels; glass on 15 % of them. Level 1: about 30-40 reads per glass pixel, 2-4 ms, plus
-   1-2 ms for copies and extra passes. Flux: 1-1.1 million pixels x 6 volume reads (each counts double), 5-7 ms at that rate, less what
-   it replaces. That is much for 60 frames per second: at Low (render scale 0.5) it falls by about 40 %.
+   **Reads really made, phone level**, counted by a shader that adds them up (480 x 222, mean over the pixels; a filtered read of the
+   volume counts 2; without sun shadow and material textures), before -> after ([pictures](renders/phone-cost.png): before, after,
+   difference x 8):
+
+   | view | glass, share of picture | reads per glass pixel | Flux, units per opaque pixel |
+   |---|---|---|---|
+   | glass_lab | 16 % | 24.7 -> 19.3 | 8.8 -> 3.1 |
+   | table with ball, tumbler, tank | 20 % | 25.7 -> 20.5 | 9.3 -> 3.4 |
+   | tank | 10 % | 27.1 -> 20.1 | 8.8 -> 3.2 |
+
+   What went: gloss reads the light of the diffuse part on rough surfaces (from 0.35 on phones, 0.6 elsewhere) and shares sides with
+   it; reflections of little weight take 3 reads. 99 % of the pixels change by at most 10 steps of 255, the most by 33 (reflection low in the balls).
+
+   **Mali-G76 MC4: an estimate, nothing was measured** [NEEDS TEST]. Four cores at 800 MHz
+   ([MediaTek](https://www.mediatek.com/products/smartphones/mediatek-helio-g90)); 2 texels per clock and core
+   ([AnandTech](https://www.anandtech.com/show/12834/arm-announces-the-mali-g76-scaling-up-bifrost/2)) and 24 lanes per core
+   ([Android Authority](https://androidauthority.com/arm-mali-g76-gpu-deep-dive-870897)), both seen only in a search excerpt, the
+   pages did not open. Trilinear costs twice bilinear
+   ([Arm forum](https://community.arm.com/support-forums/f/mobile-graphics-and-gaming-forum/54081/mali-offline-compiler---arithmetics-cycles-vs-texture-cycles));
+   that a volume read does too is our assumption, as is that a third of the peak rate is reached. 1521 x 702 shaded pixels (Medium):
+
+   | ms, by reads | Flux | glass | first copy, faces | sum |
+   |---|---|---|---|---|
+   | glass_lab | 3.6 -> 1.3 | 1.9 -> 1.5 | 1.2 | 6.7 -> 4.0 |
+   | table | 3.6 -> 1.3 | 2.5 -> 2.0 | 1.2 | 7.3 -> 4.5 |
+   | tank, plus a second copy for the water | 3.9 -> 1.4 | 1.4 -> 1.1 | 1.4 | 6.7 -> 3.9 |
+
+   Arithmetic runs beside the reads and may be what limits: Flux 166 scalar operations on a flat wall (counted in the SPIR-V), 1.0-2.0 ms
+   for the picture at two or one operation per lane and clock; glass 5100 in the whole shader, how many a pixel runs was not counted,
+   so 4 ms is met by the count of reads only. Low (scale 0.5) takes 0.6 of all this. Not done: a copy at half resolution (about
+   -0.7 ms, but everything behind clear glass gets soft) and Flux at half resolution (saves little: the way back up costs 4 reads itself).
 4. **Shadows through glass**: shadow lookups multiply by transmittance (colored, Beer–Lambert).
    Patterned / frosted glass also widens the penumbra by the spread angle of item 3 — this gives
    the owner's "diffuse shadow with faint bright/dark variation".
@@ -595,3 +623,4 @@ Next steps for D3Graphics (in order):
 | 2026-12-22 | Motion measured (5.2): TAA no longer shakes with the jitter; two cubes of surroundings that blend over 8 frames in place of one whose faces lag; frosted glass takes 4 / 8 / 12 samples; pictures of the glass are read only inside the box drawn in this frame. New: `--seq --still --fps --pan --track --turn` in the headless showcase, `tools/motion_diff.py`. Undo: revert the commit; only the blend: `kProbeFadeFrames`. |
 | 2026-12-22 | Second look at the glass (5.2). Tank: the way through the water starts at the wall where the ray enters (it began at the point where the unbent eye ray met the bottom) and is solved in the nearest layer, so all levels have it. Dark and bright lines: the march in the cube took thin things (the cut rim of the tank) for what lay behind them; a jump in depth is now an edge to pass. The frame is not read where glass is drawn over it. Phone level: 2 exit steps and a finer march, no dark patches on the ball. Undo: revert the commit. |
 | 2026-12-22 | Flux lookup (5.2, 7.1): knows the walls between cells, for any room; the clamp to the known box is gone. The texture has one more block of `cells` slices; a volume that exceeds the device's 3D limit is refused with a message. 16 cycles at the start in place of 8: settling takes about twice as long. New tests: corners, dark room behind a thin wall. Undo: revert the commit; only the start: `FluxOptions::settleCycles`. |
+| 2026-12-22 | Phone cost of glass and Flux cut by about 40 % by count (5.2). Undo: `fluxInfo.w = 1` brings the gloss reads back, `probeQuick` out of `glass_refract.frag` the exact reflections. The lookup starts 0.1 cell towards the eye (0.05 left single bright dots in a corner: walls are stored in twentieths of a cell). |

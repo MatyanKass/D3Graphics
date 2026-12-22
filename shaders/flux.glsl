@@ -17,23 +17,31 @@ void fluxWalls(int l, vec3 cell, out vec3 plus, out vec3 minus) {
     plus = (v - 22.0 * minus) * 0.05;
     minus *= 0.05;
 }
-// Irradiance from the sides that the direction D faces, at a place in cells. One read for an axis, up to three.
-vec3 fluxFacing(int l, vec3 c, vec3 D) {
-    vec3 w = max(D * D - 0.004, 0.0), e = vec3(0.0);
-    w /= w.x + w.y + w.z;
-    if (w.x > 0.0) e += w.x * fluxSide(l, D.x >= 0.0 ? 0 : 1, c);
-    if (w.y > 0.0) e += w.y * fluxSide(l, D.y >= 0.0 ? 2 : 3, c);
-    if (w.z > 0.0) e += w.z * fluxSide(l, D.z >= 0.0 ? 4 : 5, c);
-    return e;
+// Irradiance on something that faces N and, if asked, R, at a place in cells: each the squared parts of its direction times the
+// sides it looks at. A side that serves both is read once: 1 to 3 reads for N alone, 1 to 5 with R.
+void fluxFacing(int l, vec3 c, vec3 N, vec3 R, bool gloss, out vec3 onN, out vec3 onR) {
+    vec3 n = max(N * N - 0.004, 0.0), r = gloss ? max(R * R - 0.02, 0.0) : vec3(0.0);
+    n /= n.x + n.y + n.z;
+    if (gloss) r /= r.x + r.y + r.z;
+    onN = onR = vec3(0.0);
+    for (int a = 0; a < 3; ++a) {
+        bool same = N[a] >= 0.0 == R[a] >= 0.0;
+        if (n[a] > 0.0) {
+            vec3 e = fluxSide(l, 2 * a + (N[a] >= 0.0 ? 0 : 1), c);
+            onN += n[a] * e;
+            if (same) onR += r[a] * e;
+        }
+        if (r[a] > 0.0 && !(same && n[a] > 0.0)) onR += r[a] * fluxSide(l, 2 * a + (R[a] >= 0.0 ? 0 : 1), c);
+    }
 }
 // Where to read the light of a surface at P facing N, in cells.
 vec3 fluxPlace(int l, vec3 P, vec3 N, vec3 V) {
     float n = F.fluxInfo.x;
     vec3 lo = vec3(1.01), hi = vec3(n - 1.01), an = abs(N), plus, minus;
     // The first cell whose centre lies in front of the surface: half a cell off, the nearest one. Light is exact there; a cell
-    // further out it is only estimated from a coarse lattice (seen as blotches on even walls). A little towards the eye: what
+    // further out it is only estimated from a coarse lattice (seen as blotches on even walls). A tenth towards the eye: what
     // it sees is on this side of every wall, even in the last millimetres before a corner.
-    vec3 q = clamp((P - F.fluxLevel[l].xyz) / F.fluxLevel[l].w + 0.5 * N + 0.05 * V, lo, hi);
+    vec3 q = clamp((P - F.fluxLevel[l].xyz) / F.fluxLevel[l].w + 0.5 * N + 0.1 * V, lo, hi);
     vec3 c = floor(q), f = q - c - 0.5;
     fluxWalls(l, c, plus, minus);
     // Beside a corner that centre may be behind the next wall: then the cell on this side of it.
@@ -65,12 +73,12 @@ float fluxLight(vec3 P, vec3 N, vec3 V, vec3 R, bool gloss, out vec3 diffuse, ou
         if (edge <= 0.0) continue;
         float w = min(edge / 4.0, 1.0);
         vec3 c = fluxPlace(l, P, N, V);
-        diffuse = fluxFacing(l, c, N);
-        if (gloss) glossy = fluxFacing(l, c, R);
+        fluxFacing(l, c, N, R, gloss, diffuse, glossy);
         if (w < 1.0 && l + 1 < levels) {
-            c = fluxPlace(l + 1, P, N, V);
-            diffuse = mix(fluxFacing(l + 1, c, N), diffuse, w);
-            if (gloss) glossy = mix(fluxFacing(l + 1, c, R), glossy, w);
+            vec3 e, g;
+            fluxFacing(l + 1, fluxPlace(l + 1, P, N, V), N, R, gloss, e, g);
+            diffuse = mix(e, diffuse, w);
+            glossy = mix(g, glossy, w);
             w = 1.0;
         }
         diffuse *= F.fluxInfo.z;

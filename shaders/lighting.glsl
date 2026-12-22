@@ -304,7 +304,10 @@ vec3 shade(Surface s, vec2 pixel, float ao) {
     {
         vec3 R = reflect(-s.V, s.N);
         vec3 lit, glossy;
-        float known = fluxLight(s.P, s.N, s.V, R, true, lit, glossy);
+        // A rough surface mirrors from around its normal, not from R: the light read for the diffuse part serves both.
+        bool gloss = s.rough < F.fluxInfo.w;
+        float known = fluxLight(s.P, s.N, s.V, R, gloss, lit, glossy);
+        if (!gloss) glossy = lit;
         vec3 far = inside ? F.indirect.rgb : ambientCube(s.N);
         vec3 farR = inside ? F.indirect.rgb / PI : skyLut(normalize(vec3(R.x, max(R.y, 0.01), R.z)));
         vec3 E = mix(far, lit, known);
