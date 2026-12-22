@@ -1,0 +1,11 @@
+/build*/
+apps/showcase/android/.gradle/
+apps/showcase/android/build/
+apps/showcase/android/app/build/
+apps/showcase/android/app/.cxx/
+apps/showcase/android/local.properties
+*.apk
+*.png
+!docs/renders/*.png
+/build-prebuilt/
+.claude/worktrees/
