@@ -242,11 +242,13 @@ desktop. Temporal reconstruction everywhere.
    [glass-tank](renders/glass-tank.png), [flux-room](renders/flux-room.png). The RT path is a reference for shapes only: it
    ignores roughness, leaves out the part reflected inside the glass, and lights what is off screen with the uniform estimate.
    Still wrong in ours:
-   - The ball's lower half misses the fine checkers that RT shows; phone level shows dark or streaky patches at the
-     outline of the ball and dotted walls in the tumbler.
-   - Tank from a low side: light and dark bands under the water line where RT is even; its far corner is simplified.
-   - Edges of thick blocks are soft (filtered normals), two thin bright lines on the block; frosted glass blurs in lumps,
-     most on phones, and glass seen through frosted glass is not blurred by its own distance.
+   - Phone level: thin streaks at the upper edge of the ball, dotted rim of the tumbler. The checkers in the ball's lower half
+     are there; at levels 2 and 3 the window behind the viewer, reflected once inside, lies over them. RT drops that light. It
+     fills most of a ball rightly: once reflected, the ray turns by 2 i - 4 r = -0.63 i for n = 1.52, a third of the front reflection.
+   - Tank: even as in RT now ([before and after](renders/glass-second.png): phone before, after, ultra before, after, RT). Its
+     inner edges and the colours of the far corner are missing under water, the surface seen from the side is paler than in RT,
+     and streaks stay where rays leave the picture and meet the table at a flat angle in the cube.
+   - Edges of thick blocks are soft (filtered normals); glass seen through frosted glass is not blurred by its own distance.
    - Three pieces of glass in a row: the farthest is missing. No caustics, no coloured shadows.
    - Flux: faint blotches on large even walls and a small dark wedge in one room corner (cell size); no light from what is
      smaller than half a cell; behind sheer cloth the sky is too bright (see 7.1).
@@ -271,10 +273,10 @@ desktop. Temporal reconstruction everywhere.
    | | 1 phone | 2 high | 3 ultra |
    |---|---|---|---|
    | nearest front and back face | 2 | 2 | 2 |
-   | exit point | 3 | 5 | 7 |
+   | exit point | 5 | 5 | 7 |
    | frame lookup, polished | 4 | 5 | 6 |
    | colour fringes | 0 | 2 | 2 |
-   | cube, per ray that needs it (reflection always) | 9 | 14 | 14 |
+   | cube, per ray that needs it (reflection always); a second edge on the way adds 4 | 12 | 14 | 14 |
    | screen-space reflection | 0 | up to 22 | up to 46 |
    | layers that pay this | 1 | 2 | 2 |
    | geometry passes: faces + layers | 2 + 1 | 3 + 2 | 3 + 2 |
@@ -568,3 +570,4 @@ Next steps for D3Graphics (in order):
 | 2026-12-22 | Glass without rays: two layers (near glass over water over far glass), Snell and exact Fresnel at both faces, Beer-Lambert per material (`Material::absorption`), total reflection inside, colour fringes, frosted glass from the frame's mips, surroundings cube. Levels: Low/Medium 1, High 2, Ultra 3. Compared with the RT path: ball, prism, tumbler and tank agree in shape. The RT path drops the part reflected inside the glass (`T *= 1 - R` in `rt_core.glsl`), so its ball is darker than ours; it also ignores roughness. Undo: `--glass 0` or `glassQuality = 0`. |
 | 2026-12-22 | Indirect light from D3 Physics' Flux as an option (`D3_FLUX_DIR`): the renderer knows only `IndirectVolume`; `d3flux/` turns the scene into meshes and flat materials and is compiled with `d3` renamed, because both repositories define the same namespace, headers and targets. The volume replaces the uniform estimate, the window polygon and the one-bounce sun, never adds to them, and takes the binding of the latter (still 16 samplers). Upload: one level per frame through a buffer per frame slot, no waiting. `tests/test_flux.cpp` compares with an independent path tracer in a small room: rms error 10 % by day and 3 % by lamp with 64 cells, 13 % and 4 % with 32; the best uniform value would give 32 % and 14 %. Undo: build without the option, or `--flux 0`. |
 | 2026-12-22 | Motion measured (5.2): TAA no longer shakes with the jitter; two cubes of surroundings that blend over 8 frames in place of one whose faces lag; frosted glass takes 4 / 8 / 12 samples; pictures of the glass are read only inside the box drawn in this frame. New: `--seq --still --fps --pan --track --turn` in the headless showcase, `tools/motion_diff.py`. Undo: revert the commit; only the blend: `kProbeFadeFrames`. |
+| 2026-12-22 | Second look at the glass (5.2). Tank: the way through the water starts at the wall where the ray enters (it began at the point where the unbent eye ray met the bottom) and is solved in the nearest layer, so all levels have it. Dark and bright lines: the march in the cube took thin things (the cut rim of the tank) for what lay behind them; a jump in depth is now an edge to pass. The frame is not read where glass is drawn over it. Phone level: 2 exit steps and a finer march, no dark patches on the ball. Undo: revert the commit. |
