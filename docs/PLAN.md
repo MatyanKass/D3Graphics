@@ -343,7 +343,7 @@ desktop. Temporal reconstruction everywhere.
    blend of the occlusion 100-125. Of a glass pixel: the way to the far side 370-390, reflection 70, the rest the entry, exit and light.
    The milliseconds are for 24 lanes x 4 cores x 800 MHz = 76.8 G lane-clocks a second and 1521 x 702 pixels, without the other passes [NEEDS TEST];
    they halve if every clock also does an addition. Reads of the same pixels: 19-23 a pixel of the picture in the glass views, 3-4 ms at the peak
-   rate, 9-12 at a third of it. So neither is proven to be the limit, and both miss 4 ms: the phone level holds this at about 30 pictures a second at best, and may get nothing that
+   rate, 9-12 at a third of it. So neither is proven to be the limit, and both miss 4 ms; these shaders alone take a third or more of the 33 ms of 30 pictures a second. So the phone level may get nothing that
    runs on every opaque pixel for more than some 50 operations (0.7 ms). Next to try on a real phone: 16-bit arithmetic, which Bifrost
    runs at twice the rate ([Arm](https://developer.arm.com/community/arm-community-blogs/b/mobile-graphics-and-gaming-blog/posts/the-mali-gpu-an-abstract-machine-part-4---the-bifrost-shader-core),
    which also says that a volume read takes twice the cycles of a flat one; it describes G71, not G76).
@@ -351,9 +351,9 @@ desktop. Temporal reconstruction everywhere.
    -0.7 ms, but everything behind clear glass gets soft) and Flux at half resolution (saves little: the way back up costs 4 reads itself).
    **Changes at run time.** Draws may be moved, removed or added from geometry the renderer has, without a call; new vertices, indices or
    materials need `Renderer::sceneChanged()`, which waits for the GPU and uploads the scene whole (a hitch: for loading, not for every
-   frame). Ray tracing steps aside until that call. `tests/test_runtime.cpp` (ctest `runtime`, under validation, lavapipe) adds clear
+   frame). Ray tracing steps aside until that call. `tests/test_runtime.cpp` (ctest `runtime_<mode>_<part>`, under validation, lavapipe) adds clear
    and frosted glass, swaps and removes, moves glass past the eye, resizes from 160 x 20 to 1 x 1, and compares each picture at rest with
-   a renderer started on that scene: at most 0.8 steps of 255, mean over the picture; it takes about 11 minutes on this shared machine. The cube of the surroundings keeps the exposure it
+   a renderer started on that scene: at most 0.8 steps of 255, mean over the picture; each mode is split into four tests, every one makes all changes and compares two of the eight pictures: 55-101 s each, two at a time, up to 215 s with other work on the machine. The cube of the surroundings keeps the exposure it
    was drawn with: after a sudden change of light, glass follows within about 20 frames.
 4. **Shadows through glass**: shadow lookups multiply by transmittance (colored, Beer–Lambert).
    Patterned / frosted glass also widens the penumbra by the spread angle of item 3 — this gives
@@ -654,3 +654,4 @@ Next steps for D3Graphics (in order):
 | 2026-12-22 | Phone cost of glass and Flux cut by about 40 % by count (5.2). Undo: `fluxInfo.w = 1` brings the gloss reads back, `probeQuick` out of `glass_refract.frag` the exact reflections. The lookup starts 0.1 cell towards the eye (0.05 left single bright dots in a corner: walls are stored in twentieths of a cell). |
 | 2026-12-22 | Scenes that change at run time (5.2): draws are known by content, not by place; `Renderer::sceneChanged()` for new geometry and materials. Before, the GPU read past the end of the index buffer, a swap of two draws kept the old glass, the first frosted glass had no blur, and Flux kept the light of a removed thing. Textures, piles and water stay as at the start [OPEN]. Undo: revert the commit. |
 | 2026-12-23 | Arithmetic of glass and opaque pixels counted from the SPIR-V along the path taken (5.2, `tools/shader_cost.py`); noise of materials made cheap and limited to what a pixel can show, 8 blocker reads on phones, early end in full sun shadow. Painted table 1714 -> 888 operations a pixel. Undo: revert the commit; for the look alone, pass 0 as `perPixel` to `fbm` and set `seen = 1` in `materials.glsl`, `nSearch = 12` in `lighting.glsl`. |
+| 2026-12-23 | The run-time test split into four parts per mode (12 tests, 16 with Flux); same comparisons, same limit of 1.0, same 40 frames at rest. Parts that leave a comparison to another one run on for 4 frames there. `d3_runtime_tests` without arguments still does all in one go. Undo: revert the commit. |

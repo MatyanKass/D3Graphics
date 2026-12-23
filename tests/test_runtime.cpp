@@ -1,5 +1,8 @@
 // Glass and other things added, moved and removed while the renderer runs, and the size of the picture changed, on a real
 // Vulkan device under the validation layer. A picture after changes must equal one of a renderer that started with that scene.
+//   d3_runtime_tests [mode [part parts]]    mode: phone, flux, ultra, rt; all of them when left out
+// Every part makes all changes; it compares every parts-th picture, starting with the part-th (from 0). All parts of a mode
+// together make all comparisons.
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -148,19 +151,27 @@ static double differ(const Shot& a, const Shot& b) {  // mean, steps of 255
     return d / (double(a.px.size()) * 0.75);
 }
 
-int main() {
+int main(int argc, char** argv) {
+    const char* only = argc > 1 ? argv[1] : nullptr;
+    const int part = argc > 3 ? std::atoi(argv[2]) : 0, parts = argc > 3 ? std::atoi(argv[3]) : 1;
+    bool known = !only;
+    for (const char* k : {"phone", "flux", "ultra", "rt"}) known = known || std::strcmp(only, k) == 0;
+    if (!known || argc == 3 || argc > 4 || parts < 1 || part < 0 || part >= parts) { std::printf("d3_runtime_tests [mode [part parts]]\n"); return 2; }
     setvbuf(stdout, nullptr, _IOLBF, 0);
     Context ctx;
     ContextDesc cd;
     cd.needSwapchain = false; cd.validation = true; cd.rayTracing = true;
     if (!ctx.init(cd) || !ctx.selectQueue(VK_NULL_HANDLE)) { std::printf("no Vulkan device: skipped\n"); return 77; }
 
-    struct Mode { const char* name; int quality; bool rt, flux; };
-    for (const Mode& mode : {Mode{"phone", 1, false, false}, Mode{"high, Flux", 2, false, true}, Mode{"ultra", 3, false, false}, Mode{"ray tracing", 2, true, false}}) {
+    int modes = 0, compared = 0;
+    struct Mode { const char *key, *name; int quality; bool rt, flux; };
+    for (const Mode& mode : {Mode{"phone", "phone", 1, false, false}, Mode{"flux", "high, Flux", 2, false, true}, Mode{"ultra", "ultra", 3, false, false}, Mode{"rt", "ray tracing", 2, true, false}}) {
+        if (only && std::strcmp(only, mode.key) != 0) continue;
 #ifndef D3_HAVE_FLUX
         if (mode.flux) continue;
 #endif
         if (mode.rt && !ctx.rt.any()) { std::printf("%s: not on this device\n", mode.name); continue; }
+        ++modes;
         const int rt = mode.rt ? 0 : 3;
         // The picture of a renderer that starts with the scene as it is.
         auto fresh = [&](const Scene& s, uint32_t w = 96, uint32_t h = 72) {
@@ -169,14 +180,20 @@ int main() {
             f.size(w, h);
             return f.shot();
         };
-        auto report = [&](const char* what, const Shot& a, const Shot& b) {
-            const double d = differ(a, b);
-            std::printf("%-12s %-46s differs from a fresh start by %.2f of 255\n", mode.name, what, d);
-            CHECK(d < 1.0);
-        };
         Mats m;
         Scene s = room(m);
         Rig g(ctx, s, mode.quality, rt, mode.flux);
+        // Compares, or in the parts that leave this comparison to another one only runs on for a few frames.
+        int step = 0;
+        auto mine = [&](int k) { return k % parts == part; };
+        auto report = [&](const char* what, uint32_t w = 96, uint32_t h = 72) {
+            if (!mine(step++)) { g.run(4); return; }
+            const Shot now = g.shot();
+            const double d = differ(now, fresh(s, w, h));
+            std::printf("%-12s %-46s differs from a fresh start by %.2f of 255\n", mode.name, what, d);
+            CHECK(d < 1.0);
+            ++compared;
+        };
         // After a change without a call: the raster picture is right at once; ray tracing steps aside until it is told.
         auto untold = [&] {
             if (!mode.rt) return;
@@ -186,22 +203,22 @@ int main() {
             g.run(1);
             CHECK(std::strcmp(g.r.rtBackendName(), "off") != 0);
         };
-        const Shot empty = g.shot();
-        report("nothing changed (the measure itself)", empty, fresh(s));
+        Shot empty;
+        if (mine(1)) empty = g.shot();
+        report("nothing changed (the measure itself)");
 
         // New geometry and material: glass where there was none.
         const DrawItem ball = addBox(s, {1.75f, 0.7f, 1.6f}, {2.25f, 1.2f, 2.0f}, m.clear, DrawKind::GlassOuter);
         g.r.sceneChanged();
-        Shot a = g.shot();
-        CHECK(differ(a, empty) > 1.0);
-        report("glass added", a, fresh(s));
+        report("glass added");
+        if (mine(1)) CHECK(differ(g.shot(1), empty) > 1.0);
 
         // The first frosted glass: the copies of the frame need smaller sizes from now on.
         Material fm; fm.albedo = vec3(1.0f); fm.roughness = 0.35f;
         m.frosted = s.addMaterial(fm);
         addBox(s, {2.4f, 0.6f, 1.7f}, {2.9f, 1.3f, 1.74f}, m.frosted, DrawKind::GlassOuter);
         g.r.sceneChanged();
-        report("frosted glass and a material added", g.shot(), fresh(s));
+        report("frosted glass and a material added");
 
         // One goes and another comes in the same frame, from the same geometry: the count stays.
         const size_t at = s.draws.size() - 2;
@@ -210,17 +227,17 @@ int main() {
         copy.model = translate(vec3(-0.9f, 0.1f, 0.2f));
         s.draws.push_back(copy);
         untold();
-        report("one removed, a copy of it added, no call", g.shot(), fresh(s));
+        report("one removed, a copy of it added, no call");
 
         // An opaque thing goes from the middle of the list: all after it move up.
         s.draws.erase(s.draws.begin() + 9);
         untold();
-        report("an opaque box removed from the middle, no call", g.shot(), fresh(s));
+        report("an opaque box removed from the middle, no call");
 
         // Moving every frame, through the edge of the picture and past the eye.
         g.run(24, [&](int i) { s.draws.back().model = translate(vec3(-0.9f + 0.1f * float(i), 0.1f, 0.2f - 0.09f * float(i))) * rotateY(0.1f * float(i)); });
         s.draws.back().model = translate(vec3(-0.5f, 0.1f, 0.0f));
-        report("moved about", g.shot(), fresh(s));
+        report("moved about");
 
         // Sizes, among them a single pixel, with glass in the picture and while it comes and goes.
         for (auto z : {std::pair<uint32_t, uint32_t>{33, 17}, {1, 1}, {160, 20}, {64, 128}}) { g.size(z.first, z.second); g.run(3); }
@@ -228,14 +245,14 @@ int main() {
         s.draws.resize(s.draws.size() - 2);
         g.size(80, 60);
         untold();
-        report("no glass left, another size", g.shot(), fresh(s, 80, 60));
+        report("no glass left, another size", 80, 60);
         s.draws = kept;
         g.set.glassQuality = mode.quality == 3 ? 1 : 3;  // and another quality in between
         g.run(3);
         g.set.glassQuality = mode.quality;
         g.size(96, 72);
         untold();
-        report("glass back, first size", g.shot(), fresh(s));
+        report("glass back, first size");
 
         const DrawItem last = s.draws.back();
         s.draws.clear();  // nothing at all
@@ -246,6 +263,8 @@ int main() {
         g.r.sceneChanged();
         g.run(2);
     }
+    if (!modes) { std::printf("nothing to do: skipped\n"); ctx.shutdown(); return 77; }
+    CHECK(compared > 0);
     ctx.shutdown();
     std::printf("validation: %u errors, %u warnings\n", validationErrorCount(), validationWarningCount());
     CHECK(validationErrorCount() == 0);
