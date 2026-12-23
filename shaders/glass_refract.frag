@@ -203,8 +203,9 @@ vec3 behind(vec3 P, vec3 d, float cone) {
 // Way of a ray through the tank's water, from P just inside a wall in direction d (both in the water). Bottom and surface
 // reflect a flat ray totally, so between them it runs on; unfolded, that is one straight line, and the number of folds says
 // at which height, and whether up or down, it meets the next wall. There it leaves, or is reflected totally as well. The
-// surface counts as flat at the level above P. Changes P and d to where it is outside; returns the water's share.
-vec3 waterWay(inout vec3 P, inout vec3 d) {
+// surface counts as flat at the level above P. Changes P and d to where it is outside; returns the share
+// that the water, the way out into the air and the glass there (`pane`: its absorption times its thickness) let through.
+vec3 waterWay(vec3 pane, inout vec3 P, inout vec3 d) {
     mat3 M = mat3(Wt.toWorld);
     vec3 p = transpose(M) * (P - Wt.toWorld[3].xyz), v = transpose(M) * d;
     v = mix(v, vec3(1e-5), lessThan(abs(v), vec3(1e-5)));
@@ -212,6 +213,7 @@ vec3 waterWay(inout vec3 P, inout vec3 d) {
     float h = max(waterH(ivec2((p.xz / Wt.size.xy + 0.5) * (n - 1.0))), 1e-3), way = 0.0;
     const float nw = kWaterIor.x;
     vec3 o = v;
+    float cosOut = 0.0;  // to the face it leaves by, in the air; 0: it never did
     for (int i = 0; i < 3; ++i) {
         vec2 side = max((sign(v.xz) * wall - p.xz) / v.xz, 0.0);
         float t = min(side.x, side.y);
@@ -220,7 +222,8 @@ vec3 waterWay(inout vec3 P, inout vec3 d) {
         if (ty < t && dot(flat2, flat2) < 1.0) {  // steep: out through the bottom or the surface
             p += v * ty;
             way += ty;
-            o = vec3(flat2.x, sign(v.y) * sqrt(1.0 - dot(flat2, flat2)), flat2.y);
+            cosOut = sqrt(1.0 - dot(flat2, flat2));
+            o = vec3(flat2.x, sign(v.y) * cosOut, flat2.y);
             break;
         }
         float y = p.y + v.y * t, k = floor(y / h);
@@ -233,12 +236,17 @@ vec3 waterWay(inout vec3 P, inout vec3 d) {
         float c2 = 1.0 - dot(across, across);
         float c = sqrt(max(c2, 0.0));
         o = alongX ? vec3(sign(v.x) * c, across) : vec3(across, sign(v.z) * c);
-        if (c2 > 0.0) break;
+        if (c2 > 0.0) { cosOut = c; break; }
         if (alongX) v.x = -v.x; else v.z = -v.z;
     }
     P = Wt.toWorld[3].xyz + M * p;
     d = M * o;
-    return exp(-Wt.absorb.rgb * way);
+    vec3 T = exp(-Wt.absorb.rgb * way);
+    if (cosOut <= 0.0) return T;
+    // Snell at flat, parallel faces: the glass between does not change the angles.
+    float cosIn = sqrt(1.0 - (1.0 - cosOut * cosOut) / (nw * nw)), cosT;
+    float cosPane = sqrt(1.0 - (1.0 - cosOut * cosOut) / (1.52 * 1.52));
+    return T * exp(-pane / cosPane) * (1.0 - fresnelExact(cosIn, nw, cosT));
 }
 // Newton's method on the back faces: where P + d t leaves the glass. uv, z: first guess in the picture.
 // Returns the distance between the last two answers (m).
@@ -340,7 +348,7 @@ void main() {
         // Into the water. Glass and water already drawn stand in the frame where the ray looks for the things behind
         // them, so what lies there comes from the cube.
         vec3 Pw = P1, dw = refract(d1, -N1, n / n2);
-        vec3 w = waterWay(Pw, dw);
+        vec3 w = waterWay(absorb * kThinGlassThickness, Pw, dw);
         float ok, tHit;
         vec2 uv;
         vec3 c = sceneRadiance(Pw, dw, cone, ok, tHit, uv);

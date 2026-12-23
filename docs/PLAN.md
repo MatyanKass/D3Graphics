@@ -246,7 +246,7 @@ desktop. Temporal reconstruction everywhere.
      are there; at levels 2 and 3 the window behind the viewer, reflected once inside, lies over them. RT drops that light. It
      fills most of a ball rightly: once reflected, the ray turns by 2 i - 4 r = -0.63 i for n = 1.52, a third of the front reflection.
    - Tank: even as in RT now ([before and after](renders/glass-second.png): phone before, after, ultra before, after, RT). Its
-     water is bluer than in RT, a pale patch at its left end (table view) is larger, its inner edges and the colours of the far corner
+     water is still a little bluer than in RT (item 5), a pale patch at its left end (table view) is larger, its inner edges and the colours of the far corner
      are missing under water, the surface seen from the side is paler than in RT,
      and streaks stay where rays leave the picture and meet the table at a flat angle in the cube.
    - Edges of thick blocks are soft (filtered normals); glass seen through frosted glass is not blurred by its own distance.
@@ -362,6 +362,17 @@ desktop. Temporal reconstruction everywhere.
    through the glass / water surface, refract in the vertex shader, splat into a light-space
    caustic texture, sample it when shading receivers. Used for the aquarium (water surface
    caustics on walls and floor) and bottles.
+   *Items 4 and 5: design, nothing built* [OPEN]. One small picture seen from the sun (RGBA16F, 512 or less) beside the shadow map, with
+   the light that arrives through glass and water. (a) Colour: glass faces are drawn with multiplying blend, each by exp(-absorption
+   times its way) (1 - R), over the opaque depth. (b) Focus: a grid of points on glass and water is moved along the refracted sun ray to
+   the opaque depth behind it; each triangle adds area before / area after, which is the brightening of a lens. For water the grid is the height field.
+   Drawn anew only when sun, glass or water moves. Read once next to the sun shadow, where that says "lit"; one place holds one receiver, so
+   what lies behind it in the same ray gets the same light. Phones: colour only, or off (5.2, 50 operations left). To be
+   compared with the RT picture, whose sun ray today also meets opaque things only, so it needs coloured shadow rays first.
+   *Water colour, 2026-12-23*: with the same light in the room (no Flux) the mirrored band in the tank differs from RT by (3, 3, 6) steps
+   of 255, before (5, 4, 8): the way out through the far wall now loses its Fresnel part and the colour of the glass. With Flux the band is brown where
+   RT is blue; that is not the water: the band mirrors the upper wall, which Flux and the raster frame show warm, while RT lights what
+   lies outside the picture with the uniform estimate. The way through the bottom pane is still not counted.
 6. **Surface layers** on any glass: dirt (albedo + roughness), smudges / fingerprints (roughness
    + slight normal), dust (top-facing), condensation (droplet normal map + roughness), **scratches**
    (a scratch layer with direction: each scratch glints as a line toward the light — anisotropic
@@ -655,3 +666,4 @@ Next steps for D3Graphics (in order):
 | 2026-12-22 | Scenes that change at run time (5.2): draws are known by content, not by place; `Renderer::sceneChanged()` for new geometry and materials. Before, the GPU read past the end of the index buffer, a swap of two draws kept the old glass, the first frosted glass had no blur, and Flux kept the light of a removed thing. Textures, piles and water stay as at the start [OPEN]. Undo: revert the commit. |
 | 2026-12-23 | Arithmetic of glass and opaque pixels counted from the SPIR-V along the path taken (5.2, `tools/shader_cost.py`); noise of materials made cheap and limited to what a pixel can show, 8 blocker reads on phones, early end in full sun shadow. Painted table 1714 -> 888 operations a pixel. Undo: revert the commit; for the look alone, pass 0 as `perPixel` to `fbm` and set `seen = 1` in `materials.glsl`, `nSearch = 12` in `lighting.glsl`. |
 | 2026-12-23 | The run-time test split into four parts per mode (12 tests, 16 with Flux); same comparisons, same limit of 1.0, same 40 frames at rest. Parts that leave a comparison to another one run on for 4 frames there. `d3_runtime_tests` without arguments still does all in one go. Undo: revert the commit. |
+| 2026-12-23 | Tank: a ray that leaves through the far wall loses the Fresnel part and the absorption of that pane (5.2 item 5). Coloured shadows and caustics put off, design noted under items 4 and 5. Undo: revert the commit. |
