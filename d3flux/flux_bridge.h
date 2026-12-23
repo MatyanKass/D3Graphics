@@ -12,7 +12,6 @@ struct Surface {
     float albedo[3];
     float exitance[3];   // W/m^2 that it shines by itself
     float through;       // > 0: lets this share of light pass straight
-    bool solid;          // clear only: a pane 5 mm thick (addPane), not a mesh of one skin
 };
 struct Lights {
     float eye[3];

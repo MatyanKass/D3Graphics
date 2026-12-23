@@ -490,16 +490,19 @@ mirrors it. rms error against a path tracer, old -> new:
 
 Wanted in D3 Physics, exactly:
 
-1. `Flux::fillTexture`: one more block of `cells` slices per texture that says, per cell and axis, how far the nearest surface is
-   towards both neighbours (`Field::open` and `Field::cut`; our packing: `indirect_volume.h`). We read them through the private
-   header `flux_impl.h`, which breaks with any change inside.
-2. A leak in the solver: 2 cm wall at x = 3 in a closed room 6 x 2.5 x 3 m, cells of 0.125 m, lamp on one side. The cells behind
-   it, next to the floor, hold up to 12 lx where the lit side has 47; at half height 0.2-1.4 lx. With 0.25 m cells: 0. Running the wall
-   into the floor changes nothing. Cause not found [OPEN]. `d3_flux_tests` prints it as KNOWN.
-3. Clear meshes (cloth, single panes) must weaken the light of the sky in the sweeps as they do the sun's; a mesh of one skin
-   weakens by half of its thickness. The window is therefore a 5 mm box here.
-4. `shaders/flux_sample.glsl` for Vulkan: `layout(set, binding)`, a uniform block in place of loose uniforms, `textureLod`. Its
-   advice to read one cell off the surface hits the estimate from the lattice of every fourth cell: read the first cell in front.
+1. Done 2026-12-23 (D3 Physics f477f0c): `textureInfo(true)` and `fillTexture(level, out, true)` give the places of surfaces in our
+   packing; the private header `flux_impl.h` is no longer used. D3 Physics from f477f0c on is needed.
+2. Done (683e6f2): the solver no longer leaks through thin walls. Dark room behind a 2 cm wall, 64 cells: 3.9 lx -> 0.000 lx, lit side
+   39 lx; `d3_flux_tests` now demands less than 1 % at 64 cells too.
+3. Done: a clear mesh that is not closed counts as a whole pane, for the sun and for the sweeps. We charged it twice: under a cloth that lets half
+   of the sun through there was 0.249 of the light, now 0.495 (new test). The window stays the 5 mm box it was; it need not be one.
+4. Done (79e4521): `flux_sample.glsl` for Vulkan, reading the first cell in front. We keep `shaders/flux.glsl`: with its `fluxPlace` in our
+   shader an opaque pixel costs 167-190 operations more (empty room 620 -> 804, table 888 -> 1075) and a read, for the same picture (mean
+   0.02 of 255 at most, single pixels 19); it also has no gloss from shared sides, no fade between levels, and lies in a
+   repository that a build without Flux does not have. Its look round outer edges is taken over (the cell across, behind both walls), with one
+   case more: where one wall and then another one is crossed, the way leads over the other neighbour first. Before, the floor within 12 cm of
+   a dark side of a box with the lamp in it read up to 249 lx, as much as inside; now 0.000 lx at 64 cells, 0.1 at 32 (new test). By reading, not run:
+   `fluxPlace` in D3 Physics lacks that second case. Price: 65-78 operations and one read a pixel (room 620 -> 685, table 888 -> 956).
 5. Values of the first layer: more or better spread directions per cycle, so that even walls have no blotches after `settle(8)`.
    Here `settleCycles` is 16 at the start (twice the time), 48 at rest, `movingAverage` 16.
 6. `setSun`: a sun that creeps every frame keeps the solver awake and its average short. We tell it only steps of 0.1 degree.
@@ -667,3 +670,4 @@ Next steps for D3Graphics (in order):
 | 2026-12-23 | Arithmetic of glass and opaque pixels counted from the SPIR-V along the path taken (5.2, `tools/shader_cost.py`); noise of materials made cheap and limited to what a pixel can show, 8 blocker reads on phones, early end in full sun shadow. Painted table 1714 -> 888 operations a pixel. Undo: revert the commit; for the look alone, pass 0 as `perPixel` to `fbm` and set `seen = 1` in `materials.glsl`, `nSearch = 12` in `lighting.glsl`. |
 | 2026-12-23 | The run-time test split into four parts per mode (12 tests, 16 with Flux); same comparisons, same limit of 1.0, same 40 frames at rest. Parts that leave a comparison to another one run on for 4 frames there. `d3_runtime_tests` without arguments still does all in one go. Undo: revert the commit. |
 | 2026-12-23 | Tank: a ray that leaves through the far wall loses the Fresnel part and the absorption of that pane (5.2 item 5). Coloured shadows and caustics put off, design noted under items 4 and 5. Undo: revert the commit. |
+| 2026-12-23 | Flux through its public calls only (7.1, items 1-4); the 1 % check on light behind a thin wall holds at 64 cells; no light round outer edges; cloth no longer too dark. Undo: revert the commit (needs `flux_impl.h` again); for the edges alone, take the last part of `fluxPlace` out of `shaders/flux.glsl`. |

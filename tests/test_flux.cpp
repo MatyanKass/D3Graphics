@@ -33,17 +33,57 @@ static vec3 sample(const IndirectVolume::Info& in, const std::vector<uint32_t>& 
         near();
         bool closed = true, moved = false;
         int to[3] = {cell[0], cell[1], cell[2]};
+        bool first[3] = {}, more[3], again = false, back = false;
         for (int k = 0; k < 3; ++k) {
             closed = closed && way[k][0] < 21 && way[k][1] < 21;
-            if (std::fabs(n[k]) <= 0.7f && std::fabs(f[k]) >= 0.05f * float(way[k][f[k] < 0])) { to[k] += f[k] < 0 ? -1 : 1; moved = true; }
+            if (std::fabs(n[k]) <= 0.7f && std::fabs(f[k]) >= 0.05f * float(way[k][f[k] < 0])) { to[k] += f[k] < 0 ? -1 : 1; moved = first[k] = true; }
         }
-        if (moved) { for (int k = 0; k < 3; ++k) cell[k] = to[k]; look(); }
+        const auto cut = [&](int k) { return std::fabs(n[k]) <= 0.7f && std::fabs(f[k]) >= 0.05f * float(way[k][f[k] < 0]); };
+        if (moved) {
+            const int home[3] = {cell[0], cell[1], cell[2]};
+            for (int k = 0; k < 3; ++k) cell[k] = to[k];
+            look();
+            for (int k = 0; k < 3; ++k) { more[k] = !first[k] && cut(k); again = again || more[k]; }
+            if (again) {  // round an outer edge: over the other neighbour first
+                for (int k = 0; k < 3; ++k) cell[k] = home[k] + (more[k] ? (f[k] < 0 ? -1 : 1) : 0);
+                look();
+                for (int k = 0; k < 3; ++k) { to[k] = cell[k]; if (first[k] && cut(k)) { to[k] += f[k] < 0 ? -1 : 1; back = true; } }
+                if (back) { for (int k = 0; k < 3; ++k) cell[k] = to[k]; look(); }
+            }
+        }
         else if (closed) { q = inside(q + n * 0.5f); near(); }
         const float top = std::fmax(std::fabs(n.x), std::fmax(std::fabs(n.y), std::fabs(n.z)));
         float s = clampf((top - 0.9f) / 0.09f, 0, 1);
         s = s * s * (3 - 2 * s);
         f = f - n * (dot(f, n) * s);
-        for (int k = 0; k < 3; ++k) at[k] = float(cell[k]) + 0.5f + (way[k][f[k] < 0] < 21 ? 0.0f : clampf(f[k], -0.5f, 0.5f));
+        const auto open = [&] { for (int k = 0; k < 3; ++k) f[k] = way[k][f[k] < 0] < 21 ? 0.0f : clampf(f[k], -0.5f, 0.5f); };
+        open();
+        // Round an outer edge: the cell across, seen from the neighbour that counts most.
+        const float ax = std::fabs(f.x), ay = std::fabs(f.y), az = std::fabs(f.z), big = std::fmax(ax, std::fmax(ay, az));
+        if (ax + ay + az - big >= 0.001f) {
+            const vec3 keep = f;
+            const int m = ax == big ? 0 : ay == big ? 1 : 2, home[3] = {cell[0], cell[1], cell[2]};
+            const auto sgn = [&](int k) { return keep[k] < 0 ? -1 : 1; };
+            const auto crosses = [&](int k) { return keep[k] != 0 && std::fabs(keep[k]) >= 0.05f * float(way[k][keep[k] < 0]); };
+            cell[m] += sgn(m);
+            look();
+            bool over[3] = {}, any = false, shut[3];
+            for (int k = 0; k < 3; ++k) {
+                shut[k] = k != m && way[k][keep[k] < 0] < 21;
+                over[k] = k != m && std::fabs(n[k]) <= 0.7f && crosses(k);
+                any = any || over[k];
+            }
+            bool behind = false;
+            if (any) {
+                for (int k = 0; k < 3; ++k) cell[k] = home[k] + (over[k] ? sgn(k) : 0);
+                look();
+                behind = crosses(m);
+            }
+            for (int k = 0; k < 3; ++k) cell[k] = home[k] + (behind && (k == m || over[k]) ? sgn(k) : 0);
+            if (behind) { look(); f = f - n * (dot(f, n) * s); open(); }
+            else for (int k = 0; k < 3; ++k) f[k] = shut[k] ? 0.0f : keep[k];
+        }
+        for (int k = 0; k < 3; ++k) at[k] = float(cell[k]) + 0.5f + f[k];
         vec3 sum(0.0f);
         for (int a = 0; a < 3; ++a) {
             if (n[a] * n[a] < 0.004f) continue;
@@ -262,11 +302,81 @@ int main() {
                 }
                 CHECK(double(luminance(sample(in, tex, p.p, p.n, dark))) <= 1.01 * own + 1e-3);
             }
-            // Flux itself lets a tenth of the light through beside the edges of this wall at 64 cells (docs/PLAN.md, 7.1): no
-            // lookup can take that back, so the whole way from lamp to pixel is only checked where Flux is tight.
-            if (cells == 32) CHECK(most < 0.01 * least);
-            else if (most >= 0.01 * least) std::printf("KNOWN: Flux leaks %.1f %% through a 2 cm wall at %d cells\n", 100 * most / least, cells);
+            CHECK(most < 0.01 * least);  // the whole way from the lamp to the pixel
         }
+    }
+    // A closed box of 2 cm walls with the lamp in it, at several places between the cells: the floor round its outer edges stays dark.
+    for (int cells : {64, 32}) {
+        double most = 0, least = 1e30;
+        for (int turn = 0; turn < 4; ++turn) {
+            Scene two;
+            const uint32_t white = two.addMaterial([] { Material m; m.albedo = vec3(0.7f); return m; }());
+            two.room = s.room;
+            two.room.windowMin = two.room.windowMax = {0, 0, 0};
+            const float x = 1.5f + 0.037f * float(turn), z = 1.2f + 0.053f * float(turn), w = 0.02f, top = 1.5f;
+            MeshBuilder k;
+            k.box({-t, -t, -t}, {4 + t, 0, 3.5f + t}); two.add(k, white);
+            k.box({-t, 2.7f, -t}, {4 + t, 2.7f + t, 3.5f + t}); two.add(k, white);
+            k.box({-t, 0, -t}, {0, 2.7f, 3.5f + t}); two.add(k, white);
+            k.box({4, 0, -t}, {4 + t, 2.7f, 3.5f + t}); two.add(k, white);
+            k.box({0, 0, -t}, {4, 2.7f, 0}); two.add(k, white);
+            k.box({0, 0, 3.5f}, {4, 2.7f, 3.5f + t}); two.add(k, white);
+            k.box({x, 0, z}, {x + 1, top, z + w}); two.add(k, white);
+            k.box({x, 0, z + 1 - w}, {x + 1, top, z + 1}); two.add(k, white);
+            k.box({x, 0, z + w}, {x + w, top, z + 1 - w}); two.add(k, white);
+            k.box({x + 1 - w, 0, z + w}, {x + 1, top, z + 1 - w}); two.add(k, white);
+            k.box({x, top, z}, {x + 1, top + w, z + 1}); two.add(k, white);
+            IndirectLights in_ = night;
+            in_.lampPos = {x + 0.5f, 1.3f, z + 0.5f};
+            FluxOptions o;
+            o.cells = cells; o.cellSize = 8.0f / float(cells);
+            auto v = makeFluxVolume(two, o);
+            v->update(in_);
+            const auto tex = texture(*v);
+            const auto in = v->info();
+            for (int corner = 0; corner < 4; ++corner) {
+                const float sx = corner & 1 ? 1.0f : -1.0f, sz = corner & 2 ? 1.0f : -1.0f;
+                const vec3 edge(x + 0.5f + 0.5f * sx, 0, z + 0.5f + 0.5f * sz);
+                const vec3 outside = edge + vec3(sx, 1.4f, sz), inside(x + 0.5f, 1.0f, z + 0.5f);
+                for (int i = -12; i <= 12; ++i) for (int j = -12; j <= 12; ++j) {
+                    const vec3 p = edge + vec3(float(i) * sx, 0, float(j) * sz) * 0.01f;
+                    if (i >= -2 && j >= -2 && i <= 0 && j <= 0) continue;  // in the walls
+                    if (i > 0 || j > 0) most = std::fmax(most, double(luminance(sample(in, tex, p, {0, 1, 0}, outside))));
+                    else if (i < -2 && j < -2) least = std::fmin(least, double(luminance(sample(in, tex, p, {0, 1, 0}, inside))));
+                }
+            }
+        }
+        std::printf("%d cells, floor round a box with the lamp in it: at most %.3f lx, inside at least %.1f lx\n", cells, most, least);
+        CHECK(least > 1);
+        CHECK(most < 0.01 * least);
+    }
+    // A cloth over a room without a roof, sun from above: half of the light passes, so all light inside is halved.
+    {
+        double inside[2];
+        for (int cloth = 0; cloth < 2; ++cloth) {
+            Scene two;
+            const uint32_t white = two.addMaterial([] { Material m; m.albedo = vec3(0.7f); return m; }());
+            const uint32_t sheet = two.addMaterial([] { Material m; m.albedo = vec3(1.0f); m.transmission = 0.5f; return m; }());
+            two.room = s.room;
+            two.room.windowMin = two.room.windowMax = {0, 0, 0};
+            MeshBuilder k;
+            k.box({-t, -t, -t}, {4 + t, 0, 3.5f + t}); two.add(k, white);
+            k.box({-t, 0, -t}, {0, 2.7f, 3.5f + t}); two.add(k, white);
+            k.box({4, 0, -t}, {4 + t, 2.7f, 3.5f + t}); two.add(k, white);
+            k.box({0, 0, -t}, {4, 2.7f, 0}); two.add(k, white);
+            k.box({0, 0, 3.5f}, {4, 2.7f, 3.5f + t}); two.add(k, white);
+            if (cloth) { k.quad({-t, 2.71f, -t}, {0, 0, 3.5f + 2 * t}, {4 + 2 * t, 0, 0}); two.add(k, sheet); }
+            IndirectLights noon = day;
+            noon.toSun = {0, 1, 0};
+            noon.skyZenith = noon.skyHorizon = noon.skyGround = vec3(0.0f);
+            FluxOptions o;
+            o.cells = 32; o.cellSize = 0.25f;
+            auto v = makeFluxVolume(two, o);
+            v->update(noon);
+            inside[cloth] = double(luminance(v->meanAt({2, 1.2f, 1.75f})));
+        }
+        std::printf("under a cloth that lets half through: %.3f of the light without it\n", inside[1] / inside[0]);
+        CHECK(std::fabs(inside[1] / inside[0] - 0.5) < 0.05);
     }
     // The light follows: the lamp goes out, and a draw that moves is taken over.
     FluxOptions o;

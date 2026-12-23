@@ -78,7 +78,7 @@ private:
     std::vector<fluxbridge::Surface> rows_;  // what Flux was told
     std::vector<Entry> entries_;  // per draw
     static bool same(const fluxbridge::Surface& a, const fluxbridge::Surface& b) {
-        return std::memcmp(a.albedo, b.albedo, sizeof a.albedo) == 0 && std::memcmp(a.exitance, b.exitance, sizeof a.exitance) == 0 && a.through == b.through && a.solid == b.solid;
+        return std::memcmp(a.albedo, b.albedo, sizeof a.albedo) == 0 && std::memcmp(a.exitance, b.exitance, sizeof a.exitance) == 0 && a.through == b.through;
     }
     bool first_ = true, pane_ = false;
     FluxVolumeStats stats_;
@@ -115,7 +115,6 @@ private:
             row_.push_back(at);
         }
         rows[1] = {};
-        rows[1].solid = true;
         rows[1].through = 0.80f;  // Renderer: diffuse transmittance of the window
         // Only what differs: a material that is told again, even the same, makes Flux start its averages anew.
         for (size_t r = 1; r < rows.size(); ++r)

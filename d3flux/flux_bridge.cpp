@@ -6,7 +6,6 @@
 #include "d3/core/jobs.h"
 #include "d3/physics/d3/flux.h"
 #include "d3/physics/d3/world.h"
-#include "d3physics/src/d3/flux_impl.h"  // only for Bridge::fill(): where walls stand between cells is not in the public header yet
 
 namespace fluxbridge {
 using namespace d3;
@@ -42,9 +41,8 @@ void Bridge::setSurface(int index, const Surface& s) {
     if (s.through > 0) {
         // Reflection is in `through` already: index of refraction 1, the rest is absorption.
         m.clear = true; m.ior = 1; m.wallThickness = 0.005f;
-        // Flux takes a mesh for one of the two skins of a sheet and charges the sun half the thickness for it. (The light of
-        // the sky passes such a mesh unweakened: its sweeps know only the thickness of solids.)
-        const float a = -std::log(std::fmin(s.through, 0.999f)) / (s.solid ? m.wallThickness : 0.5f * m.wallThickness);
+        // Flux takes a mesh that is not closed for a whole pane of this thickness; of a closed one each side counts half.
+        const float a = -std::log(std::fmin(s.through, 0.999f)) / m.wallThickness;
         m.absorption = {a, a, a, a};
     }
     d_->flux.setMaterial(uint8_t(index), m);
@@ -106,7 +104,7 @@ void Bridge::update(const Lights& l, int settleCycles) {
     d.first = false;
 }
 Layout Bridge::layout() const {
-    const FluxTextureInfo t = d_->flux.textureInfo();
+    const FluxTextureInfo t = d_->flux.textureInfo(true);
     const DVec3 o = d_->flux.origin();
     Layout r{};
     r.cells = t.cells; r.levels = t.levels;
@@ -119,41 +117,7 @@ Layout Bridge::layout() const {
     return r;
 }
 uint32_t Bridge::version(int level) const { return d_->flux.textureVersion(level); }
-void Bridge::fill(int level, uint32_t* out) const {
-    d_->flux.fillTexture(level, out);
-    const auto& levels = d_->flux.data().levels;
-    if (level < 0 || size_t(level) >= levels.size()) return;
-    const flux::Field& f = levels[size_t(level)]->light.field;
-    const FluxTextureInfo t = d_->flux.textureInfo();
-    const int n = t.cells;
-    const uint32_t exponent = 20u << 27;  // RGB9_E5: a step of the mantissa is 1/16
-    const size_t W = size_t(t.width), H = size_t(t.height), N = size_t(n);
-    uint32_t* block = out + size_t(level % 3 * n) + W * (size_t(level / 3 * n) + H * size_t(n * t.levels));
-    // How far a surface is from the centre of cell c on the way to its neighbour o, in twentieths; side: 0 +x, 1 -x, 2 +y ..
-    auto wall = [&](size_t c, size_t o, size_t lower, int side) -> uint32_t {
-        if (f.open[lower] >> (side >> 1) & 1) return 21;
-        const int32_t mine = f.probe[c], other = f.probe[o];
-        if (mine >= 0 && f.cut[size_t(mine) * 6 + size_t(side)] < 255) return uint32_t(f.cut[size_t(mine) * 6 + size_t(side)] * 20 + 127) / 255;
-        // Seen only from over there: this centre is inside of something.
-        if (other >= 0 && f.cut[size_t(other) * 6 + size_t(side ^ 1)] < 255) return 20 - uint32_t(f.cut[size_t(other) * 6 + size_t(side ^ 1)] * 20 + 127) / 255;
-        return 20;
-    };
-    const size_t step[3] = {1, N, N * N};
-    for (int z = 0; z < n; ++z) for (int y = 0; y < n; ++y) {
-        uint32_t* row = block + W * (size_t(y) + H * size_t(z));
-        for (int x = 0; x < n; ++x) {
-            const size_t c = size_t(f.cellOf(x, y, z));
-            const int at[3] = {x, y, z};
-            uint32_t v = exponent;
-            for (int a = 0; a < 3; ++a) {
-                const uint32_t plus = at[a] + 1 < n && f.valid ? wall(c, c + step[a], c, 2 * a) : 21;
-                const uint32_t minus = at[a] > 0 && f.valid ? wall(c, c - step[a], c - step[a], 2 * a + 1) : 21;
-                v |= (plus + 22 * minus) << (9 * a);
-            }
-            row[x] = v;
-        }
-    }
-}
+void Bridge::fill(int level, uint32_t* out) const { d_->flux.fillTexture(level, out, true); }
 void Bridge::mean(const float p[3], float out[3]) const {
     static const Vec3 kSides[6] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
     Radiant sum;
