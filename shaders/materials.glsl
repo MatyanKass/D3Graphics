@@ -34,20 +34,36 @@ float hash12(vec2 p) {
     p3 += dot(p3, p3.yzx + 33.33);
     return fract((p3.x + p3.y) * p3.z);
 }
-float vnoise(vec3 p) {
-    vec3 i = floor(p), f = fract(p);
-    vec3 u = f * f * (3.0 - 2.0 * f);
-    float n000 = hash13(i), n100 = hash13(i + vec3(1, 0, 0));
-    float n010 = hash13(i + vec3(0, 1, 0)), n110 = hash13(i + vec3(1, 1, 0));
-    float n001 = hash13(i + vec3(0, 0, 1)), n101 = hash13(i + vec3(1, 0, 1));
-    float n011 = hash13(i + vec3(0, 1, 1)), n111 = hash13(i + vec3(1, 1, 1));
-    return mix(mix(mix(n000, n100, u.x), mix(n010, n110, u.x), u.y),
-               mix(mix(n001, n101, u.x), mix(n011, n111, u.x), u.y), u.z);
+// Value noise in x, its slope in yzw. The eight corners share what depends on one axis only: the same numbers as hash13 at
+// every corner, for half the arithmetic.
+float cornerHash(vec3 p) {
+    p += dot(p, p.zyx + 31.32);
+    return fract((p.x + p.y) * p.z);
 }
-float fbm(vec3 p) {
-    float s = 0.0, a = 0.5;
-    for (int i = 0; i < 4; ++i) { s += a * vnoise(p); p = p * 2.03 + 17.1; a *= 0.5; }
+vec4 vnoiseSlope(vec3 p) {
+    vec3 i = floor(p), f = p - i;
+    vec3 u = f * f * (3.0 - 2.0 * f), du = 6.0 * f * (1.0 - f);
+    vec3 a = fract(i * 0.1031), b = fract((i + 1.0) * 0.1031);
+    vec4 z0 = vec4(cornerHash(a), cornerHash(vec3(b.x, a.yz)), cornerHash(vec3(a.x, b.y, a.z)), cornerHash(vec3(b.xy, a.z)));
+    vec4 z1 = vec4(cornerHash(vec3(a.xy, b.z)), cornerHash(vec3(b.x, a.y, b.z)), cornerHash(vec3(a.x, b.yz)), cornerHash(b));
+    vec4 m = mix(z0, z1, u.z), d = z1 - z0;
+    vec2 x = mix(m.xz, m.yw, u.x), e = mix(d.xz, d.yw, u.x);
+    return vec4(mix(x.x, x.y, u.y), du * vec3(mix(m.y - m.x, m.w - m.z, u.y), x.y - x.x, mix(e.x, e.y, u.y)));
+}
+float vnoise(vec3 p) { return vnoiseSlope(p).x; }
+// Four octaves. perPixel: cells of the first octave under one pixel. An octave whose cells are smaller than two pixels fades
+// to its mean and is not computed: it could only flicker.
+float fbm(vec3 p, float perPixel) {
+    float s = 0.46875, a = 0.5;
+    for (int i = 0; i < 4 && perPixel < 1.0; ++i) {
+        s += a * (vnoise(p) - 0.5) * min(1.0 / max(perPixel, 1e-6) - 1.0, 1.0);
+        p = p * 2.03 + 17.1; a *= 0.5; perPixel *= 2.03;
+    }
     return s;
+}
+// Width of a pixel (m) at P, for a surface that faces the eye.
+float pixelWidth(vec3 P) {
+    return distance(P, F.camPos.xyz) * 2.0 * F.screen.w / length(vec3(F.viewProj[0][1], F.viewProj[1][1], F.viewProj[2][1]));
 }
 
 // Normal mapping without stored tangents: cotangent frame from screen derivatives
@@ -86,6 +102,7 @@ void evalMaterialUv(uint id, vec3 P, vec2 uvIn, inout vec3 N, out vec3 albedo, o
     float sc = m.params.z;
     vec3 q = P * sc + m.params.w * 13.7;
     float var = m.tint.w;
+    float px = pat == PAT_PLAIN ? 0.0 : pixelWidth(P);
 
     if (pat == PAT_PLANKS) {
         // 1.2 x 0.2 m planks along X, staggered rows, per-plank tone and grain.
@@ -95,7 +112,7 @@ void evalMaterialUv(uint id, vec3 P, vec2 uvIn, inout vec3 N, out vec3 albedo, o
         float col = floor((p.x + off) / 1.2);
         vec2 local = vec2(fract((p.x + off) / 1.2), fract(p.y / 0.2));
         float tone = hash12(vec2(col, row) + m.params.w);
-        float grain = fbm(vec3(p.x * 2.0, p.y * 60.0, tone * 10.0));
+        float grain = fbm(vec3(p.x * 2.0, p.y * 60.0, tone * 10.0), 60.0 * px);
         float rings = sin((p.y * 40.0 + grain * 6.0) * 3.0) * 0.5 + 0.5;
         albedo = mix(m.albedoRough.rgb, m.tint.rgb, clamp(tone * 0.7 + rings * 0.25 + grain * 0.2, 0.0, 1.0));
         float seam = min(min(local.x, 1.0 - local.x) * 1.2, min(local.y, 1.0 - local.y) * 0.2);
@@ -104,12 +121,15 @@ void evalMaterialUv(uint id, vec3 P, vec2 uvIn, inout vec3 N, out vec3 albedo, o
         rough = mix(0.75, m.albedoRough.a, groove) + (grain - 0.5) * 0.1;
     } else if (pat == PAT_PAINT) {
         // Roller "orange peel": low-amplitude bumps, roughness varies with them.
-        float n = fbm(q * 1.0);
-        float n2 = vnoise(q * 7.0);
+        float n = fbm(q, sc * px);
         albedo *= 1.0 + (n - 0.5) * var;
-        rough = clamp(rough + (n2 - 0.5) * 0.12, 0.05, 1.0);
-        vec3 g = vec3(vnoise(q * 7.0 + vec3(0.37, 0, 0)), vnoise(q * 7.0 + vec3(0, 0.37, 0)), vnoise(q * 7.0 + vec3(0, 0, 0.37))) - n2;
-        N = normalize(N - (g - N * dot(g, N)) * 0.35);
+        float seen = clamp(1.0 / max(7.0 * sc * px, 1e-6) - 1.0, 0.0, 1.0);
+        if (seen > 0.0) {
+            vec4 bump = vnoiseSlope(q * 7.0) * seen;
+            rough = clamp(rough + (bump.x - 0.5 * seen) * 0.12, 0.05, 1.0);
+            vec3 g = bump.yzw * 0.37;
+            N = normalize(N - (g - N * dot(g, N)) * 0.35);
+        }
     } else if (pat == PAT_FABRIC) {
         vec3 a = abs(N);
         vec2 uv = a.y > 0.5 ? P.xz : (a.x > 0.5 ? P.zy : P.xy);
@@ -117,17 +137,17 @@ void evalMaterialUv(uint id, vec3 P, vec2 uvIn, inout vec3 N, out vec3 albedo, o
         float wx = sin(uv.x * 2.0 * PI) * 0.5 + 0.5;
         float wy = sin(uv.y * 2.0 * PI) * 0.5 + 0.5;
         float weave = mix(wx, wy, step(0.5, fract(floor(uv.x) * 0.5 + floor(uv.y) * 0.5)));
-        float n = fbm(vec3(uv * 0.05, m.params.w));
+        float n = fbm(vec3(uv * 0.05, m.params.w), 0.05 * sc * px);
         albedo = mix(m.albedoRough.rgb, m.tint.rgb, n * var) * (0.8 + 0.2 * weave);
         rough = 0.9;
     } else if (pat == PAT_WOODGRAIN) {
-        float g = fbm(vec3(P.x * 1.5, P.y * 20.0, P.z * 1.5) * sc + m.params.w);
+        float g = fbm(vec3(P.x * 1.5, P.y * 20.0, P.z * 1.5) * sc + m.params.w, 20.0 * sc * px);
         float rings = sin(g * 40.0) * 0.5 + 0.5;
         albedo = mix(m.albedoRough.rgb, m.tint.rgb, rings * var);
         rough = clamp(rough + (g - 0.5) * 0.15, 0.05, 1.0);
     } else if (pat == PAT_GROUND) {
-        float n = fbm(q * 0.5);
-        float n2 = fbm(q * 4.0);
+        float n = fbm(q * 0.5, 0.5 * sc * px);
+        float n2 = fbm(q * 4.0, 4.0 * sc * px);
         albedo = mix(m.albedoRough.rgb, m.tint.rgb, smoothstep(0.35, 0.65, n)) * (0.85 + 0.3 * n2);
     } else if (pat == PAT_FACADE) {
         // Window grid: 3 m floors, 2.5 m bays; dark glazing that reflects.

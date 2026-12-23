@@ -316,7 +316,7 @@ desktop. Temporal reconstruction everywhere.
    ([Android Authority](https://androidauthority.com/arm-mali-g76-gpu-deep-dive-870897)), both seen only in a search excerpt, the
    pages did not open. Trilinear costs twice bilinear
    ([Arm forum](https://community.arm.com/support-forums/f/mobile-graphics-and-gaming-forum/54081/mali-offline-compiler---arithmetics-cycles-vs-texture-cycles));
-   that a volume read does too is our assumption, as is that a third of the peak rate is reached. 1521 x 702 shaded pixels (Medium):
+   that a volume read does too is what Arm says of G71 (link below); our assumption is that a third of the peak rate is reached. 1521 x 702 shaded pixels (Medium):
 
    | ms, by reads | Flux | glass | first copy, faces | sum |
    |---|---|---|---|---|
@@ -324,9 +324,30 @@ desktop. Temporal reconstruction everywhere.
    | table | 3.6 -> 1.3 | 2.5 -> 2.0 | 1.2 | 7.3 -> 4.5 |
    | tank, plus a second copy for the water | 3.9 -> 1.4 | 1.4 -> 1.1 | 1.4 | 6.7 -> 3.9 |
 
-   Arithmetic runs beside the reads and may be what limits: Flux 166 scalar operations on a flat wall (counted in the SPIR-V), 1.0-2.0 ms
-   for the picture at two or one operation per lane and clock; glass 5100 in the whole shader, how many a pixel runs was not counted,
-   so 4 ms is met by the count of reads only. Low (scale 0.5) takes 0.6 of all this. Not done: a copy at half resolution (about
+   **Arithmetic, counted along the path each pixel takes** (`tools/shader_cost.py` puts counters into the compiled SPIR-V; scalar
+   operations, sin/cos 6, pow 9, atan 12 are our prices; everything in the pixel's own shader, sun shadow and material included; phone
+   level with Flux, 480 x 222), before -> after:
+
+   | view | glass: share, operations, reads | opaque: share, operations, reads | ms at one operation per lane and clock |
+   |---|---|---|---|
+   | glass_lab | 16 %, 941 -> 939, 20.1 -> 19.7 | 83 %, 660 -> 635, 20.2 -> 17.1 | 9.6 -> 9.4 |
+   | table | 20 %, 1091 -> 1089, 23.5 -> 22.7 | 76 %, 1714 -> 888, 26.3 -> 23.3 | 21.2 -> 12.4 |
+   | tank | 10 %, 1041 -> 1039, 21.9 -> 21.3 | 86 %, 1162 -> 699, 18.9 -> 17.6 | 15.4 -> 9.9 |
+   | empty room | none | 96 %, 620 -> 620, 12.2 -> 12.2 | 8.3 -> 8.3 |
+
+   Dear was not glass but the noise of painted surfaces, up to 1700 operations a pixel. The eight corners of a noise cell now share
+   their work, its slope comes from the formula in place of three more noises, and octaves with cells under two pixels fade out (they
+   could only flicker). The sun shadow searches with 8 reads on phones in place of 12 and stops early in full shadow. Pictures: mean
+   change at most 0.08 of 255 at noon, single pixels up to 30 on edges of sun light; the grain of the painted table in low sun is gone.
+   Wood grain (no model uses it now) loses its finest rings far away. What is left of an opaque pixel (views above): Flux 230-270 operations, sun and its shadow 100-270, the
+   blend of the occlusion 100-125. Of a glass pixel: the way to the far side 370-390, reflection 70, the rest the entry, exit and light.
+   The milliseconds are for 24 lanes x 4 cores x 800 MHz = 76.8 G lane-clocks a second and 1521 x 702 pixels, without the other passes [NEEDS TEST];
+   they halve if every clock also does an addition. Reads of the same pixels: 19-23 a pixel of the picture in the glass views, 3-4 ms at the peak
+   rate, 9-12 at a third of it. So neither is proven to be the limit, and both miss 4 ms: the phone level holds this at about 30 pictures a second at best, and may get nothing that
+   runs on every opaque pixel for more than some 50 operations (0.7 ms). Next to try on a real phone: 16-bit arithmetic, which Bifrost
+   runs at twice the rate ([Arm](https://developer.arm.com/community/arm-community-blogs/b/mobile-graphics-and-gaming-blog/posts/the-mali-gpu-an-abstract-machine-part-4---the-bifrost-shader-core),
+   which also says that a volume read takes twice the cycles of a flat one; it describes G71, not G76).
+   For the glass and Flux part alone, 4 ms is met by the count of reads only. Low (scale 0.5) takes 0.6 of all this. Not done: a copy at half resolution (about
    -0.7 ms, but everything behind clear glass gets soft) and Flux at half resolution (saves little: the way back up costs 4 reads itself).
    **Changes at run time.** Draws may be moved, removed or added from geometry the renderer has, without a call; new vertices, indices or
    materials need `Renderer::sceneChanged()`, which waits for the GPU and uploads the scene whole (a hitch: for loading, not for every
@@ -632,3 +653,4 @@ Next steps for D3Graphics (in order):
 | 2026-12-22 | Flux lookup (5.2, 7.1): knows the walls between cells, for any room; the clamp to the known box is gone. The texture has one more block of `cells` slices; a volume that exceeds the device's 3D limit is refused with a message. 16 cycles at the start in place of 8: settling takes about twice as long. New tests: corners, dark room behind a thin wall. Undo: revert the commit; only the start: `FluxOptions::settleCycles`. |
 | 2026-12-22 | Phone cost of glass and Flux cut by about 40 % by count (5.2). Undo: `fluxInfo.w = 1` brings the gloss reads back, `probeQuick` out of `glass_refract.frag` the exact reflections. The lookup starts 0.1 cell towards the eye (0.05 left single bright dots in a corner: walls are stored in twentieths of a cell). |
 | 2026-12-22 | Scenes that change at run time (5.2): draws are known by content, not by place; `Renderer::sceneChanged()` for new geometry and materials. Before, the GPU read past the end of the index buffer, a swap of two draws kept the old glass, the first frosted glass had no blur, and Flux kept the light of a removed thing. Textures, piles and water stay as at the start [OPEN]. Undo: revert the commit. |
+| 2026-12-23 | Arithmetic of glass and opaque pixels counted from the SPIR-V along the path taken (5.2, `tools/shader_cost.py`); noise of materials made cheap and limited to what a pixel can show, 8 blocker reads on phones, early end in full sun shadow. Painted table 1714 -> 888 operations a pixel. Undo: revert the commit; for the look alone, pass 0 as `perPixel` to `fbm` and set `seen = 1` in `materials.glsl`, `nSearch = 12` in `lighting.glsl`. |

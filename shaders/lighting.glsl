@@ -89,10 +89,11 @@ float sunShadow(vec3 P, vec3 N, vec2 pixel) {
     float ang = ignT(pixel) * 2.0 * PI;
     mat2 rot = mat2(cos(ang), sin(ang), -sin(ang), cos(ang));
 
-    // Blocker search
+    // Blocker search: no more reads than the filter makes, or 8.
+    int nSearch = clamp(int(F.shadowParams.w), 8, 12);
     float searchR = F.shadowParams.z * invRes;
     float blockSum = 0.0, nBlock = 0.0;
-    for (int i = 0; i < 12; ++i) {
+    for (int i = 0; i < 12 && i < nSearch; ++i) {
         float d = textureLod(uShadow, uv + rot * kPoisson[i] * searchR, 0.0).r;
         if (d < zr) { blockSum += d; nBlock += 1.0; }
     }
@@ -107,6 +108,8 @@ float sunShadow(vec3 P, vec3 N, vec2 pixel) {
     float lit = 0.0;
     for (int i = 0; i < 16; ++i) {
         if (i >= n) break;
+        // In full shadow by the search and by four reads of the filter, which see a slit of light too narrow for the search.
+        if (i == 4 && lit == 0.0 && nBlock > float(nSearch) - 0.5) return 0.0;
         float d = textureLod(uShadow, uv + rot * kPoisson[i] * r, 0.0).r;
         lit += d >= zr ? 1.0 : 0.0;
     }
