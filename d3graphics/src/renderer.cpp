@@ -2786,7 +2786,8 @@ bool Renderer::createRtResources(std::string& why) {
     for (size_t i = 0; i < sc.draws.size(); ++i) {
         const DrawItem& d = sc.draws[i];
         if (d.indexCount < 3 || d.vertexOffset < 0 || d.material >= sc.materials.size() || sc.materials[d.material].alphaMask) continue;
-        if (size_t(d.firstIndex) + d.indexCount > sc.indices.size()) continue;        auto key = std::make_tuple(d.firstIndex, d.indexCount, d.vertexOffset);
+        if (size_t(d.firstIndex) + d.indexCount > sc.indices.size()) continue;
+        auto key = std::make_tuple(d.firstIndex, d.indexCount, d.vertexOffset);
         auto it = seen.find(key);
         if (it == seen.end()) {
             uint32_t mv = 0;
@@ -3000,7 +3001,8 @@ bool Renderer::createRtResources(std::string& why) {
     ai.descriptorPool = rtPool_;
     ai.descriptorSetCount = kFramesInFlight;
     ai.pSetLayouts = ls;
-    if ((r = vkAllocateDescriptorSets(dev, &ai, rtSets_.data())) != VK_SUCCESS) return fail("RT descriptor sets", r);    for (uint32_t s = 0; s < kFramesInFlight; ++s) {
+    if ((r = vkAllocateDescriptorSets(dev, &ai, rtSets_.data())) != VK_SUCCESS) return fail("RT descriptor sets", r);
+    for (uint32_t s = 0; s < kFramesInFlight; ++s) {
         VkWriteDescriptorSetAccelerationStructureKHR wa{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
         wa.accelerationStructureCount = 1;
         wa.pAccelerationStructures = &tlas_.as;
