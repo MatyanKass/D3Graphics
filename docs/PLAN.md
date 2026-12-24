@@ -420,6 +420,7 @@ desktop. Temporal reconstruction everywhere.
    | SSR marches in clip space; with up to 24 steps no march where it could change less than 2 % of the light | at most 4 | up to 0.7 ms |
    | window light without arrays, horizon cut edge by edge | with the rows above | unknown |
    | AO keeps its depth: 4 reads in place of 7 on the way back up | at most 8 | about 0.1 ms |
+   | sun shadow with 10 samples or fewer reads 2 x 2 texels at a time (`textureGather`): 4 + 5 reads in place of 8 + 10, for more texels | edges only: 0.1 % of the pixels by more than 16 | up to 0.4 ms |
    | Ultra: AO at half resolution, 16 samples | mean 0.06, at most 9 | 3.3 -> about 0.8 ms |
 
    The expected times are the phone's table times the ratio of the pass on lavapipe, or guesses [NEEDS TEST].

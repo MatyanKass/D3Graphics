@@ -92,6 +92,9 @@ const vec2 kPoisson[16] = vec2[](
     vec2(-0.24188840, 0.99706507), vec2(-0.81409955, 0.91437590), vec2(0.19984126, 0.78641367),
     vec2(0.14383161, -0.14100790));
 
+// One point in each quarter of the disk, at different distances from the middle.
+const vec2 kQuad[4] = vec2[](vec2(0.27, 0.22), vec2(-0.42, 0.45), vec2(-0.55, -0.53), vec2(0.68, -0.62));
+
 float sunShadow(vec3 P, vec3 N, vec2 pixel) {
     if (!HAS(kHasSunShadow, F.shadowExtra.z)) return 1.0;
     float texel = F.shadowParams.x;
@@ -104,6 +107,32 @@ float sunShadow(vec3 P, vec3 N, vec2 pixel) {
     float invRes = 1.0 / float(textureSize(uShadow, 0).x);
     float ang = ignT(pixel) * 2.0 * PI;
     mat2 rot = mat2(cos(ang), sin(ang), -sin(ang), cos(ang));
+
+    // Phones: four texels a read (textureGather), 4 reads for the search and half as many as samples asked for the filter.
+    if (F.shadowParams.w < 11.0) {
+        float searchR = F.shadowParams.z * invRes, sum = 0.0, cnt = 0.0;
+        for (int i = 0; i < 4; ++i) {
+            vec4 d = textureGather(uShadow, uv + rot * kQuad[i] * searchR);
+            vec4 b = vec4(lessThan(d, vec4(zr)));
+            sum += dot(d, b);
+            cnt += dot(b, vec4(1.0));
+        }
+        if (cnt < 0.5) return 1.0;
+        float distM = (zr - sum / cnt) * F.shadowParams.y;
+        // The 2 x 2 texels of a read are half a texel of the width themselves.
+        float r = max(distM * tan(F.sunDir.w) / texel - 0.5, 0.5) * invRes;
+        int n = clamp(int(F.shadowParams.w) / 2, 3, 5);
+        float lit = 0.0;
+        for (int i = 0; i < 5; ++i) {
+            if (i >= n) break;
+            // The golden angle again: every number of reads fills the disk.
+            float a = 2.3999632 * float(i);
+            vec2 o = vec2(cos(a), sin(a)) * sqrt((float(i) + 0.5) / float(n));
+            lit += dot(vec4(greaterThanEqual(textureGather(uShadow, uv + rot * o * r), vec4(zr))), vec4(0.25));
+            if (i == 1 && lit == 0.0 && cnt > 15.5) return 0.0;
+        }
+        return lit / float(n);
+    }
 
     // Blocker search: no more reads than the filter makes, or 8.
     int nSearch = clamp(int(F.shadowParams.w), 8, 12);
