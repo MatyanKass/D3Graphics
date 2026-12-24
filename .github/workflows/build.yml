@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-    branches: [main, master, "ccr-*"]
+    branches: [main, master, "ccr-*", "claude/**"]
   workflow_dispatch:
 
 permissions:
@@ -61,6 +61,7 @@ jobs:
           name: apk
           path: D3Graphics-showcase.apk
       - name: Publish as the "showcase-latest" pre-release
+        if: github.event_name == 'workflow_dispatch'  # public: only when started by hand
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
