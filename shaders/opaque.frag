@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #define D3_FRAGMENT_DERIVATIVES
 #define D3_SSR
+#define D3_SWITCHES
 #define D3_RT_SHADOW_MASK
 #include "lighting.glsl"
 #include "materials.glsl"
@@ -30,7 +31,7 @@ void main() {
     // Reverse-Z infinite projection: view depth ~ 1/d, so depth ratios are scale-free.
     vec2 uv = gl_FragCoord.xy * F.screen.zw;
     float ao = 1.0;
-    if (F.aoParams.z > 0.5) {
+    if (HAS(kHasAo, F.aoParams.z)) {
         vec2 at = 1.0 / vec2(textureSize(uAo, 0));
         float dC = max(textureLod(uSceneDepth, uv, 0.0).r, 1e-6);
         float aw = 0.0;
@@ -48,7 +49,7 @@ void main() {
     // GI is quarter resolution: 3x3 depth-aware filter while upsampling (no light
     // bleeding across silhouettes).
     vec3 gi = vec3(0.0);
-    if (F.giParams.z > 0.5) {
+    if (HAS(kHasGi, F.giParams.z)) {
         vec2 gt = 1.0 / vec2(textureSize(uGi, 0));
         float myDist = length(vWorld - F.camPos.xyz);
         float gw = 0.0;

@@ -222,6 +222,7 @@ int runHeadless(const Options& o) {
     }
     app.fluxCells = o.fluxCells;
     app.renderer().setDepthCapture(!o.seq.empty());
+    app.renderer().setWaitForPipelines(true);
     if (!app.init(ctx, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, o.uiScale, findFont(), 1)) return 1;
     app.setOutputs({target.view}, pw, ph, o.transform);  // first: it applies the preset, which the options then change
     if (o.preset >= 0) app.setPreset(o.preset);
@@ -261,7 +262,8 @@ int runHeadless(const Options& o) {
     // --bench N: warm up, then N more frames; GPU timestamps from the renderer.
     const int warmup = 30;
     const int frames = o.bench > 0 ? warmup + o.bench : o.frames;
-    std::vector<float> gpuMs, rtMs, asMs, shMs, trMs;
+    std::vector<float> gpuMs, rtMs, asMs, shMs, trMs, passMs[kGpuPasses];
+    if (o.bench > 0) app.settings.passTimes = true;
     auto t0 = std::chrono::steady_clock::now();
     for (int view = 0; view < views; ++view) {
     if (sheet) {
@@ -306,6 +308,7 @@ int runHeadless(const Options& o) {
         const bool keep = !o.seq.empty() && f >= o.still;
         if (o.bench > 0 && f >= warmup + Renderer::kFramesInFlight) {  // stats lag one slot cycle
             gpuMs.push_back(app.stats().gpuMs);
+            for (int p = 0; p < kGpuPasses; ++p) passMs[p].push_back(app.stats().passMs[p]);
             rtMs.push_back(app.stats().rtMs);
             asMs.push_back(app.stats().rtAsMs);
             shMs.push_back(app.stats().rtShadowMs);
@@ -357,6 +360,15 @@ int runHeadless(const Options& o) {
     if (o.bench > 0)
         logf("BENCH %s %ux%u, %zu frames: GPU total mean %.3f ms median %.3f ms; RT mean %.3f ms median %.3f ms; backend %s",
              ctx.deviceName.c_str(), pw, ph, gpuMs.size(), mean(gpuMs), median(gpuMs), mean(rtMs), median(rtMs), app.rtBackendName());
+    if (o.bench > 0) {
+        std::string line;
+        for (int p = 0; p < kGpuPasses; ++p) {
+            char b[48];
+            std::snprintf(b, sizeof b, " %.2f", passMs[p].empty() ? 0.0f : *std::min_element(passMs[p].begin(), passMs[p].end()));
+            line += b;
+        }
+        logf("BENCH passes in the order of GpuPass, least of all frames, ms:%s", line.c_str());
+    }
     if (o.bench > 0)
         logf("BENCH glass without rays, last frame: faces %.3f ms, surroundings %.3f ms, layers and copies %.3f ms", app.stats().glassFacesMs,
              app.stats().glassProbeMs, app.stats().glassDrawMs);

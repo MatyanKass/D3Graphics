@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <future>
 
 #include "spv/water_vert.h"
 #include "spv/water_frag.h"
@@ -1119,6 +1120,42 @@ void Renderer::createScenePipelines() {
         vkDestroyShaderModule(dev, m, nullptr);
 }
 
+// Bits of the key: 0-7 the switches 1-8 of lighting.glsl, 8 Flux, 9 compact frame format.
+Renderer::OpaqueSet Renderer::makeOpaque(uint32_t key, VkRenderPass pass) const {
+    int32_t values[8];
+    VkSpecializationMapEntry entries[8];
+    for (uint32_t i = 0; i < 8; ++i) {
+        values[i] = int32_t(key >> i & 1u);
+        entries[i] = {i + 1, i * uint32_t(sizeof(int32_t)), sizeof(int32_t)};
+    }
+    const VkSpecializationInfo si{8, entries, sizeof values, values};
+    VkShaderModule vs = ctx_->shaderModule(mesh_vert, sizeof mesh_vert),
+                   fs = key >> 8 & 1u ? ctx_->shaderModule(opaque_flux_frag, sizeof opaque_flux_frag) : ctx_->shaderModule(opaque_frag, sizeof opaque_frag);
+    PipeDesc d;
+    d.layout = meshLayout_; d.vs = vs; d.fs = fs; d.pass = pass; d.meshInput = true; d.spec = &si;
+    d.depthTest = true; d.depthWrite = false; d.depthOp = VK_COMPARE_OP_EQUAL;
+    OpaqueSet out;
+    out.key = key;
+    out.pipe[0] = makePipeline(ctx_->device, d);
+    d.cull = VK_CULL_MODE_NONE;
+    out.pipe[1] = makePipeline(ctx_->device, d);
+    vkDestroyShaderModule(ctx_->device, vs, nullptr);
+    vkDestroyShaderModule(ctx_->device, fs, nullptr);
+    return out;
+}
+
+const VkPipeline* Renderer::opaqueFor(uint32_t key) {
+    for (int tries = 0; tries < 3; ++tries) {
+        if (opaqueComing_.valid() && (waitForPipelines_ || opaqueComing_.wait_for(std::chrono::seconds(0)) == std::future_status::ready))
+            opaqueSets_.push_back(opaqueComing_.get());
+        for (const OpaqueSet& s : opaqueSets_)
+            if (s.key == key) return s.pipe;
+        if (opaqueComing_.valid()) return nullptr;
+        opaqueComing_ = std::async(std::launch::async, [this, key, pass = mainPass_] { return makeOpaque(key, pass); });
+    }
+    return nullptr;
+}
+
 void Renderer::swapScenePipelines() {
     VkRenderPass* passes[] = {&mainPass_, &transPass_, &bloomDownPass_, &bloomUpPass_};
     VkPipeline* pipes[] = {&opaquePipe_, &opaque2Pipe_, &opaqueFluxPipe_, &opaque2FluxPipe_, &glassPipe_, &glassOuterPipe_, &waterPipe_, &dropPipe_, &skyPipe_,
@@ -2213,6 +2250,11 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     fullBarrier(cmd, stages);
     mark(GpuPass::OtherMaps);
     // Main HDR pass
+    uint32_t opaqueKey = (fluxOn ? 256u : 0u) | (sceneFormat_ != hdrFormat_ ? 512u : 0u);
+    {
+        const float has[8] = {u.shadowExtra.z, u.rt.x, u.ssr.x, u.windowRadiance.w, u.lampIntensity.w, u.lampShadowParams.w, u.aoParams.z, u.giParams.z};
+        for (uint32_t i = 0; i < 8; ++i) opaqueKey |= has[i] > 0.5f ? 1u << i : 0u;
+    }
     {
         VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
         bi.renderPass = mainPass_;
@@ -2220,8 +2262,9 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         bi.renderArea = {{0, 0}, {renderW_, renderH_}};
         vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
         setViewport(cmd, renderW_, renderH_);
-        drawMeshesSided(fluxOn ? opaqueFluxPipe_ : opaquePipe_, DrawKind::Opaque, false, 0);
-        drawMeshesSided(fluxOn ? opaque2FluxPipe_ : opaque2Pipe_, DrawKind::Opaque, false, 1);
+        const VkPipeline* special = opaqueFor(opaqueKey);
+        drawMeshesSided(special ? special[0] : fluxOn ? opaqueFluxPipe_ : opaquePipe_, DrawKind::Opaque, false, 0);
+        drawMeshesSided(special ? special[1] : fluxOn ? opaque2FluxPipe_ : opaque2Pipe_, DrawKind::Opaque, false, 1);
         drawPiles(fluxOn ? strandFluxPipe_ : strandPipe_);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, skyPipe_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, meshLayout_, 0, 2, meshSets, 0, nullptr);
@@ -3314,6 +3357,10 @@ void Renderer::shutdown() {
         if (texArr_[a]) vmaDestroyImage(ctx_->allocator, texArr_[a], texAlloc_[a]);
     }
     if (texSampler_) vkDestroySampler(dev, texSampler_, nullptr);
+    if (opaqueComing_.valid()) opaqueSets_.push_back(opaqueComing_.get());
+    for (const OpaqueSet& o : opaqueSets_)
+        for (VkPipeline p : o.pipe) vkDestroyPipeline(dev, p, nullptr);
+    opaqueSets_.clear();
     for (VkRenderPass rp : otherPasses_) if (rp) vkDestroyRenderPass(dev, rp, nullptr);
     for (VkPipeline p : otherPipes_) if (p) vkDestroyPipeline(dev, p, nullptr);
     for (VkPipeline p : {shadowPipe_, prepassPipe_, aoPipe_, opaquePipe_, glassPipe_, skyPipe_, skyLutPipe_, exposurePipe_,

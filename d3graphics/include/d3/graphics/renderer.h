@@ -4,6 +4,7 @@
 
 #include <array>
 #include <functional>
+#include <future>
 #include <string>
 #include <vector>
 
@@ -151,6 +152,8 @@ public:
     // Call it after a change of vertices, indices or materials: the next record() waits for the GPU, uploads them whole and
     // rebuilds what depends on them, so expect a hitch. Textures, piles and water bodies are only read by init().
     void sceneChanged() { sceneDirty_ = true; }
+    // On: record() waits for the special pipelines, so that every run draws the same frame with the same ones.
+    void setWaitForPipelines(bool on) { waitForPipelines_ = on; }
     // For measuring tools. Set before setOutputs(): depth pictures can then be copied out after record():
     // 32-bit floats, reverse-Z (0 = none), renderWidth() * renderHeight(); first the opaque scene, then the nearest solid
     // glass (0 everywhere when no glass was drawn).
@@ -188,6 +191,17 @@ private:
     bool compactOk_ = false, compactMips_ = false;  // supported; also for frosted glass, which needs smaller copies
     VkRenderPass otherPasses_[4] = {};  // for the format that is not in use, see swapScenePipelines()
     VkPipeline otherPipes_[17] = {};
+    // The opaque shader compiled for what a frame has at all (sun shadow, reflections, lamp ...). Made on a thread; until
+    // one is ready the general pipeline draws the same picture.
+    struct OpaqueSet {
+        uint32_t key = 0;
+        VkPipeline pipe[2] = {};  // one-sided, two-sided
+    };
+    std::vector<OpaqueSet> opaqueSets_;
+    std::future<OpaqueSet> opaqueComing_;
+    bool waitForPipelines_ = false;
+    OpaqueSet makeOpaque(uint32_t key, VkRenderPass pass) const;
+    const VkPipeline* opaqueFor(uint32_t key);  // null: not ready
     void createScenePipelines();
     void swapScenePipelines();
     bool sizeDirty_ = false;

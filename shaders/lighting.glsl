@@ -11,6 +11,22 @@ layout(set = 0, binding = 10) uniform sampler2D uLampShadow;  // ceiling lamp, r
 layout(set = 1, binding = 8) uniform sampler2D uRtShadow;     // RT sun visibility per pixel (opaque pass only)
 #endif
 
+// What a frame has at all. The opaque shader is also compiled for one set of answers each, so that code which cannot run
+// takes no registers; -1 asks the frame. Order as in Renderer::opaqueFor().
+#ifdef D3_SWITCHES
+layout(constant_id = 1) const int kHasSunShadow = -1;
+layout(constant_id = 2) const int kHasRtShadow = -1;
+layout(constant_id = 3) const int kHasSsr = -1;
+layout(constant_id = 4) const int kHasWindow = -1;
+layout(constant_id = 5) const int kHasLamp = -1;
+layout(constant_id = 6) const int kHasLampShadow = -1;
+layout(constant_id = 7) const int kHasAo = -1;
+layout(constant_id = 8) const int kHasGi = -1;
+#define HAS(k, frame) (k < 0 ? (frame) > 0.5 : k > 0)
+#else
+#define HAS(k, frame) ((frame) > 0.5)
+#endif
+
 // ---- BRDF -----------------------------------------------------------------
 float D_GGX(float NoH, float a) {
     float a2 = a * a;
@@ -77,7 +93,7 @@ const vec2 kPoisson[16] = vec2[](
     vec2(0.14383161, -0.14100790));
 
 float sunShadow(vec3 P, vec3 N, vec2 pixel) {
-    if (F.shadowExtra.z < 0.5) return 1.0;
+    if (!HAS(kHasSunShadow, F.shadowExtra.z)) return 1.0;
     float texel = F.shadowParams.x;
     vec3 Pb = P + N * (texel * F.shadowExtra.x);
     vec4 sc = F.shadowViewProj * vec4(Pb, 1.0);
@@ -124,7 +140,7 @@ float lampLinearDepth(float d) {
     return n * f / (f - d * (f - n));
 }
 float lampShadow(vec3 P, vec3 N, vec2 pixel) {
-    if (F.lampShadowParams.w < 0.5) return 1.0;
+    if (!HAS(kHasLampShadow, F.lampShadowParams.w)) return 1.0;
     float res = float(textureSize(uLampShadow, 0).x);
     vec4 c0 = F.lampViewProj * vec4(P, 1.0);
     if (c0.w <= 0.01) return 1.0;
@@ -211,7 +227,7 @@ vec3 ambientCube(vec3 n) {
 layout(set = 1, binding = 0) uniform sampler2D uSceneDepth;
 layout(set = 1, binding = 6) uniform sampler2D uPrevColor;
 vec4 traceSSR(vec3 P, vec3 R, float rough, vec2 pixel) {
-    if (F.ssr.x < 0.5 || rough > 0.6) return vec4(0.0);
+    if (!HAS(kHasSsr, F.ssr.x) || rough > 0.6) return vec4(0.0);
     // Glossy blur: jitter the ray inside the GGX lobe width; TAA averages the samples.
     float a2 = rough * rough;
     vec2 xi = vec2(ignT(pixel), ignT(pixel.yx + 17.0));
@@ -286,7 +302,7 @@ vec3 shade(Surface s, vec2 pixel, float ao) {
     if (L.y > -0.02 && dot(s.N, L) > 0.0) {
 #ifdef D3_RT_SHADOW_MASK
         // Ray-traced sun visibility of this very pixel (written before the main pass).
-        float sh = F.rt.x > 0.5 ? texelFetch(uRtShadow, ivec2(pixel), 0).r : sunShadow(s.P, s.N, pixel);
+        float sh = HAS(kHasRtShadow, F.rt.x) ? texelFetch(uRtShadow, ivec2(pixel), 0).r : sunShadow(s.P, s.N, pixel);
 #else
         float sh = sunShadow(s.P, s.N, pixel);
 #endif
@@ -326,7 +342,7 @@ vec3 shade(Surface s, vec2 pixel, float ao) {
 #else
     if (inside) {
         // Sky (and ground) seen through the window, as a polygon light.
-        if (F.windowRadiance.w > 0.5) {
+        if (HAS(kHasWindow, F.windowRadiance.w)) {
             vec3 a = F.windowMin.xyz, b = F.windowMax.xyz;
             float ff = polygonIrradianceFactor(s.P, s.N, vec3(a.x, a.y, a.z), vec3(b.x, a.y, a.z),
                                                vec3(b.x, b.y, a.z), vec3(a.x, b.y, a.z));
@@ -360,7 +376,7 @@ vec3 shade(Surface s, vec2 pixel, float ao) {
 #endif
 
     // Lamp: sphere light, representative-point widening of the lobe (Karis 2013).
-    if (F.lampIntensity.w > 0.5) {
+    if (HAS(kHasLamp, F.lampIntensity.w)) {
         vec3 d = F.lampPos.xyz - s.P;
         float dist2 = max(dot(d, d), 1e-4);
         vec3 Ld = d * inversesqrt(dist2);
