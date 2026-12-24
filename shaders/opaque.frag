@@ -29,32 +29,38 @@ void main() {
     // AO: 4-tap blur weighted by depth similarity (no darkening across silhouettes).
     // Reverse-Z infinite projection: view depth ~ 1/d, so depth ratios are scale-free.
     vec2 uv = gl_FragCoord.xy * F.screen.zw;
-    vec2 at = 1.0 / vec2(textureSize(uAo, 0));
-    float dC = max(textureLod(uSceneDepth, uv, 0.0).r, 1e-6);
-    float ao = 0.0, aw = 0.0;
-    for (int k = 0; k < 4; ++k) {
-        vec2 o = vec2((k & 1) == 0 ? -0.75 : 0.75, (k & 2) == 0 ? -0.75 : 0.75) * at;
-        float dT = max(textureLod(uSceneDepth, uv + o, 0.0).r, 1e-6);
-        float w = exp(-abs(dC / dT - 1.0) * 60.0) + 1e-3;
-        ao += textureLod(uAo, uv + o, 0.0).r * w;
-        aw += w;
+    float ao = 1.0;
+    if (F.aoParams.z > 0.5) {
+        vec2 at = 1.0 / vec2(textureSize(uAo, 0));
+        float dC = max(textureLod(uSceneDepth, uv, 0.0).r, 1e-6);
+        float aw = 0.0;
+        ao = 0.0;
+        for (int k = 0; k < 4; ++k) {
+            vec2 o = vec2((k & 1) == 0 ? -0.75 : 0.75, (k & 2) == 0 ? -0.75 : 0.75) * at;
+            float dT = max(textureLod(uSceneDepth, uv + o, 0.0).r, 1e-6);
+            float w = exp(-abs(dC / dT - 1.0) * 60.0) + 1e-3;
+            ao += textureLod(uAo, uv + o, 0.0).r * w;
+            aw += w;
+        }
+        ao /= aw;
     }
-    ao /= aw;
 #ifndef D3_FLUX
     // GI is quarter resolution: 3x3 depth-aware filter while upsampling (no light
     // bleeding across silhouettes).
-    vec2 gt = 1.0 / vec2(textureSize(uGi, 0));
-    float myDist = length(vWorld - F.camPos.xyz);
     vec3 gi = vec3(0.0);
-    float gw = 0.0;
-    for (int y = -1; y <= 1; ++y)
-        for (int x = -1; x <= 1; ++x) {
-            vec4 g = textureLod(uGi, uv + vec2(x, y) * gt, 0.0);
-            float w = exp(-abs(g.a - myDist) / (0.03 * myDist + 0.01)) * (x == 0 && y == 0 ? 2.0 : 1.0);
-            gi += g.rgb * w;
-            gw += w;
-        }
-    gi /= max(gw, 1e-4);
+    if (F.giParams.z > 0.5) {
+        vec2 gt = 1.0 / vec2(textureSize(uGi, 0));
+        float myDist = length(vWorld - F.camPos.xyz);
+        float gw = 0.0;
+        for (int y = -1; y <= 1; ++y)
+            for (int x = -1; x <= 1; ++x) {
+                vec4 g = textureLod(uGi, uv + vec2(x, y) * gt, 0.0);
+                float w = exp(-abs(g.a - myDist) / (0.03 * myDist + 0.01)) * (x == 0 && y == 0 ? 2.0 : 1.0);
+                gi += g.rgb * w;
+                gw += w;
+            }
+        gi /= max(gw, 1e-4);
+    }
 #endif
     ao = aoMultiBounce(ao, (1.0 - s.metal) * s.albedo);
     vec3 L = shade(s, gl_FragCoord.xy, ao);

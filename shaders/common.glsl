@@ -54,7 +54,13 @@ layout(std140, set = 0, binding = 0) uniform Frame {
     vec4 fluxInfo;          // x cells per side, y levels, z lux per unit, w roughness from which gloss takes the diffuse light
 } F;
 
-layout(std430, set = 0, binding = 4) buffer Exposure {
+// Only exposure.comp writes it. Said to the compiler, so that a read may be cached.
+#ifndef D3_WRITES_EXPOSURE
+#define D3_EXPOSURE_ACCESS readonly
+#else
+#define D3_EXPOSURE_ACCESS
+#endif
+layout(std430, set = 0, binding = 4) D3_EXPOSURE_ACCESS buffer Exposure {
     float ev100;
     float exposure;   // multiply radiance by this before writing HDR (pre-exposure)
     float avgLum;

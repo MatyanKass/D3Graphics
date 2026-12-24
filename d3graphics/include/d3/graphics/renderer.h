@@ -252,6 +252,7 @@ private:
     uint32_t dropIndexCount_ = 0;
     VkPipeline dropPipe_ = VK_NULL_HANDLE;
     bool giZeroed_ = false;
+    bool aoOnes_ = false;  // AO is off and its target holds ones
     Image sceneColor_;
     VkRenderPass transPass_ = VK_NULL_HANDLE;
     VkPipeline waterPipe_ = VK_NULL_HANDLE, glassOuterPipe_ = VK_NULL_HANDLE;

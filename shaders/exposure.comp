@@ -5,6 +5,7 @@
 // (fast to brighter, slower to darker). Also auto white balance like a phone camera:
 // grey world on the geometric mean of each channel (robust to the bright window), applied
 // partially so a lamp-lit evening stays warm.
+#define D3_WRITES_EXPOSURE
 #include "common.glsl"
 
 layout(local_size_x = 16, local_size_y = 16) in;

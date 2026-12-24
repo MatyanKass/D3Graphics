@@ -1177,6 +1177,7 @@ void Renderer::createSizeDependent() {
     }
     historyValid_ = false;
     giZeroed_ = false;
+    aoOnes_ = false;
     {
         VkDescriptorImageInfo di[6] = {{nearestClamp_, depth_.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
                                        {linearClamp_, ao_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
@@ -2110,8 +2111,10 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         fullBarrier(cmd);
         mark(GpuPass::RtShadow);
     }
-    // SSAO
-    {
+    // SSAO. When off it runs once more to leave ones in the target, which the strands read, then it is skipped.
+    if (s.ao) aoOnes_ = false;
+    if (!aoOnes_) {
+        if (!s.ao) aoOnes_ = true;
         VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
         bi.renderPass = aoPass_;
         bi.framebuffer = aoFb_;
