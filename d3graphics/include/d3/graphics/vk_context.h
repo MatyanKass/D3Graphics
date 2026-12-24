@@ -141,6 +141,7 @@ public:
     RtFunctions rtfn;
     bool timestamps = false;      // graphics queue supports timestamps
     float timestampPeriod = 1.0f; // ns per tick
+    bool storeOpNone = false;     // VK_EXT_load_store_op_none: a pass that only reads its depth need not write it back
 
 private:
     VkDebugUtilsMessengerEXT messenger_ = VK_NULL_HANDLE;

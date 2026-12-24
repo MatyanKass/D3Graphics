@@ -176,6 +176,14 @@ bool Context::createDeviceWith(bool tryRt) {
     qci.pQueuePriorities = &prio;
     std::vector<const char*> exts;
     if (needSwapchain_) exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    {
+        uint32_t n = 0;
+        vkEnumerateDeviceExtensionProperties(physical, nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> avail(n);
+        vkEnumerateDeviceExtensionProperties(physical, nullptr, &n, avail.data());
+        storeOpNone = hasExt(avail, "VK_EXT_load_store_op_none");
+        if (storeOpNone) exts.push_back("VK_EXT_load_store_op_none");
+    }
     VkPhysicalDeviceFeatures supported{};
     vkGetPhysicalDeviceFeatures(physical, &supported);
     VkPhysicalDeviceFeatures feats{};

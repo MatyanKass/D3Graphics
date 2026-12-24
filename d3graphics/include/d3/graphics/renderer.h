@@ -252,6 +252,7 @@ private:
     uint32_t dropIndexCount_ = 0;
     VkPipeline dropPipe_ = VK_NULL_HANDLE;
     bool giZeroed_ = false;
+    bool hdrStorage_ = false;  // the lit frame can be written by the ray traced pass
     bool aoOnes_ = false;  // AO is off and its target holds ones
     Image sceneColor_;
     VkRenderPass transPass_ = VK_NULL_HANDLE;

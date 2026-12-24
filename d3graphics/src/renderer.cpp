@@ -209,7 +209,7 @@ VkRenderPass makePass(VkDevice dev, VkFormat color, VkImageLayout colorFinal, Vk
 
 // HDR colour + depth that was written by the prepass: depth is loaded and used
 // read-only so the same image can be sampled for AO up-sampling.
-VkRenderPass makeMainPass(VkDevice dev, VkFormat color, VkFormat depth, bool colorLoad = false) {
+VkRenderPass makeMainPass(VkDevice dev, VkFormat color, VkFormat depth, bool colorLoad, bool storeOpNone) {
     VkAttachmentDescription att[2]{};
     att[0].format = color;
     att[0].samples = VK_SAMPLE_COUNT_1_BIT;
@@ -221,10 +221,10 @@ VkRenderPass makeMainPass(VkDevice dev, VkFormat color, VkFormat depth, bool col
     att[0].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     att[1].format = depth;
     att[1].samples = VK_SAMPLE_COUNT_1_BIT;
-    // STORE although the pass only reads it: DONT_CARE leaves the contents undefined after
-    // the pass, and the RT glass/water pass and later passes sample this depth.
+    // Kept although the pass only reads it: DONT_CARE leaves the contents undefined after the pass, and the RT
+    // glass/water pass and later passes sample this depth. NONE keeps it without writing the same values back.
     att[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-    att[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    att[1].storeOp = storeOpNone ? VK_ATTACHMENT_STORE_OP_NONE_EXT : VK_ATTACHMENT_STORE_OP_STORE;
     att[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     att[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     att[1].initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
@@ -632,8 +632,8 @@ void Renderer::createStaticResources() {
                         VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, true);
     aoPass_ = makePass(dev, VK_FORMAT_R8_UNORM, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_FORMAT_UNDEFINED,
                        VK_IMAGE_LAYOUT_UNDEFINED, false);
-    mainPass_ = makeMainPass(dev, hdrFormat_, depthFormat_);
-    transPass_ = makeMainPass(dev, hdrFormat_, depthFormat_, true);
+    mainPass_ = makeMainPass(dev, hdrFormat_, depthFormat_, false, ctx_->storeOpNone);
+    transPass_ = makeMainPass(dev, hdrFormat_, depthFormat_, true, ctx_->storeOpNone);
     finalPass_ = makePass(dev, outFormat_, outFinalLayout_, VK_FORMAT_UNDEFINED, VK_IMAGE_LAYOUT_UNDEFINED, false);
     skyLutFb_ = makeFb(dev, skyLutPass_, {skyLut_.view}, kSkyLutW, kSkyLutH);
 
@@ -1117,7 +1117,7 @@ void Renderer::createSizeDependent() {
     VkDevice dev = ctx_->device;
     hdr_ = ctx_->createImage(renderW_, renderH_, hdrFormat_,
                              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                                 (rtReady_ ? VK_IMAGE_USAGE_STORAGE_BIT : 0),
+                                 (hdrStorage_ ? VK_IMAGE_USAGE_STORAGE_BIT : 0),
                              VK_IMAGE_ASPECT_COLOR_BIT);
     if (rtReady_) {
         rtShadow_ = ctx_->createImage(renderW_, renderH_, VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
@@ -1380,6 +1380,13 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     if (glassRough_ && sceneColor_.mips == 1 && std::max(renderW_, renderH_) > 1) {  // the first frosted glass
         vkDeviceWaitIdle(ctx_->device);
         destroySizeDependent();
+        createSizeDependent();
+    }
+    // Only the ray traced pass writes the lit frame as a storage image. Without that use the driver may keep it compressed.
+    if (const bool rays = rtReady_ && chooseRtBackend(s) != 0; rays != hdrStorage_) {
+        vkDeviceWaitIdle(ctx_->device);
+        destroySizeDependent();
+        hdrStorage_ = rays;
         createSizeDependent();
     }
     if (s.shadowResolution != shadowRes_) {
@@ -2244,6 +2251,21 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         // glass and water reuse where a path ends on a visible opaque surface.
         copyScene(wholeFrame);
     }
+    // Pixels that a box can cover, two more on each side; the whole frame when it reaches behind the eye.
+    auto screenBox = [&](const mat4& m, vec3 mn, vec3 mx) {
+        const float w = float(renderW_), h = float(renderH_);
+        float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+        for (int k = 0; k < 8; ++k) {
+            const vec4 c = m * vec4((k & 1) ? mx.x : mn.x, (k & 2) ? mx.y : mn.y, (k & 4) ? mx.z : mn.z, 1.0f);
+            if (c.w <= 0.03f) return wholeFrame;
+            x0 = std::fmin(x0, c.x / c.w); x1 = std::fmax(x1, c.x / c.w);
+            y0 = std::fmin(y0, c.y / c.w); y1 = std::fmax(y1, c.y / c.w);
+        }
+        auto pixel = [](float ndc, float size, float by) { return clampf(std::floor((ndc * 0.5f + 0.5f) * size) + by, 0.0f, size); };
+        const float ax = std::fmin(pixel(x0, w, -2.0f), w - 1.0f), ay = std::fmin(pixel(y0, h, -2.0f), h - 1.0f);
+        const float bx = std::fmax(pixel(x1, w, 3.0f), ax + 1.0f), by = std::fmax(pixel(y1, h, 3.0f), ay + 1.0f);
+        return VkRect2D{{int32_t(ax), int32_t(ay)}, {uint32_t(bx - ax), uint32_t(by - ay)}};
+    };
     // A pass over the lit frame for transparent things, depth read-only.
     auto beginTrans = [&](VkRect2D area) {
         VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
@@ -2269,7 +2291,20 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         mark(GpuPass::RtGlass);
     }
     if ((hasWater && (!rtOn || !droplets_.empty())) || glassOuterLeft) {
-        beginTrans(wholeFrame);
+        // Only the box of the water and its drops is loaded and stored, unless blended shells of glass come along.
+        VkRect2D area = wholeFrame;
+        if (hasWater && !(!rtOn && glassQ == 0)) {
+            const WaterBody& wb = scene_->waters[0];
+            vec3 mn(-wb.sizeX * 0.5f, 0.0f, -wb.sizeZ * 0.5f), mx(wb.sizeX * 0.5f, 0.0f, wb.sizeZ * 0.5f);
+            for (float h : waterDepth_) mx.y = std::fmax(mx.y, h);
+            for (size_t k = 0; k + 3 < droplets_.size(); k += 4) {
+                const vec3 p(droplets_[k], droplets_[k + 1], droplets_[k + 2]), r(droplets_[k + 3]);
+                mn = vec3(std::fmin(mn.x, p.x - r.x), std::fmin(mn.y, p.y - r.x), std::fmin(mn.z, p.z - r.x));
+                mx = vec3(std::fmax(mx.x, p.x + r.x), std::fmax(mx.y, p.y + r.x), std::fmax(mx.z, p.z + r.x));
+            }
+            area = screenBox(vp * wb.placement, mn, mx);
+        }
+        beginTrans(area);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, meshLayout_, 0, 2, meshSets, 0, nullptr);
         if (hasWater && !rtOn) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, waterPipe_);
@@ -3173,7 +3208,7 @@ void Renderer::writeRtSizeSets() {
                                        {VK_NULL_HANDLE, hdr_.view, VK_IMAGE_LAYOUT_GENERAL},
                                        {VK_NULL_HANDLE, rtShadow_.view, VK_IMAGE_LAYOUT_GENERAL}};
         VkWriteDescriptorSet w[4]{};
-        for (uint32_t k = 0; k < 4; ++k) {
+        for (uint32_t k = 0; k < 4; ++k) {  // the lit frame (2) comes last and only when it is a storage image
             w[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             w[k].dstSet = rtSets_[s];
             w[k].dstBinding = 4 + k;
@@ -3181,7 +3216,8 @@ void Renderer::writeRtSizeSets() {
             w[k].descriptorType = k < 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
             w[k].pImageInfo = &im[k];
         }
-        vkUpdateDescriptorSets(ctx_->device, 4, w, 0, nullptr);
+        if (!hdrStorage_) std::swap(w[2], w[3]);
+        vkUpdateDescriptorSets(ctx_->device, hdrStorage_ ? 4 : 3, w, 0, nullptr);
     }
 }
 
