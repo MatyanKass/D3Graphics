@@ -153,7 +153,13 @@ private:
 
 // Global memory barrier between everything before and after (cheap enough at pass
 // boundaries; keeps v0.1 synchronisation obviously correct).
-void fullBarrier(VkCommandBuffer cmd);
-void imageBarrier(VkCommandBuffer cmd, VkImage img, VkImageAspectFlags aspect, VkImageLayout from, VkImageLayout to);
+void fullBarrier(VkCommandBuffer cmd, VkPipelineStageFlags stages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+void imageBarrier(VkCommandBuffer cmd, VkImage img, VkImageAspectFlags aspect, VkImageLayout from, VkImageLayout to,
+                  VkPipelineStageFlags stages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+// Everything that makes or reads images, but not the vertex work: a tile renderer sorts the triangles of the next pass while
+// it still draws this one. Right wherever vertex shaders read only what the CPU wrote, and no rays are traced.
+constexpr VkPipelineStageFlags kImageStages =
+    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
 
 }  // namespace d3::gfx

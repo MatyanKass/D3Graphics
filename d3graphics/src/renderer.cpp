@@ -146,6 +146,10 @@ void hashIn(uint64_t& h, const T& v) {
 }
 constexpr uint64_t kHashStart = 0xcbf29ce484222325ull;
 
+// The part of kImageStages inside a render pass
+constexpr VkPipelineStageFlags kPassStages = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                             VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+
 VkRenderPass makePass(VkDevice dev, VkFormat color, VkImageLayout colorFinal, VkFormat depth, VkImageLayout depthFinal,
                       bool depthStore, bool colorLoad = false) {
     VkAttachmentDescription att[2]{};
@@ -182,15 +186,15 @@ VkRenderPass makePass(VkDevice dev, VkFormat color, VkImageLayout colorFinal, Vk
     VkSubpassDependency deps[2]{};
     deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
     deps[0].dstSubpass = 0;
-    deps[0].srcStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-    deps[0].dstStageMask = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
+    deps[0].srcStageMask = kImageStages;
+    deps[0].dstStageMask = kPassStages;
     deps[0].srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
     deps[0].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     deps[1] = deps[0];
     deps[1].srcSubpass = 0;
     deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
-    deps[1].srcStageMask = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
-    deps[1].dstStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    deps[1].srcStageMask = kPassStages;
+    deps[1].dstStageMask = kImageStages;
     VkRenderPassCreateInfo ci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
     ci.attachmentCount = n;
     ci.pAttachments = att;
@@ -233,9 +237,9 @@ VkRenderPass makeMainPass(VkDevice dev, VkFormat color, VkFormat depth, bool col
     sub.pColorAttachments = &cref;
     sub.pDepthStencilAttachment = &dref;
     VkSubpassDependency deps[2]{};
-    deps[0] = {VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+    deps[0] = {VK_SUBPASS_EXTERNAL, 0, kImageStages, kPassStages,
                VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0};
-    deps[1] = {0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+    deps[1] = {0, VK_SUBPASS_EXTERNAL, kPassStages, kImageStages,
                VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0};
     VkRenderPassCreateInfo ci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
     ci.attachmentCount = 2;
@@ -270,9 +274,9 @@ VkRenderPass makeRsmPass(VkDevice dev, VkFormat flux, VkFormat normal, VkFormat 
     sub.pColorAttachments = cref;
     sub.pDepthStencilAttachment = &dref;
     VkSubpassDependency deps[2]{};
-    deps[0] = {VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+    deps[0] = {VK_SUBPASS_EXTERNAL, 0, kImageStages, kPassStages,
                VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0};
-    deps[1] = {0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+    deps[1] = {0, VK_SUBPASS_EXTERNAL, kPassStages, kImageStages,
                VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0};
     VkRenderPassCreateInfo ci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
     ci.attachmentCount = 3;
@@ -422,7 +426,7 @@ VkFramebuffer makeFb(VkDevice dev, VkRenderPass rp, std::initializer_list<VkImag
 }
 
 // Rebuilds the mips below level 0 of some layers with linear blits. All levels are and stay readable by shaders.
-void buildMips(VkCommandBuffer cmd, const Image& im, uint32_t layer, uint32_t layers) {
+void buildMips(VkCommandBuffer cmd, const Image& im, uint32_t layer, uint32_t layers, VkPipelineStageFlags stages) {
     auto barrier = [&](uint32_t level, VkImageLayout from, VkImageLayout to) {
         VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
@@ -432,7 +436,7 @@ void buildMips(VkCommandBuffer cmd, const Image& im, uint32_t layer, uint32_t la
         b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         b.image = im.image;
         b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, level, 1, layer, layers};
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+        vkCmdPipelineBarrier(cmd, stages, stages, 0, 0, nullptr, 0, nullptr, 1, &b);
     };
     const VkImageLayout read = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     for (uint32_t m = 1; m < im.mips; ++m) {
@@ -1825,7 +1829,8 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     }
 
     // ---- GPU ----
-    fullBarrier(cmd);
+    const VkPipelineStageFlags stages = rtOn ? VkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) : kImageStages;
+    fullBarrier(cmd, stages);
     stamp(GpuPass::Rest);
     if (rtOn) {
         // Water BLAS: refit from this frame's height field (full rebuild every 64 frames),
@@ -1857,7 +1862,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
             ctx_->rtfn.cmdBuildAccelerationStructures(cmd, 1, &bi, &pr);
             waterBlasAge_ = update ? waterBlasAge_ + 1 : 0;
             waterBlasValid_ = true;
-            fullBarrier(cmd);
+            fullBarrier(cmd, stages);
         }
         VkAccelerationStructureGeometryKHR geo{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
         geo.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
@@ -1875,7 +1880,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         VkAccelerationStructureBuildRangeInfoKHR range{rtInstanceCount_, 0, 0, 0};
         const VkAccelerationStructureBuildRangeInfoKHR* pr = &range;
         ctx_->rtfn.cmdBuildAccelerationStructures(cmd, 1, &bi, &pr);
-        fullBarrier(cmd);
+        fullBarrier(cmd, stages);
         mark(GpuPass::RtBuild);
     }
     VkDescriptorSet gset = globalSet_[frameSlot];
@@ -2017,7 +2022,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         drawPiles(strandPrepassPipe_);
         vkCmdEndRenderPass(cmd);
     }
-    fullBarrier(cmd);
+    fullBarrier(cmd, stages);
     mark(GpuPass::Depth);
     // Solid glass draws of one kind of pass: `want` filters by draw index.
     const VkDescriptorSet glassPrev[2] = {glassSets_[probeShown_][0][taaCur_ ^ 1], glassSets_[probeShown_][1][taaCur_ ^ 1]};
@@ -2062,7 +2067,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
             drawGlass(glassBackPipe_, glassPipeLayout_, glassPrev[l ^ 1], uint32_t(l), isSolid);
             vkCmdEndRenderPass(cmd);
         }
-        fullBarrier(cmd);
+        fullBarrier(cmd, stages);
         mark(GpuPass::GlassFaces);
 
         if (probeFaces > 0) {
@@ -2100,7 +2105,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
                 vkCmdDraw(cmd, 3, 1, 0, 0);
                 vkCmdEndRenderPass(cmd);
             }
-            buildMips(cmd, probe_[cube], uint32_t(first), uint32_t(count));
+            buildMips(cmd, probe_[cube], uint32_t(first), uint32_t(count), stages);
             probeValid_ = true;
             mark(GpuPass::GlassCube);
         }
@@ -2108,7 +2113,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     // RT sun shadows: one ray per pixel to the sun disk from the prepass depth.
     if (rtShadowOn) {
         rtDispatch(0);
-        fullBarrier(cmd);
+        fullBarrier(cmd, stages);
         mark(GpuPass::RtShadow);
     }
     // SSAO. When off it runs once more to leave ones in the target, which the strands read, then it is skipped.
@@ -2142,7 +2147,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, meshLayout_, 0, 2, meshSets, 0, nullptr);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRenderPass(cmd);
-        fullBarrier(cmd);
+        fullBarrier(cmd, stages);
         // Edge-aware blur into the GI target the main pass reads
         bi.framebuffer = giFb_;
         vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
@@ -2167,7 +2172,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         drawMeshes(fluxOn ? reflFluxPipe_ : reflPipe_, DrawKind::Opaque, false);
         vkCmdEndRenderPass(cmd);
     }
-    fullBarrier(cmd);
+    fullBarrier(cmd, stages);
     mark(GpuPass::OtherMaps);
     // Main HDR pass
     {
@@ -2221,16 +2226,16 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     // Copies the lit frame (all of it or a box) to where refraction reads it, and rebuilds the mips that frosted
     // glass needs.
     auto copyScene = [&](VkRect2D r) {
-        imageBarrier(cmd, hdr_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        imageBarrier(cmd, sceneColor_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        imageBarrier(cmd, hdr_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stages);
+        imageBarrier(cmd, sceneColor_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, stages);
         VkImageCopy rg{};
         rg.srcSubresource = rg.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         rg.srcOffset = rg.dstOffset = {r.offset.x, r.offset.y, 0};
         rg.extent = {r.extent.width, r.extent.height, 1};
         vkCmdCopyImage(cmd, hdr_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sceneColor_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rg);
-        imageBarrier(cmd, hdr_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        imageBarrier(cmd, sceneColor_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        if (glassQ > 0 && sceneColor_.mips > 1) buildMips(cmd, sceneColor_, 0, 1);
+        imageBarrier(cmd, hdr_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, stages);
+        imageBarrier(cmd, sceneColor_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, stages);
+        if (glassQ > 0 && sceneColor_.mips > 1) buildMips(cmd, sceneColor_, 0, 1, stages);
         mark(GpuPass::SceneCopy);
     };
     const VkRect2D wholeFrame{{0, 0}, {renderW_, renderH_}};
@@ -2258,9 +2263,9 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     }
     if (rtTransOn) {
         // Ray traced glass and water written straight into the HDR target.
-        imageBarrier(cmd, hdr_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+        imageBarrier(cmd, hdr_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, stages);
         rtDispatch(1);
-        imageBarrier(cmd, hdr_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        imageBarrier(cmd, hdr_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, stages);
         mark(GpuPass::RtGlass);
     }
     if ((hasWater && (!rtOn || !droplets_.empty())) || glassOuterLeft) {
@@ -2300,7 +2305,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         }
         mark(GpuPass::Glass);
     }
-    fullBarrier(cmd);
+    fullBarrier(cmd, stages);
     // TAA resolve into taa_[taaCur_] (history = the other one)
     VkDescriptorSet finalHdrSet = hdrSet_;
     if (s.taa) {
@@ -2318,7 +2323,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         finalHdrSet = postSets_[taaCur_];
         taaCur_ ^= 1;
         historyValid_ = true;
-        fullBarrier(cmd);
+        fullBarrier(cmd, stages);
         mark(GpuPass::Taa);
     } else {
         historyValid_ = false;
@@ -2330,7 +2335,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, postLayout_, 0, 2, sets, 0, nullptr);
         vkCmdDispatch(cmd, 1, 1, 1);
     }
-    fullBarrier(cmd);
+    fullBarrier(cmd, stages);
     mark(GpuPass::Exposure);
     // Bloom: downsample chain from the resolved frame, then tent-upsample and add back up.
     if (s.bloom) {
@@ -2345,8 +2350,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, postLayout_, 0, 2, sets, 0, nullptr);
             vkCmdDraw(cmd, 3, 1, 0, 0);
-            vkCmdEndRenderPass(cmd);
-            fullBarrier(cmd);
+            vkCmdEndRenderPass(cmd);  // its dependencies make the next one wait
         };
         for (int i = 0; i < kBloomLevels; ++i) pass(bloomDownPass_, bloomDownPipe_, i, i == 0 ? finalHdrSet : bloomSets_[i - 1]);
         for (int i = kBloomLevels - 2; i >= 0; --i) pass(bloomUpPass_, bloomUpPipe_, i, bloomSets_[i + 1]);
