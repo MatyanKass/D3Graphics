@@ -424,7 +424,9 @@ desktop. Temporal reconstruction everywhere.
    | glow with the compact format: 5 reads down and 4 up in place of 13 and 9 | mean 0.2, at most 4 | up to 0.2 ms |
    | Ultra: AO at half resolution, 16 samples | mean 0.06, at most 9 | 3.3 -> about 0.8 ms |
 
-   The expected times are the phone's table times the ratio of the pass on lavapipe, or guesses [NEEDS TEST].
+   The expected times are the phone's table times the ratio of the pass on lavapipe (640 x 360, one thread, against TAA, which did not
+   change: opaque 1.40 -> 1.06, glass 0.71 -> 0.29), or guesses [NEEDS TEST]. Together High would take about 6.5 ms in place of 9.1, just at the aim, without what
+   the compact format saves; 120 Hz by itself needs 6.7. Still open: 16 bit arithmetic, `kPoisson` on Ultra, subpass inputs.
 
    **Water step, 5.3 to 6.6 ms** where this server needs 1.8 or less. Not a slow path: clang makes NEON loops of all the
    large loops (checked in the arm64 assembly); only the search for the largest speed went one by one. By the model of `llvm-mca` for a Cortex-X4 (this phone has
