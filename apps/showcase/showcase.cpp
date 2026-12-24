@@ -287,7 +287,7 @@ void App::applyPreset(int p) {
         default:  // Ultra: desktop GPUs, screenshots
             r.renderScale = 1.0f; r.shadowResolution = 4096; r.shadowSamples = 16; r.skySteps = 24;
             r.glassQuality = 3; r.glassProbeSize = 256; r.glassProbeInterval = 1;
-            r.ao = true; r.aoFullRes = true; r.aoSamples = 16; r.ssr = true; r.ssrSteps = 40; r.bloom = true;
+            r.ao = true; r.aoFullRes = false; r.aoSamples = 16; r.ssr = true; r.ssrSteps = 40; r.bloom = true;
             break;
     }
     // Never shade more than ~1080 lines: beyond that a phone screen shows no difference.

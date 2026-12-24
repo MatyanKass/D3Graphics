@@ -81,8 +81,12 @@ vec3 probeCentre() { return gOldProbe ? F.probeOther.xyz : F.glassProbe.xyz; }
 vec4 probeTexel(vec3 q, float lod) { return gOldProbe ? textureLod(uProbeOld, q, lod) : textureLod(uProbe, q, lod); }
 
 // ---- What a ray that left the glass sees, pre-exposed ---------------------------------------
+// Where probeRadiance() ended: distance along the ray (m), and how much of the answer is from the frame.
+float gProbeT = 0.0, gProbeScreen = 0.0;
 // The surroundings from the cube. tan of the cone half width `cone` blurs (frosted glass).
 vec3 probeRadiance(vec3 P, vec3 d, float cone) {
+    gProbeT = 1e4;
+    gProbeScreen = 0.0;
     if (F.glassProbe.w < 0.5) return (insideRoom(P) ? F.indirect.rgb / PI : skyLut(d)) * E.exposure;
     // Parallax: walk along the ray in growing steps until it passes behind the surface the cube holds in that
     // direction, then halve the last step. Solving for the distance by iteration instead jumps between a table
@@ -120,7 +124,10 @@ vec3 probeRadiance(vec3 P, vec3 d, float cone) {
     if (behindEdge) hit = true;  // it never came out again: what hides it will do
     vec3 q = d;                  // nothing on the way: far, no parallax
     // A straight line between the ends finds a smooth surface; at a jump in depth it stays inside the bracket.
-    if (hit) q = r + d * mix(found.x, found.y, clamp(found.z / min(found.z - found.w, -1e-6), 0.0, 1.0));
+    if (hit) {
+        gProbeT = mix(found.x, found.y, clamp(found.z / min(found.z - found.w, -1e-6), 0.0, 1.0));
+        q = r + d * gProbeT;
+    }
     vec4 c = probeTexel(q, lod);
     // A point that the camera sees as well: the frame has it sharper and with all its light. This serves the
     // rays that turn back towards the eye, e.g. through the lower half of a ball on a table.
@@ -131,6 +138,7 @@ vec3 probeRadiance(vec3 P, vec3 d, float cone) {
         float w = 1.0 - smoothstep(0.04, 0.1, abs(linearDepth(textureLod(uSceneDepth, uv, 0.0).r) - want) / want);
         vec2 e = min(uv, 1.0 - uv);
         w *= smoothstep(0.0, 0.012, min(e.x, e.y));
+        gProbeScreen = w;
         if (w > 0.0) c.rgb = mix(c.rgb, textureLod(uScene, uv, 0.0).rgb, w);
     }
     // The sun disk is not in the cube (a texel is far wider): add it for polished glass.
@@ -149,6 +157,14 @@ vec3 probeQuick(vec3 P, vec3 d, float cone) {
     vec3 q = r + d * max(sqrt(max(b * b - c + a * a, 0.0)) - b, 0.0);
     a = probeTexel(q, lod).a;
     return probeTexel(r + d * max(sqrt(max(b * b - c + a * a, 0.0)) - b, 0.0), lod).rgb;
+}
+
+// A neighbouring ray, one colour of it, at the distance that probeRadiance() has just found for another one.
+float probeBeside(vec3 P, vec3 d, int ch) {
+    float c = probeTexel(P - probeCentre() + d * gProbeT, 0.0)[ch];
+    vec2 uv;
+    if (gProbeScreen > 0.0 && project(P + d * gProbeT, uv)) c = mix(c, textureLod(uScene, clamp(uv, vec2(0.001), vec2(0.999)), 0.0)[ch], gProbeScreen);
+    return c;
 }
 
 // The frame at the place where the ray P + d t meets the visible scene. `ok`: how far that is to be
@@ -299,6 +315,9 @@ bool leaveFront(vec3 P, vec3 d, float tGuess, out float t, out vec3 N) {
     return ok;
 }
 
+// Phones: looked at from the front, glass mirrors 4 to 8 % of the light, too little to show where exactly it comes from.
+bool littleLight(float share) { return kQuality < 3 && share < 0.08 && F.glassProbe.w > 0.5; }
+
 void main() {
     ivec2 px = ivec2(gl_FragCoord.xy);
     gOldProbe = ignT(gl_FragCoord.xy) < F.probeOther.w;
@@ -373,11 +392,14 @@ void main() {
                 if (dot(dc, dc) < 0.5) continue;
                 vec2 uc;
                 if (ok > 0.0 && project(q + dc * tHit, uc)) c[ch] = textureLod(uScene, clamp(uc, vec2(0.001), vec2(0.999)), 0.0)[ch];
-                if (ok <= 0.99) pr[ch] = probeRadiance(q, dc, 0.0)[ch];
+                if (ok <= 0.99) pr[ch] = kQuality < 3 && F.glassProbe.w > 0.5 ? probeBeside(q, dc, ch) : probeRadiance(q, dc, 0.0)[ch];
             }
         }
         trans = mix(pr, c, ok) * A * (1.0 - R2);
-        if (kQuality >= 2 && R2 > 0.01) trans += probeRadiance(P1 + dIn * t1, dBack, cone) * A * A * R2;
+        if (kQuality >= 2 && R2 > 0.01) {
+            vec3 Pb = P1 + dIn * t1;
+            trans += (littleLight(R2) ? probeQuick(Pb, dBack, cone) : probeRadiance(Pb, dBack, cone)) * A * A * R2;
+        }
     } else if (wet) {
         // The tank's bottom seen from above: an eye ray that came in through the surface always leaves below.
         vec3 l = transpose(mat3(Wt.toWorld)) * (P0 - Wt.toWorld[3].xyz);
@@ -410,9 +432,8 @@ void main() {
     // ---- reflection at the front surface: surroundings, sun and lamp
     vec3 Rd = reflect(-V, N);
     float coneR = rough > 0.05 ? rough * rough : 0.0;
-    // Phones: looked at from the front, glass mirrors 4 to 8 % of the light, too little to show where exactly it comes from.
-    vec3 env = kQuality < 2 && R1 < 0.08 && F.glassProbe.w > 0.5 ? probeQuick(P0, Rd, coneR) : probeRadiance(P0, Rd, coneR);
-    if (kQuality >= 2) {
+    vec3 env = littleLight(R1) ? probeQuick(P0, Rd, coneR) : probeRadiance(P0, Rd, coneR);
+    if (kQuality >= 2 && !littleLight(R1)) {
         vec4 rr = traceSSR(P0, Rd, rough, gl_FragCoord.xy);
         env = mix(env, rr.rgb * E.exposure, rr.a);
     }

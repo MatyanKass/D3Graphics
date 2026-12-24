@@ -33,7 +33,7 @@ void main() {
     float ao = 1.0;
     if (HAS(kHasAo, F.aoParams.z)) {
         vec2 at = 1.0 / vec2(textureSize(uAo, 0));
-        float dC = max(textureLod(uSceneDepth, uv, 0.0).r, 1e-6);
+        float dC = max(gl_FragCoord.z, 1e-6);
         float aw = 0.0;
         ao = 0.0;
         for (int k = 0; k < 4; ++k) {

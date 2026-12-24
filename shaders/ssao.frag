@@ -15,8 +15,10 @@ vec3 viewPos(vec2 uv) {
     vec2 sz = vec2(textureSize(uDepth, 0));
     uv = (floor(uv * sz) + 0.5) / sz;
     float d = textureLod(uDepth, uv, 0.0).r;
-    vec4 w = F.invViewProj * vec4(uv * 2.0 - 1.0, d, 1.0);
-    return w.xyz / w.w;
+    // Without a far plane, w depends on the depth alone: a point is the eye plus a direction over the depth.
+    vec2 p = uv * 2.0 - 1.0;
+    vec3 dir = F.invViewProj[0].xyz * p.x + F.invViewProj[1].xyz * p.y + F.invViewProj[3].xyz;
+    return F.camPos.xyz + dir / (F.invViewProj[2].w * max(d, 1e-7));
 }
 
 

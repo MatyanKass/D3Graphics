@@ -176,7 +176,7 @@ float lampShadow(vec3 P, vec3 N, vec2 pixel) {
 // ---- Window as an area light -----------------------------------------------
 // Irradiance from a uniformly bright polygon (Lambert's formula), clipped to the
 // receiver's upper hemisphere. Returns the form factor * pi (multiply by radiance).
-float edgeIntegral(vec3 a, vec3 b, vec3 n) {
+float edgeIntegral(vec3 a, vec3 b, vec3 n) {  // unit vectors
     float c = clamp(dot(a, b), -0.9999, 0.9999);
     float th = acos(c);
     vec3 cr = cross(a, b);
@@ -184,27 +184,27 @@ float edgeIntegral(vec3 a, vec3 b, vec3 n) {
     return l > 1e-6 ? th * dot(cr / l, n) : 0.0;
 }
 float polygonIrradianceFactor(vec3 P, vec3 N, vec3 c0, vec3 c1, vec3 c2, vec3 c3) {
-    vec3 v[4] = vec3[](c0 - P, c1 - P, c2 - P, c3 - P);
-    // Sutherland-Hodgman clip against the plane dot(x, N) > 0.
-    vec3 o[5];
-    int cnt = 0;
-    for (int i = 0; i < 4; ++i) {
-        vec3 a = v[i], b = v[(i + 1) % 4];
-        float da = dot(a, N), db = dot(b, N);
-        if (da > 0.0) { o[cnt] = a; cnt++; }
-        if ((da > 0.0) != (db > 0.0)) {
-            float t = da / (da - db);
-            o[cnt] = mix(a, b, t); cnt++;
-        }
-    }
-    if (cnt < 3) return 0.0;
+    vec3 a = normalize(c0 - P), b = normalize(c1 - P), c = normalize(c2 - P), d = normalize(c3 - P);
+    vec4 h = vec4(dot(a, N), dot(b, N), dot(c, N), dot(d, N));
+    if (all(greaterThan(h, vec4(0.0))))
+        return 0.5 * abs(edgeIntegral(a, b, N) + edgeIntegral(b, c, N) + edgeIntegral(c, d, N) + edgeIntegral(d, a, N));
+    if (all(lessThanEqual(h, vec4(0.0)))) return 0.0;
+    // Cut at the horizon, edge by edge. A convex outline goes under it once and comes up once; the horizon itself closes
+    // the gap. No arrays: a phone would keep them in memory.
+    vec3 down = vec3(0.0), up = vec3(0.0);
     float sum = 0.0;
-    for (int i = 0; i < 5; ++i) {
-        if (i >= cnt) break;
-        vec3 a = normalize(o[i]), b = normalize(o[(i + 1) % cnt]);
-        sum += edgeIntegral(a, b, N);
+    for (int i = 0; i < 4; ++i) {
+        if (h.x > 0.0 || h.y > 0.0) {
+            vec3 p = a, q = b;
+            if (h.x <= 0.0) p = up = normalize(mix(a, b, h.x / (h.x - h.y)));
+            if (h.y <= 0.0) q = down = normalize(mix(a, b, h.x / (h.x - h.y)));
+            sum += edgeIntegral(p, q, N);
+        }
+        vec3 first = a;
+        a = b; b = c; c = d; d = first;
+        h = h.yzwx;
     }
-    return 0.5 * abs(sum);
+    return 0.5 * abs(sum + edgeIntegral(down, up, N));
 }
 
 bool insideRoom(vec3 P) {
@@ -242,9 +242,10 @@ vec4 traceSSR(vec3 P, vec3 R, float rough, vec2 pixel) {
     float t = 0.02 + 0.04 * ignT(pixel), dt = 0.04;
     float tPrev = 0.0;
     bool hit = false;
+    vec4 c0 = F.viewProj * vec4(P, 1.0), c1 = F.viewProj * vec4(R, 0.0);  // the ray in clip space
     for (int i = 0; i < 64; ++i) {
         if (i >= steps || t > maxD) break;
-        vec4 c = F.viewProj * vec4(P + R * t, 1.0);
+        vec4 c = c0 + c1 * t;
         if (c.w <= 1e-4) break;
         vec3 ndc = c.xyz / c.w;
         vec2 uv = ndc.xy * 0.5 + 0.5;
@@ -264,7 +265,7 @@ vec4 traceSSR(vec3 P, vec3 R, float rough, vec2 pixel) {
     float a = tPrev, b = t;
     for (int k = 0; k < 5; ++k) {
         float m = 0.5 * (a + b);
-        vec4 c = F.viewProj * vec4(P + R * m, 1.0);
+        vec4 c = c0 + c1 * m;
         vec3 ndc = c.xyz / c.w;
         float ds = textureLod(uSceneDepth, ndc.xy * 0.5 + 0.5, 0.0).r;
         if (ndc.z < ds) b = m; else a = m;
