@@ -9,6 +9,12 @@ layout(set = 1, binding = 0) uniform sampler2D uSrc;
 
 void main() {
     vec2 t = 1.0 / vec2(textureSize(uSrc, 0));
+    if (F.shadowExtra.w > 0.0) {  // phones: 4 reads that spread as wide as the tent
+        vec2 o = 0.7071 * t;
+        outColor = vec4((textureLod(uSrc, vUv - o, 0.0).rgb + textureLod(uSrc, vUv + o, 0.0).rgb + textureLod(uSrc, vUv + vec2(o.x, -o.y), 0.0).rgb +
+                         textureLod(uSrc, vUv + vec2(-o.x, o.y), 0.0).rgb) * 0.25, 1.0);
+        return;
+    }
     vec3 c = textureLod(uSrc, vUv, 0.0).rgb * 4.0;
     c += (textureLod(uSrc, vUv + vec2(-t.x, 0), 0.0).rgb + textureLod(uSrc, vUv + vec2(t.x, 0), 0.0).rgb +
           textureLod(uSrc, vUv + vec2(0, -t.y), 0.0).rgb + textureLod(uSrc, vUv + vec2(0, t.y), 0.0).rgb) * 2.0;

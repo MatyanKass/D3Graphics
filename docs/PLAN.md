@@ -421,6 +421,7 @@ desktop. Temporal reconstruction everywhere.
    | window light without arrays, horizon cut edge by edge | with the rows above | unknown |
    | AO keeps its depth: 4 reads in place of 7 on the way back up | at most 8 | about 0.1 ms |
    | sun shadow with 10 samples or fewer reads 2 x 2 texels at a time (`textureGather`): 4 + 5 reads in place of 8 + 10, for more texels | edges only: 0.1 % of the pixels by more than 16 | up to 0.4 ms |
+   | glow with the compact format: 5 reads down and 4 up in place of 13 and 9 | mean 0.2, at most 4 | up to 0.2 ms |
    | Ultra: AO at half resolution, 16 samples | mean 0.06, at most 9 | 3.3 -> about 0.8 ms |
 
    The expected times are the phone's table times the ratio of the pass on lavapipe, or guesses [NEEDS TEST].

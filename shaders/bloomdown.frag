@@ -15,6 +15,16 @@ float kw(vec3 c) { return 1.0 / (1.0 + luma(c)); }
 void main() {
     ivec2 size = textureSize(uSrc, 0);
     gT = 1.0 / vec2(size);
+    if (F.shadowExtra.w > 0.0) {  // phones: 5 reads in place of 13, half of the weight in the middle
+        vec3 c0 = s(0, 0), c1 = s(-1, -1), c2 = s(1, -1), c3 = s(-1, 1), c4 = s(1, 1);
+        if (abs(float(size.x) - F.screen.x) < 0.5) {
+            float w0 = 4.0 * kw(c0), w1 = kw(c1), w2 = kw(c2), w3 = kw(c3), w4 = kw(c4);
+            outColor = vec4((c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3 + c4 * w4) / (w0 + w1 + w2 + w3 + w4), 1.0);
+        } else {
+            outColor = vec4(c0 * 0.5 + (c1 + c2 + c3 + c4) * 0.125, 1.0);
+        }
+        return;
+    }
     vec3 a = s(-2, -2), b = s(0, -2), c = s(2, -2);
     vec3 d = s(-2, 0), e = s(0, 0), f = s(2, 0);
     vec3 g = s(-2, 2), h = s(0, 2), i = s(2, 2);
