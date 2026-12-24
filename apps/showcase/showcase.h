@@ -8,8 +8,9 @@
 #include <vector>
 
 #include "d3/graphics/renderer.h"
-#include "d3/physics/water.h"
+#include "d3/graphics/swapchain.h"
 #include "speedtest.h"
+#include "water_runner.h"
 #ifdef D3_HAVE_FLUX
 #include "flux_volume.h"
 #endif
@@ -38,8 +39,13 @@ public:
     void shutdown();
 
     // physW/physH: output image size; transform 0..3 (rotation applied for pre-rotation).
-    void setOutputs(const std::vector<VkImageView>& views, uint32_t physW, uint32_t physH, int transform);
+    void setOutputs(const std::vector<VkImageView>& views, uint32_t physW, uint32_t physH, int transform, int hidden = -1);
     void frame(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIndex, float dt);
+    // The same with a swapchain: call showOn() after every create(), then drawTo() for each frame. That takes an image, draws
+    // and presents, and draws frames that nobody sees when the speed of the device is measured. False: make a new swapchain.
+    void showOn(const d3::gfx::Swapchain& sc);
+    bool drawTo(d3::gfx::Swapchain& sc, float dt);
+    void setWaterThread(bool on) { water_.setThreaded(on); }  // off: every frame steps the water itself, always the same way
 
     // Input in logical (upright) pixels.
     void touchDown(int id, float x, float y);
@@ -64,11 +70,13 @@ public:
     // A sideways shove of the tray (m/s^2, tray frame) that fades in a fraction of a second.
     void kick(d3::vec3 a) { kick_ = a; }
     void splash();
-    // Runs the speed test and then puts everything back as it was. framesPerCase 0: by time, about 70 s.
+    // Runs the speed test and then puts everything back as it was. framesPerCase 0: by time, about a minute.
     void startSpeedTest(int framesPerCase = 0);
     bool speedTestRunning() const { return test_.running(); }
     VkCommandBuffer outputCmd = VK_NULL_HANDLE;  // see Renderer::setOutputCommands; set before every frame, or never
-    PlatformInfo platform;  // the platform code fills it before every frame
+    PlatformInfo platform;  // refreshHz and thermal come from the platform code, the rest from drawTo()
+    std::vector<float> displayRates;  // Hz, what the display can do; empty: unknown, then none is asked for
+    float wantedHz() const { return displayRates.empty() ? 0.0f : float(frameRate()); }  // the platform asks the display for it
 
     d3::gfx::Camera camera;
     d3::gfx::RenderSettings settings;
@@ -115,7 +123,7 @@ private:
     std::vector<Btn> speedBtns_;
 
     // Water
-    d3::phys::WaterTank tank_;
+    WaterRunner water_;
     bool hasWater_ = false;
     bool gyroMode_ = false;
     bool haveSensors_ = false;
@@ -148,6 +156,9 @@ private:
     Btn testBtn_{}, testCloseBtn_{};
     std::vector<std::string> testHead_;
     std::chrono::steady_clock::time_point lastFrame_{};
+    bool hasDisplay_ = false;  // drawTo() is in use: frames can be hidden
+    std::chrono::steady_clock::time_point lastShown_{}, nextStart_{};
+    bool hideNext() const;
     void testCase();
     void testEnd(bool finished);
     void drawTest();
@@ -164,7 +175,26 @@ private:
     // per-pixel knobs (no resolution change, so no hitch), and restores them when there
     // is headroom. Level 0 = the settings as chosen; each level trims more.
     bool adaptive_ = true;
-    int targetFps_ = 60;
+    // Frame rate. Chosen by hand, or the highest one of the display that the device has the reserve for. The reserve is
+    // measured: under the pace of the display a graphics card lowers its clock until it is only just ready, and its times then
+    // tell nothing. So for less than a second frames nobody sees are drawn in between, as fast as they come.
+    int rateMode_ = 0;            // 0: by itself, else frames per second
+    int autoRate_ = 60;
+    struct Reserve {
+        bool running = false, known = false;
+        float wait = 2.0f;        // s until it is measured
+        int frames = 0;           // since `from`
+        std::chrono::steady_clock::time_point start{}, from{};
+        float fps = 0;            // what the device can do with these settings
+    } reserve_;
+    float rateTimer_ = 0, slowFor_ = 0;
+    bool wasOpen_ = false;
+    int frameRate() const { return rateMode_ ? rateMode_ : autoRate_; }
+    int baseRate() const;         // the one to fall back to: 60, or what the display has next to it
+    float targetFps() const;      // what the display really gives, at most
+    void measureReserve(float dt);
+    void chooseRate();
+    void tendRate(float dt);
     int adaptLevel_ = 0;
     float adaptTimer_ = 0.0f;
     float adaptProbe_ = 8.0f;     // seconds at target before trying one level up

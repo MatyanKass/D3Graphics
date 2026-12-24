@@ -4,8 +4,11 @@ import android.app.NativeActivity;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
+import android.view.Display;
 import android.view.View;
 import android.view.WindowManager;
+
+import java.util.Arrays;
 
 /** NativeActivity that keeps the showcase full screen (immersive, under the cutout). */
 public class ShowcaseActivity extends NativeActivity {
@@ -34,6 +37,37 @@ public class ShowcaseActivity extends NativeActivity {
     @SuppressWarnings("deprecation")
     public float displayRefreshRate() {
         return getWindowManager().getDefaultDisplay().getRefreshRate();
+    }
+
+    /** Called from native code: refresh rates of the display at its present resolution, Hz. */
+    @SuppressWarnings("deprecation")
+    public float[] displayRefreshRates() {
+        Display display = getWindowManager().getDefaultDisplay();
+        Display.Mode now = display.getMode();
+        Display.Mode[] modes = display.getSupportedModes();
+        float[] rates = new float[modes.length];
+        int n = 0;
+        for (Display.Mode m : modes) if (sameSize(m, now)) rates[n++] = m.getRefreshRate();
+        return Arrays.copyOf(rates, n);
+    }
+
+    /** Called from native code: asks for the display mode with this refresh rate; the system may refuse. */
+    @SuppressWarnings("deprecation")
+    public void requestRefreshRate(final float hz) {
+        runOnUiThread(() -> {
+            Display display = getWindowManager().getDefaultDisplay();
+            Display.Mode now = display.getMode(), best = now;
+            for (Display.Mode m : display.getSupportedModes())
+                if (sameSize(m, now) && Math.abs(m.getRefreshRate() - hz) < Math.abs(best.getRefreshRate() - hz)) best = m;
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            if (lp.preferredDisplayModeId == best.getModeId()) return;
+            lp.preferredDisplayModeId = best.getModeId();
+            getWindow().setAttributes(lp);
+        });
+    }
+
+    private static boolean sameSize(Display.Mode a, Display.Mode b) {
+        return a.getPhysicalWidth() == b.getPhysicalWidth() && a.getPhysicalHeight() == b.getPhysicalHeight();
     }
 
     /** Called from native code: PowerManager.THERMAL_STATUS_*, -1 where Android does not tell (before 10). */

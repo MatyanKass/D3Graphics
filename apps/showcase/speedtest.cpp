@@ -10,7 +10,7 @@ namespace showcase {
 
 namespace {
 
-constexpr float kWarmSeconds = 1.2f, kMeasureSeconds = 3.3f;
+constexpr float kWarmSeconds = 1.2f, kMeasureSeconds = 2.6f;
 constexpr int kWarmFrames = 8;  // at least: new images, history, and timestamps come two frames late
 
 const SpeedCase kCases[] = {
@@ -28,10 +28,11 @@ const SpeedCase kCases[] = {
     {"High: no sun shadow", "Выс.: без теней", 2, [](RenderSettings& r) { r.shadows = false; }},
     {"High: no UI", "Выс.: без кнопок", 2, nullptr, false},
     {"High: half scale", "Выс.: масштаб / 2", 2, [](RenderSettings& r) { r.renderScale *= 0.5f; }},
-    // Last, so it also tells how much slower the phone has become by its heat
-    {"High again, no marks", "Высокий снова, без меток", 2, [](RenderSettings& r) { r.passTimes = false; }},
+    {"High again", "Высокий снова", 2, nullptr},  // how much slower the phone has become by its heat
+    {"High, shown", "Высокий, на экране", 2, nullptr, true, false},
 };
 constexpr size_t kPresetCases = 5;  // the first ones: their passes are on the screen
+constexpr size_t kHigh = 2;
 
 struct Name { const char* en; const char* ru; };
 const Name kPassNames[] = {
@@ -130,6 +131,7 @@ bool SpeedTest::add(const FrameTimes& t, uint32_t renderW, uint32_t renderH) {
     r.fps = sum > 0 ? 1000.0f * float(frames_.size()) / sum : 0.0f;
     r.frame = mid([](const FrameTimes& f) { return f.frame; });
     r.gpu = mid([](const FrameTimes& f) { return f.gpu; });
+    r.cpu = mid([](const FrameTimes& f) { return f.cpu; });
     r.water = mid([](const FrameTimes& f) { return f.water; });
     r.record = mid([](const FrameTimes& f) { return f.record; });
     r.ui = mid([](const FrameTimes& f) { return f.ui; });
@@ -159,13 +161,14 @@ SpeedTest::Rows SpeedTest::caseRows(bool ru) const {
     bool clock = false;
     for (const Result& r : results_) clock = clock || r.mhz > 0;
     Rows out;
-    if (ru) out.push_back({"мс, медианы", "FPS", "кадр", "худший", "GPU", "вода", "запись", "кнопки", "ожид.", "сдача"});
-    else out.push_back({"ms, medians", "FPS", "frame", "worst", "GPU", "water", "record", "UI", "wait", "submit"});
+    if (ru) out.push_back({"мс, медианы", "FPS", "кадр", "GPU", "CPU", "запись", "кнопки", "сдача", "ожид.", "вода*", "предел"});
+    else out.push_back({"ms, medians", "FPS", "frame", "GPU", "CPU", "record", "UI", "submit", "wait", "water*", "limit"});
     if (clock) out.back().push_back(ru ? "МГц" : "MHz");
     for (size_t i = 0; i < results_.size(); ++i) {
         const Result& r = results_[i];
-        out.push_back({ru ? cases_[i].ru : cases_[i].en, num(r.fps), num(r.frame), num(r.worst), num(r.gpu, "%.2f"), num(r.water, "%.2f"),
-                       num(r.record, "%.2f"), num(r.ui, "%.2f"), num(r.gpuWait + r.imageWait), num(r.submit, "%.2f")});
+        out.push_back({ru ? cases_[i].ru : cases_[i].en, num(r.fps), num(r.frame, "%.2f"), num(r.gpu, "%.2f"), num(r.cpu, "%.2f"),
+                       num(r.record, "%.2f"), num(r.ui, "%.2f"), num(r.submit, "%.2f"), num(r.gpuWait + r.imageWait, "%.2f"), num(r.water, "%.2f"),
+                       !cases_[i].fullLoad ? (ru ? "экран" : "display") : r.gpu > r.cpu ? "GPU" : "CPU"});
         if (clock) out.back().push_back(num(r.mhz, "%.0f"));
     }
     return out;
@@ -192,14 +195,25 @@ SpeedTest::Rows SpeedTest::passRows(bool ru) const {
     return out;
 }
 
+std::string SpeedTest::summary() const {
+    if (results_.size() < 2 || results_.size() != cases_.size()) return {};
+    const Result& shown = results_.back();
+    const Result& again = results_[results_.size() - 2];
+    const Result& first = results_[std::min(kHigh, results_.size() - 1)];
+    char b[200];
+    std::snprintf(b, sizeof b, "High shown: %.1f FPS, worst frame %.1f ms; High at full load: %.0f FPS, a minute later %+.0f %% (heat)", double(shown.fps),
+                  double(shown.worst), double(first.fps), first.fps > 0 ? 100.0 * double(again.fps / first.fps - 1.0f) : 0.0);
+    return b;
+}
+
 std::vector<std::string> SpeedTest::detailLines() const {
     std::vector<std::string> out;
     for (size_t i = 0; i < results_.size(); ++i) {
         const Result& r = results_[i];
         char b[320];
-        std::snprintf(b, sizeof b, "%s: %ux%u, %d frames, %.1f fps, frame %.2f worst %.2f, gpu %.2f, water %.2f record %.2f ui %.2f, "
+        std::snprintf(b, sizeof b, "%s: %ux%u, %d frames, %.1f fps, frame %.2f worst %.2f, gpu %.2f, cpu %.2f, water %.2f record %.2f ui %.2f, "
                       "wait gpu %.2f wait image %.2f submit %.2f, %.0f MHz", cases_[i].en, r.w, r.h, r.frames, double(r.fps), double(r.frame),
-                      double(r.worst), double(r.gpu), double(r.water), double(r.record), double(r.ui), double(r.gpuWait), double(r.imageWait),
+                      double(r.worst), double(r.gpu), double(r.cpu), double(r.water), double(r.record), double(r.ui), double(r.gpuWait), double(r.imageWait),
                       double(r.submit), double(r.mhz));
         out.push_back(b);
         std::string line = "  passes:";

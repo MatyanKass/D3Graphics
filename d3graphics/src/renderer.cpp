@@ -635,6 +635,7 @@ void Renderer::createStaticResources() {
     mainPass_ = makeMainPass(dev, hdrFormat_, depthFormat_, false, ctx_->storeOpNone);
     transPass_ = makeMainPass(dev, hdrFormat_, depthFormat_, true, ctx_->storeOpNone);
     finalPass_ = makePass(dev, outFormat_, outFinalLayout_, VK_FORMAT_UNDEFINED, VK_IMAGE_LAYOUT_UNDEFINED, false);
+    hiddenPass_ = makePass(dev, outFormat_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_FORMAT_UNDEFINED, VK_IMAGE_LAYOUT_UNDEFINED, false);
     skyLutFb_ = makeFb(dev, skyLutPass_, {skyLut_.view}, kSkyLutW, kSkyLutH);
 
     // Descriptor layouts
@@ -1300,7 +1301,7 @@ void Renderer::destroySizeDependent() {
     ctx_->destroyImage(rtShadow_);
 }
 
-void Renderer::setOutputs(const std::vector<VkImageView>& views, uint32_t physW, uint32_t physH, int transform) {
+void Renderer::setOutputs(const std::vector<VkImageView>& views, uint32_t physW, uint32_t physH, int transform, int hidden) {
     VkDevice dev = ctx_->device;
     vkDeviceWaitIdle(dev);
     for (VkFramebuffer fb : finalFbs_) vkDestroyFramebuffer(dev, fb, nullptr);
@@ -1309,6 +1310,7 @@ void Renderer::setOutputs(const std::vector<VkImageView>& views, uint32_t physW,
     physW_ = physW;
     physH_ = physH;
     transform_ = transform;
+    hiddenOutput_ = hidden;
 }
 
 void Renderer::updateSkyLighting(vec3 sunDir) {
@@ -2399,7 +2401,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     // Final: tonemap + UI
     {
         VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-        bi.renderPass = finalPass_;
+        bi.renderPass = int(outputIndex) == hiddenOutput_ ? hiddenPass_ : finalPass_;
         bi.framebuffer = finalFbs_[outputIndex];
         bi.renderArea = {{0, 0}, {physW_, physH_}};
         vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
@@ -3296,7 +3298,7 @@ void Renderer::shutdown() {
     ctx_->destroyImage(rsmDepth_);
     vkDestroyPipelineLayout(dev, taaPipeLayout_, nullptr);
     vkDestroyDescriptorSetLayout(dev, taaLayout_, nullptr);
-    for (VkRenderPass rp : {shadowPass_, skyLutPass_, prepass_, aoPass_, mainPass_, transPass_, finalPass_, rsmPass_, giPass_, taaPass_, reflPass_, bloomDownPass_, bloomUpPass_, glassBackPass_, probePass_})
+    for (VkRenderPass rp : {shadowPass_, skyLutPass_, prepass_, aoPass_, mainPass_, transPass_, finalPass_, hiddenPass_, rsmPass_, giPass_, taaPass_, reflPass_, bloomDownPass_, bloomUpPass_, glassBackPass_, probePass_})
         if (rp) vkDestroyRenderPass(dev, rp, nullptr);
     vkDestroyPipelineLayout(dev, meshLayout_, nullptr);
     vkDestroyPipelineLayout(dev, postLayout_, nullptr);

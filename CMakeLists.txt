@@ -127,9 +127,10 @@ endif()
 # Models register themselves through static objects, so the showcase is an OBJECT
 # library: every model object file is linked even though nothing references it.
 file(GLOB D3_MODEL_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/apps/showcase/models/*.cpp)
-add_library(showcase_core OBJECT apps/showcase/showcase.cpp apps/showcase/speedtest.cpp apps/showcase/room.cpp ${D3_MODEL_SOURCES})
+add_library(showcase_core OBJECT apps/showcase/showcase.cpp apps/showcase/speedtest.cpp apps/showcase/water_runner.cpp apps/showcase/room.cpp ${D3_MODEL_SOURCES})
 target_include_directories(showcase_core PUBLIC apps/showcase)
-target_link_libraries(showcase_core PUBLIC d3graphics d3physics imgui)
+find_package(Threads REQUIRED)  # the water has a thread of its own
+target_link_libraries(showcase_core PUBLIC d3graphics d3physics imgui Threads::Threads)
 if(D3_FLUX_DIR)
   target_link_libraries(showcase_core PUBLIC d3flux)
 endif()

@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 #include "backends/imgui_impl_vulkan.h"
 #include "imgui.h"
@@ -67,7 +68,9 @@ const TrEntry kTr[] = {
      "Адаптивное качество держит частоту кадров на цели: если устройство не успевает, сокращает радиус детализации "
      "вблизи, лучи отражений и выборки света (разрешение не меняется), а при запасе возвращает их."},
     {"adaptive", "Adaptive quality", "Адаптивное качество"},
-    {"targetFps", "Target FPS", "Целевой FPS"},
+    {"targetFps", "Frame rate", "Частота кадров"},
+    {"display", "Display", "Экран"},
+    {"reserve", "Possible FPS, measured", "Возможный FPS, измерено"},
     {"adaptLevel", "Current reduction level", "Текущий уровень снижения"},
     {"timeOfDay", "Time of day", "Время суток"},
     {"timeFlow", "Time flow", "Ход времени"},
@@ -95,7 +98,8 @@ const TrEntry kTr[] = {
     {"test", "Speed test", "Тест скорости"},
     {"testStop", "Stop", "Стоп"},
     {"testNote1", "SSR and sky are drawn inside other passes: compare the rows.", "SSR и небо рисуются внутри других проходов: сравнивайте строки."},
-    {"testNote2", "FPS follows the steps of the display, GPU does not. * not part of the total.", "FPS идёт ступенями экрана, GPU нет. * не входит в сумму."},
+    {"testNote2", "Full load: frames are not held back by the display, FPS is what is possible. * on its own thread / not in the total.",
+     "Полная нагрузка: экран кадры не держит, FPS - сколько возможно. * в своём потоке / не входит в сумму."},
     {"fps", "FPS", "Кадров/с"},
     {"frame", "Frame time", "Время кадра"},
     {"gpu", "GPU", "Видеокарта"},
@@ -185,7 +189,7 @@ bool App::init(Context& ctx, VkFormat outFormat, VkImageLayout outLayout, float 
         td.sizeX = wb.sizeX; td.sizeZ = wb.sizeZ; td.nx = int(wb.nx); td.nz = int(wb.nz);
         td.restDepth = wb.restDepth;
         td.wallHeight = 0.088f;
-        tank_.init(td);
+        water_.init(td);
         tankCenter_ = transformPoint(wb.placement, vec3(0, 0, 0));
         baseAbsorption_ = wb.absorption;
     }
@@ -244,6 +248,7 @@ std::string App::fluxInfo() const {
 }
 
 void App::shutdown() {
+    water_.setThreaded(false);
     if (!ctx_) return;
     vkDeviceWaitIdle(ctx_->device);
     if (imguiReady_) {
@@ -323,7 +328,8 @@ void App::adaptQuality(float dt) {
     // With vsync the rate never shows headroom above the display refresh, so going back
     // up is a probe: after a while at the target, try one level better; if that drops
     // the rate again soon, wait twice as long before the next probe.
-    float target = float(targetFps_);
+    if (rateMode_ == 0 && autoRate_ > baseRate()) return;  // first the rate, see tendRate()
+    const float target = targetFps();
     if (fpsSmoothed_ < target * 0.9f && adaptLevel_ < 4) {
         if (adaptJustRaised_ && adaptTimer_ < 4.0f) adaptProbe_ = std::min(adaptProbe_ * 2.0f, 120.0f);
         applyAdaptLevel(adaptLevel_ + 1);
@@ -338,7 +344,7 @@ void App::adaptQuality(float dt) {
     }
 }
 
-void App::setOutputs(const std::vector<VkImageView>& views, uint32_t physW, uint32_t physH, int transform) {
+void App::setOutputs(const std::vector<VkImageView>& views, uint32_t physW, uint32_t physH, int transform, int hidden) {
     const uint32_t oldW = logicalW_, oldH = logicalH_;
     physW_ = physW;
     physH_ = physH;
@@ -349,9 +355,127 @@ void App::setOutputs(const std::vector<VkImageView>& views, uint32_t physW, uint
     const bool resized = logicalW_ != oldW || logicalH_ != oldH;
     if (!presetSized_) { presetSized_ = true; applyPreset(qualityPreset_); }
     renderer_.resize(logicalW_, logicalH_, settings.renderScale, settings.aoFullRes);
-    renderer_.setOutputs(views, physW, physH, transform);
+    renderer_.setOutputs(views, physW, physH, transform, hidden);
     if (test_.running() && resized) testCase();  // the phone was turned: measure this case anew
     if (imguiReady_) ImGui_ImplVulkan_SetMinImageCount(2);
+}
+
+// ---- Frames on a display, reserve, frame rate ----
+
+void App::showOn(const Swapchain& sc) {
+    setOutputs(sc.views, sc.extent.width, sc.extent.height, sc.transform, sc.hidden() ? int(sc.images.size()) : -1);
+}
+
+bool App::hideNext() const {
+    const float since = std::chrono::duration<float>(std::chrono::steady_clock::now() - lastShown_).count();
+    if (test_.running()) return test_.fullLoad() && since < 0.1f;
+    return reserve_.running && since < 0.025f;
+}
+
+bool App::drawTo(Swapchain& sc, float dt) {
+    using Clock = std::chrono::steady_clock;
+    hasDisplay_ = true;
+    const bool measuring = test_.running() || reserve_.running;
+    if (measuring != sc.hidden()) {
+        sc.setHidden(measuring);
+        showOn(sc);
+    }
+    // A display faster than the wanted rate: FIFO alone would run at the rate of the display.
+    if (!measuring && (platform.refreshHz > 0 ? platform.refreshHz > float(frameRate()) * 1.15f : rateMode_ > 0)) {
+        const auto period = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / frameRate()));
+        const Clock::time_point now = Clock::now();
+        if (nextStart_ > now + period || nextStart_ + period < now) nextStart_ = now;
+        std::this_thread::sleep_until(nextStart_);
+        nextStart_ += period;
+    }
+    const bool hide = measuring && hideNext();
+    uint32_t image = 0, slot = 0;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    if (!sc.acquire(image, cmd, slot, hide)) return false;
+    if (!hide) lastShown_ = Clock::now();
+    platform.gpuWaitMs = sc.gpuWaitMs;
+    platform.imageWaitMs = sc.imageWaitMs;
+    platform.submitMs = sc.submitMs;
+    platform.rebuilds = sc.builds;
+    outputCmd = sc.outputCmd;
+    frame(cmd, slot, image, dt);
+    return sc.submitAndPresent();
+}
+
+int App::baseRate() const {
+    int best = 0, least = 0;
+    for (float r : displayRates) {
+        const int hz = int(std::lround(r));
+        if (hz <= 61) best = std::max(best, hz);
+        least = least ? std::min(least, hz) : hz;
+    }
+    return best >= 50 ? best : least ? least : 60;
+}
+
+float App::targetFps() const {
+    const float want = float(frameRate());
+    return platform.refreshHz > 0 ? std::min(want, platform.refreshHz) : want;
+}
+
+void App::measureReserve(float dt) {
+    using Clock = std::chrono::steady_clock;
+    if (settingsOpen != wasOpen_) {
+        wasOpen_ = settingsOpen;
+        if (!settingsOpen) { reserve_.known = false; reserve_.wait = 1.0f; }  // maybe other settings now
+    }
+    if (!hasDisplay_ || test_.running() || testShown_ || settingsOpen) { reserve_.running = false; return; }
+    const Clock::time_point now = Clock::now();
+    auto since = [&](Clock::time_point t) { return std::chrono::duration<float>(now - t).count(); };
+    if (!reserve_.running) {
+        const float most = displayRates.empty() ? 0.0f : *std::max_element(displayRates.begin(), displayRates.end());
+        if (reserve_.known || rateMode_ != 0 || most < float(baseRate()) * 1.15f) return;
+        reserve_.wait -= dt;
+        if (reserve_.wait > 0) return;
+        reserve_.running = true;
+        reserve_.frames = -1;  // not begun to count
+        reserve_.start = now;
+        return;
+    }
+    if (reserve_.frames < 0) {
+        if (since(reserve_.start) < 0.4f) return;  // until the clocks are up
+        reserve_.from = now;
+        reserve_.frames = 0;
+        return;
+    }
+    ++reserve_.frames;
+    if (since(reserve_.from) < 0.4f) return;
+    reserve_.fps = float(reserve_.frames) / since(reserve_.from);
+    reserve_.running = false;
+    reserve_.known = true;
+    chooseRate();
+    logf("Reserve: %.0f frames per second possible, display asked for %d Hz", double(reserve_.fps), autoRate_);
+}
+
+// A quarter more than needed: a phone does not hold its highest clocks for long, and other work wants its share.
+void App::chooseRate() {
+    autoRate_ = baseRate();
+    for (float r : displayRates)
+        if (reserve_.fps >= r * 1.25f) autoRate_ = std::max(autoRate_, int(std::lround(r)));
+    rateTimer_ = 0;
+}
+
+// The reserve can shrink (heat, a dearer view). Then first the rate goes down one step, before the quality does.
+void App::tendRate(float dt) {
+    if (rateMode_ != 0 || dt <= 0) return;
+    rateTimer_ += dt;
+    if (autoRate_ <= baseRate()) {
+        if (reserve_.known && rateTimer_ > 120.0f) { reserve_.known = false; reserve_.wait = 0; }  // cooler by now?
+        return;
+    }
+    slowFor_ = fpsSmoothed_ < targetFps() * 0.9f ? slowFor_ + dt : 0.0f;  // one hitch is over sooner than this
+    if (rateTimer_ < 3.0f || slowFor_ < 1.0f) return;
+    slowFor_ = 0;
+    int next = baseRate();
+    for (float r : displayRates)
+        if (const int hz = int(std::lround(r)); hz < autoRate_) next = std::max(next, hz);
+    autoRate_ = next;
+    rateTimer_ = 0;
+    adaptTimer_ = 0;
 }
 
 void App::layout() {
@@ -403,7 +527,7 @@ void App::touchDown(int id, float x, float y) {
         if (in(testBtn_)) { startSpeedTest(); return; }
         if (hasWater_ && in(gyroBtn_)) { setGyroMode(!gyroMode_); t.role = -1; }
         else if (hasWater_ && in(splashBtn_)) { splash(); t.role = -1; }
-        else if (hasWater_ && in(resetBtn_)) { tank_.reset(); t.role = -1; }
+        else if (hasWater_ && in(resetBtn_)) { water_.reset(); t.role = -1; }
         else if (gyroMode_) {
             t.role = 4;  // finger in the water
             pokeAtScreen(x, y, 0.012f);
@@ -464,8 +588,8 @@ void App::setGyroMode(bool on) {
 
 void App::splash() {
     if (!hasWater_) return;
-    const auto& d = tank_.desc();
-    tank_.poke(d.sizeX * 0.18f * std::sin(simTime_ * 7.0f), d.sizeZ * 0.15f * std::cos(simTime_ * 5.0f), 0.035f, 0.03f);
+    const auto& d = water_.desc();
+    water_.poke(d.sizeX * 0.18f * std::sin(simTime_ * 7.0f), d.sizeZ * 0.15f * std::cos(simTime_ * 5.0f), 0.035f, 0.03f);
     kick_ = vec3(2.5f * std::cos(simTime_ * 3.0f), 0, 1.5f * std::sin(simTime_ * 3.0f));
 }
 
@@ -475,13 +599,13 @@ void App::pokeAtScreen(float x, float y, float depth) {
     float aspect = float(logicalW_) / float(logicalH_), th = std::tan(camera.fovY * 0.5f);
     vec3 f = camera.forward(), r = normalize(cross(f, camera.up)), u = cross(r, f);
     vec3 dir = f + r * ((x / float(logicalW_) * 2.0f - 1.0f) * th * aspect) - u * ((y / float(logicalH_) * 2.0f - 1.0f) * th);
-    const auto& d = tank_.desc();
+    const auto& d = water_.desc();
     float planeY = tankCenter_.y + d.restDepth;
     if (dir.y > -1e-4f) return;
     vec3 hit = camera.pos + dir * ((planeY - camera.pos.y) / dir.y);
     float tx = hit.x - tankCenter_.x, tz = hit.z - tankCenter_.z;
     if (std::fabs(tx) > d.sizeX * 0.5f || std::fabs(tz) > d.sizeZ * 0.5f) return;
-    tank_.poke(tx, tz, 0.016f, depth);
+    water_.poke(tx, tz, 0.016f, depth);
     pokeCooldown_ = 0.04f;
 }
 
@@ -507,17 +631,17 @@ void App::stepWater(float dt) {
         idleTimer_ -= dt;
         if (idleTimer_ <= 0) {
             float a = simTime_ * 12.9898f;
-            const auto& d = tank_.desc();
-            tank_.poke(d.sizeX * 0.4f * std::sin(a), d.sizeZ * 0.35f * std::sin(a * 1.7f), 0.02f, 0.006f);
+            const auto& d = water_.desc();
+            water_.poke(d.sizeX * 0.4f * std::sin(a), d.sizeZ * 0.35f * std::sin(a * 1.7f), 0.02f, 0.006f);
             idleTimer_ = 3.5f + 2.0f * (0.5f + 0.5f * std::sin(a * 3.1f));
         }
     }
     g += kick_;
     kick_ = kick_ * std::exp(-dt * 9.0f);
-    tank_.step(dt, g, yaw);
-    renderer_.updateWater(tank_.depth().data(), tank_.depth().size());
+    water_.advance(dt, g, yaw);
+    renderer_.updateWater(water_.depth().data(), water_.depth().size());
     dropBuf_.clear();
-    for (const phys::Droplet& dr : tank_.droplets()) {
+    for (const phys::Droplet& dr : water_.droplets()) {
         if (dropBuf_.size() >= Renderer::kMaxDroplets * 4) break;
         dropBuf_.insert(dropBuf_.end(), {dr.p.x, dr.p.y, dr.p.z, dr.r});
     }
@@ -526,7 +650,7 @@ void App::stepWater(float dt) {
     if (gyroMode_) {
         // Camera above the tray, leaning towards the near (bottom-of-screen) side so the
         // height of the waves and the flying drops read; the whole tray stays in view.
-        const auto& d = tank_.desc();
+        const auto& d = water_.desc();
         float aspect = logicalH_ ? float(logicalW_) / float(logicalH_) : 2.0f;
         float fov = 38.0f * kDegToRad, tilt = viewTilt_ * kDegToRad;
         tankViewHalfH_ = std::max(d.sizeZ * 0.5f + 0.02f, (d.sizeX * 0.5f + 0.02f) / aspect);
@@ -556,8 +680,8 @@ void App::drawWaterUi() {
     button(resetBtn_, tr("reset"), false);
     if (!gyroMode_) return;
     // Side view of the tray: where the water stands high. Bottom left.
-    tank_.profileX(profMax_, profMean_);
-    const auto& d = tank_.desc();
+    water_.profileX(profMax_, profMean_);
+    const auto& d = water_.desc();
     float m = 24.0f * s, w = std::min(logicalW_ * 0.30f, 330.0f * s), h = w * 0.34f;
     float x0 = m, y0 = logicalH_ - m - h;
     dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + w, y0 + h), IM_COL32(12, 14, 18, 175), 10.0f * s);
@@ -692,7 +816,7 @@ void App::testCase() {
     if (c.change) c.change(settings);
     renderer_.resize(logicalW_, logicalH_, settings.renderScale, settings.aoFullRes);
     hideUi = !c.ui;
-    if (hasWater_) tank_.reset();
+    if (hasWater_) water_.reset();
     simTime_ = 0;
     idleTimer_ = 0.5f;
     renderer_.resetHistory();
@@ -732,8 +856,9 @@ void App::testEnd(bool finished) {
     testHead_.push_back(b);
     static const char* names[4] = {"Low", "Medium", "High", "Ultra"};
     std::snprintf(b, sizeof b, "before the test: %s, adaptive %s, target %d, lowered %d / 4 (off in the test); build %s%s", names[std::clamp(kept_.preset, 0, 3)],
-                  kept_.adaptive ? "on" : "off", targetFps_, kept_.adaptLevel, __DATE__, ctx_->timestamps ? "" : "; NO GPU TIMESTAMPS");
+                  kept_.adaptive ? "on" : "off", int(std::lround(targetFps())), kept_.adaptLevel, __DATE__, ctx_->timestamps ? "" : "; NO GPU TIMESTAMPS");
     testHead_.push_back(b);
+    if (const std::string l = test_.summary(); !l.empty()) testHead_.push_back(l);
 
     logf("SPEED TEST begin");
     for (const std::string& l : testHead_) logf("SPEED %s", l.c_str());
@@ -936,7 +1061,20 @@ void App::drawSettings() {
         }
         if (ImGui::BeginTabItem(tr("optimizer"))) {
             if (ImGui::Checkbox(tr("adaptive"), &adaptive_) && !adaptive_) applyAdaptLevel(0);
-            ImGui::SliderInt(tr("targetFps"), &targetFps_, 30, 120);
+            {
+                float most = 0;
+                for (float r : displayRates) most = std::max(most, r);
+                char first[48];
+                std::snprintf(first, sizeof first, "%s (%d)", tr("auto"), autoRate_);
+                const char* names[5] = {first, "30", "60", "90", "120"};
+                const int rates[5] = {0, 30, 60, 90, 120};
+                int n = 3, at = 0;
+                while (n < 5 && (most == 0 || float(rates[n]) < most + 2.0f)) ++n;
+                for (int i = 0; i < n; ++i) if (rates[i] == rateMode_) at = i;
+                if (ImGui::Combo(tr("targetFps"), &at, names, n)) rateMode_ = rates[at];
+                if (platform.refreshHz > 0) ImGui::Text("%s: %.0f Hz", tr("display"), double(platform.refreshHz));
+                if (reserve_.known) ImGui::Text("%s: %.0f", tr("reserve"), double(reserve_.fps));
+            }
             ImGui::Text("%s: %d / 4", tr("adaptLevel"), adaptLevel_);
             ImGui::SliderFloat(tr("pileRadius"), &settings.pileRadius, 0.3f, 2.5f, "%.1f m");
             ImGui::TextWrapped("%s", tr("optNote"));
@@ -948,12 +1086,12 @@ void App::drawSettings() {
             ImGui::SliderFloat(tr("sensitivity"), &sensitivity_, 0.2f, 3.0f, "%.1f");
             ImGui::SliderFloat(tr("viewTilt"), &viewTilt_, 0.0f, 60.0f, "%.0f deg");
             ImGui::SliderFloat(tr("tint"), &tint_, 0.0f, 12.0f, "%.1f");
-            ImGui::Text("%s: %d", tr("drops"), int(tank_.droplets().size()));
+            ImGui::Text("%s: %d", tr("drops"), int(water_.droplets().size()));
             if (ImGui::Button(tr("splash"))) splash();
             ImGui::SameLine();
-            if (ImGui::Button(tr("reset"))) tank_.reset();
-            ImGui::Text("%s: %.0f ml", tr("waterVolume"), tank_.volume() * 1e6f);
-            ImGui::Text("%s: %.2f m/s", tr("waveSpeed"), tank_.maxSpeed());
+            if (ImGui::Button(tr("reset"))) water_.reset();
+            ImGui::Text("%s: %.0f ml", tr("waterVolume"), water_.volume() * 1e6f);
+            ImGui::Text("%s: %.2f m/s", tr("waveSpeed"), water_.maxSpeed());
             ImGui::TextWrapped("%s", tr("waterNote"));
             if (!haveSensors_) ImGui::TextWrapped("%s", tr("noSensors"));
             ImGui::EndTabItem();
@@ -1010,10 +1148,10 @@ void App::frame(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIndex, f
     const float sinceLast = lastFrame_ == Clock::time_point{} ? 0.0f : msBetween(lastFrame_, t0);
     lastFrame_ = t0;
     dt = std::clamp(dt, 0.0f, 0.25f);
-    if (dt > 0) {
-        float fps = 1.0f / dt;
-        fpsSmoothed_ = fpsSmoothed_ <= 0 ? fps : fpsSmoothed_ + (fps - fpsSmoothed_) * 0.05f;
+    if (dt > 0 && !reserve_.running) {
+        // The time is smoothed, not the rate: one frame of a microsecond (the first) would count as a million a second.
         frameMs_ = frameMs_ <= 0 ? dt * 1000 : frameMs_ + (dt * 1000 - frameMs_) * 0.05f;
+        fpsSmoothed_ = frameMs_ > 0 ? 1000.0f / frameMs_ : 0.0f;
     }
     settings.timeOfDayHours = std::fmod(settings.timeOfDayHours + dt * kTimeSpeeds[timeSpeedIndex_] / 3600.0, 24.0);
     layout();
@@ -1033,8 +1171,12 @@ void App::frame(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIndex, f
     }
     const Clock::time_point t1 = Clock::now();
     if (settings.water) stepWater(dt);
+    measureReserve(dt);
     const Clock::time_point t2 = Clock::now();
-    if (!settingsOpen && !testShown_) adaptQuality(dt);  // not while the user is tuning by hand
+    if (!settingsOpen && !testShown_ && !test_.running() && !reserve_.running) {  // not while the user is tuning by hand
+        tendRate(dt);
+        adaptQuality(dt);
+    }
 
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2(float(logicalW_), float(logicalH_));
@@ -1063,8 +1205,9 @@ void App::frame(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIndex, f
     if (sinceLast > 3000.0f) { test_.restartCase(); return; }  // the app was away
     FrameTimes ft;
     ft.frame = sinceLast;
-    ft.water = msBetween(t1, t2);
+    ft.water = settings.water ? water_.stepMs() : 0.0f;
     ft.ui = msBetween(t2, t3) + uiRecord;
+    ft.cpu = std::max(sinceLast - platform.gpuWaitMs - platform.imageWaitMs, 0.0f);
     ft.record = msBetween(t3, Clock::now()) - uiRecord;
     ft.gpu = renderer_.stats().gpuMs;
     std::copy(std::begin(renderer_.stats().passMs), std::end(renderer_.stats().passMs), ft.pass);

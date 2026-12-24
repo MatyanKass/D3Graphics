@@ -1,5 +1,9 @@
 // The speed test of the showcase: the same short camera path with every preset and with one thing off at a time, all in one
 // table that fits a screenshot. What a phone really spends can only be measured on the phone.
+//
+// At full load: nearly all frames are drawn into an image that is not presented, so nothing waits for the display. Under
+// its pace a phone lowers the clocks until the frame is only just ready in time, and neither the reserve nor the price of a
+// pass can be read from the times. One case at the end is shown as usual.
 #pragma once
 
 #include <chrono>
@@ -22,7 +26,7 @@ struct PlatformInfo {
 
 // Everything about one frame, in ms.
 struct FrameTimes {
-    float frame = 0, gpu = 0, water = 0, record = 0, ui = 0;
+    float frame = 0, gpu = 0, cpu = 0, water = 0, record = 0, ui = 0;  // cpu: of the drawing thread, without its waits
     PlatformInfo platform;
     float pass[d3::gfx::kGpuPasses] = {};
 };
@@ -33,15 +37,17 @@ struct SpeedCase {
     int preset;
     void (*change)(d3::gfx::RenderSettings&);  // null: the preset as it is
     bool ui = true;
+    bool fullLoad = true;
 };
 
 class SpeedTest {
 public:
-    // framesPerCase 0: by time, about 70 s in all.
+    // framesPerCase 0: by time, about a minute in all.
     void start(bool rayTracing, int framesPerCase, unsigned rebuilds);
     void stop() { running_ = false; }
     bool running() const { return running_; }
     const SpeedCase& current() const { return cases_[at_]; }
+    bool fullLoad() const { return running_ && cases_[at_].fullLoad; }
     size_t caseIndex() const { return at_; }
     size_t caseCount() const { return cases_.size(); }
     float path() const;               // place on the camera path, 0..1 while measuring, below 0 while warming up
@@ -53,13 +59,14 @@ public:
     using Rows = std::vector<std::vector<std::string>>;
     Rows caseRows(bool ru) const;
     Rows passRows(bool ru) const;
+    std::string summary() const;  // the case that was shown, and how much slower the last one is than the same at the start
     std::vector<std::string> detailLines() const;  // for the log: also the waits apart and the passes of every case
     unsigned rebuilds(unsigned now) const { return now - rebuildsBefore_; }
 
 private:
     struct Result {
         int frames = 0;
-        float fps = 0, frame = 0, worst = 0, gpu = 0, gpuMean = 0, water = 0, record = 0, ui = 0, gpuWait = 0, imageWait = 0, submit = 0, mhz = 0;
+        float fps = 0, frame = 0, worst = 0, gpu = 0, gpuMean = 0, cpu = 0, water = 0, record = 0, ui = 0, gpuWait = 0, imageWait = 0, submit = 0, mhz = 0;
         float pass[d3::gfx::kGpuPasses] = {};
         uint32_t w = 0, h = 0;
     };

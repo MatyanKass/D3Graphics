@@ -128,7 +128,8 @@ public:
     void resize(uint32_t width, uint32_t height, float renderScale, bool aoFullRes = true);
     // Output images (swapchain or offscreen). physW/physH are the image sizes;
     // transform 0..3 = rotation applied for Android pre-rotation.
-    void setOutputs(const std::vector<VkImageView>& views, uint32_t physW, uint32_t physH, int transform);
+    // hidden: index of the one that is never presented (Swapchain::setHidden), -1: none.
+    void setOutputs(const std::vector<VkImageView>& views, uint32_t physW, uint32_t physH, int transform, int hidden = -1);
 
     VkRenderPass finalRenderPass() const { return finalPass_; }
 
@@ -337,7 +338,8 @@ private:
 
     // Passes and pipelines
     VkRenderPass shadowPass_ = VK_NULL_HANDLE, skyLutPass_ = VK_NULL_HANDLE, mainPass_ = VK_NULL_HANDLE,
-                 finalPass_ = VK_NULL_HANDLE;
+                 finalPass_ = VK_NULL_HANDLE, hiddenPass_ = VK_NULL_HANDLE;  // the last: for the output that is not presented
+    int hiddenOutput_ = -1;
     VkFramebuffer shadowFb_ = VK_NULL_HANDLE, skyLutFb_ = VK_NULL_HANDLE, mainFb_ = VK_NULL_HANDLE;
     std::vector<VkFramebuffer> finalFbs_;
     VkDescriptorSetLayout globalLayout_ = VK_NULL_HANDLE, hdrLayout_ = VK_NULL_HANDLE;

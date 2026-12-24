@@ -361,16 +361,50 @@ desktop. Temporal reconstruction everywhere.
 
    This phone had no estimate of its own. The one above is for a Mali-G76 at Medium: 4 ms by reads for glass and Flux, more by operations,
    without the other passes. An Adreno 830 should need a small part of that, so the counts missed most of the frame: they know shader work only.
-   Most likely cause [NEEDS TEST]: in landscape the app made a **new swapchain after every frame**. `Swapchain::create()` asks for the
+   The cause [VERIFIED]: in landscape the app made a **new swapchain after every frame**. `Swapchain::create()` asks for the
    identity transform, Android's loader then answers `VK_SUBOPTIMAL_KHR` to every present
    ([source, `pre_transform != window_transform_hint`](https://android.googlesource.com/platform/frameworks/native/+/refs/heads/main/vulkan/libvulkan/swapchain.cpp)),
    and the app took that for "make a new one": wait for the idle GPU, new screen buffers, new framebuffers, no work of CPU and GPU at the
-   same time. Found by reading; the line "swapchain rebuilt N times" of the speed test proves or refutes it. Until a table from the
-   phone stands here, do not trim shaders on the strength of the counts above.
+   same time. After the fix the same phone shows 60 pictures a second with every preset, 0 new swapchains (build bcceeb9, display at
+   60 Hz, output 2670 x 1200, no throttling, table of the speed test, ms):
 
-   **Speed test.** Button "Speed test" in the showcase (about 70 s), or `--headless out.png --speedtest N` with N frames per case; the same text goes to
-   the log as lines with `SPEED`. A pass is charged with the time from the end of the one before to its own end. Sky and SSR are drawn inside
-   other passes: only the rows "without" show SSR, the sky has none.
+   | | Low | Medium | High | Ultra | High + RT |
+   |---|---|---|---|---|---|
+   | render size | 1335x600 | 1735x780 | 2136x960 | 2670x1200 | 2136x960 |
+   | FPS | 60.7 | 60.7 | 60.7 | 59.4 | 60.7 |
+   | GPU | 10.15 | 12.19 | 12.95 | 16.76 | 13.91 |
+   | opaque + sky | 4.01 | 4.80 | 4.59 | 5.32 | 2.75 |
+   | glass | 1.96 | 1.89 | 3.96 | 4.08 | (RT glass, water) 7.33 |
+   | AO | - | 0.69 | 0.58 | 3.29 | 0.42 |
+   | TAA | 1.18 | 1.35 | 1.04 | 1.15 | 0.75 |
+   | bloom | - | 0.98 | 0.65 | 0.70 | 0.45 |
+   | water, GPU | 0.56 | 0.52 | 0.60 | 0.52 | - |
+   | post + UI | 1.54 | 1.01 | 0.50 | 0.35 | 0.35 |
+   | water step, CPU | 5.66 | 5.65 | 6.61 | 5.37 | 5.32 |
+
+   **These times are not prices.** Low has 2.5 times fewer pixels than High and takes nearly as long; High without water (13.96) or without AO (13.52)
+   takes longer than with them. The GPU lowers its clock until the frame is only just ready for the display. So neither the reserve nor
+   the price of a pass can be read from this table; that is what the full load below is for.
+
+   **Water step, 5.3 to 6.6 ms** where this server needs 1.8 or less. Not a slow path: clang makes NEON loops of all the
+   large loops (checked in the arm64 assembly); only the search for the largest speed went one by one. By the model of `llvm-mca` for a Cortex-X4 (this phone has
+   other cores [NEEDS TEST]) a step at rest took about 5.3 million cycles, 1.2 ms at 4.3 GHz; 6.6 ms would be a clock of about
+   0.8 GHz, and the values come in steps (5.3, 5.7, 6.6) as clocks do. So: a low clock, as the thread slept most of the time. The step now has one division a
+   cell in place of six, about 2.5 million cycles by the same model, and a thread of its own (`apps/showcase/water_runner.h`):
+   60 steps a second whatever the frame rate; a frame shows the water between the last two finished steps, so one step and one
+   frame behind the input (33 ms at 60 pictures a second, 25 at 120).
+
+   **Speed test.** Button "Speed test" in the showcase (about 60 s), or `--headless out.png --speedtest N` with N frames per case; the same text goes to
+   the log as lines with `SPEED`. At full load: frames go into an image that is not presented (`Swapchain::setHidden`), as fast as they
+   come, ten a second are shown; so the clocks go up and FPS is what the device can do with these settings. "limit" names the slower
+   side. "High again" at the end tells what heat has cost, "High, shown" is the frame rate on the display. A pass is charged with the
+   time from the end of the one before to its own end. Sky and SSR are drawn inside other passes: only the rows "without" show SSR, the sky has none.
+
+   **Frame rate.** By itself the app takes the highest rate of the display that the reserve allows with a quarter to spare, else 60. The
+   reserve is measured in the same way, for 0.8 s two seconds after the start and again after the settings were open; the picture runs on meanwhile at some 40
+   pictures a second. Asked for with `ANativeWindow_setFrameRate` (Android 11) and with the window's preferred display mode. If the rate is missed for a second
+   it goes one step down, before the quality does; after two minutes the reserve is measured again. By hand: tab Optimizer. What the
+   phone makes of the wish is [NEEDS TEST].
 
    **What a tile based GPU dislikes here** (weights are guesses from the sizes, for High at 2136 x 960 with 8 bytes a pixel, about 16 MB per
    full image [NEEDS TEST]). Fixed ones change no pixel (byte for byte equal pictures on lavapipe):
@@ -388,7 +422,7 @@ desktop. Temporal reconstruction everywhere.
    | sky shader wrote depth, so it ran behind everything | small | fixed |
    | exposure buffer not marked read-only in the pixel shaders | unknown, small | fixed |
    | AO pass drawn while AO is off | very small | fixed |
-   | water step on the render thread, 12 inner steps at 60 FPS, twice as many at 30: a slow phone gets slower | medium on weak CPUs | step 3.7 -> 1.8 ms (clang -O2, this server, lively motion), same bits; still on the render thread |
+   | water step on the render thread, 12 inner steps at 60 FPS, twice as many at 30: a slow phone gets slower | medium on weak CPUs | fixed: a thread of its own; step 3.7 -> 1.3 ms (clang -O2, this server, lively motion) |
    | all colour targets 16 bit float (8 bytes); `B10G11R11` halves them | high | open: changes the picture (bands, 5-6 bits of mantissa, in the TAA history above all) |
    | copy of the whole lit frame, then two more of the glass box | medium, 33 MB + boxes | open: only the box plus what bent rays reach would do; half size blurs |
    | 3 to 5 passes over the lit frame, each loads and stores its box | medium | open: needs subpass inputs or fewer layers |
@@ -722,3 +756,4 @@ Next steps for D3Graphics (in order):
 | 2026-12-23 | Tank: a ray that leaves through the far wall loses the Fresnel part and the absorption of that pane (5.2 item 5). Coloured shadows and caustics put off, design noted under items 4 and 5. Undo: revert the commit. |
 | 2026-12-23 | Flux through its public calls only (7.1, items 1-4); the 1 % check on light behind a thin wall holds at 64 cells; no light round outer edges; cloth no longer too dark. Undo: revert the commit (needs `flux_impl.h` again); for the edges alone, take the last part of `fluxPlace` out of `shaders/flux.glsl`. |
 | 2026-12-24 | First numbers from a phone (5.2): the app made a new swapchain in every frame in landscape; fixed. Speed test in the showcase, GPU time of every pass, amber line when adaptive quality is lowered. Work that tile based GPUs dislike cut without changing a pixel; the list with weights is in 5.2. Undo: revert the single commits; for the submission in two parts alone, never set `App::outputCmd` and give the wait semaphore to the first submission in `swapchain.cpp`. |
+| 2026-12-24 | Reserve, water thread, frame rate (5.2). Speed test at full load; water on a thread of its own; 90 / 120 Hz where the reserve allows. The smoothed FPS came from the mean of rates, where the first frame counted as millions a second and hid slowness for some ten seconds; now from the mean of times. Undo, each alone: `fullLoad = false` in `SpeedCase`; the call `setWaterThread(true)`; `rateMode_ = 60`. |

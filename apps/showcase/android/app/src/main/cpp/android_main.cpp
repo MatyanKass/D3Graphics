@@ -4,6 +4,7 @@
 #include <android/configuration.h>
 #include <android/input.h>
 #include <android/log.h>
+#include <dlfcn.h>
 #include <android/looper.h>
 #include <android/sensor.h>
 #include <jni.h>
@@ -47,6 +48,7 @@ struct Engine {
     int rotation = 1;          // Surface.ROTATION_*: 0, 1 (90), 2 (180), 3 (270)
     float rotationTimer = 0;
     float deviceTimer = 0;     // s until the next question about refresh rate and heat
+    float askedHz = 0;         // refresh rate last asked for
     JNIEnv* env = nullptr;
 };
 
@@ -107,6 +109,44 @@ void queryDevice(Engine& e) {
     e.env->DeleteLocalRef(cls);
 }
 
+// Refresh rates that the display has at its present resolution.
+void queryRates(Engine& e) {
+    if (!e.env) return;
+    jobject act = e.app->activity->clazz;
+    jclass cls = e.env->GetObjectClass(act);
+    if (!cls) return;
+    if (jmethodID mid = e.env->GetMethodID(cls, "displayRefreshRates", "()[F")) {
+        auto arr = static_cast<jfloatArray>(e.env->CallObjectMethod(act, mid));
+        if (!e.env->ExceptionCheck() && arr) {
+            e.showcase.displayRates.resize(size_t(e.env->GetArrayLength(arr)));
+            e.env->GetFloatArrayRegion(arr, 0, jsize(e.showcase.displayRates.size()), e.showcase.displayRates.data());
+            e.env->DeleteLocalRef(arr);
+        }
+    }
+    if (e.env->ExceptionCheck()) e.env->ExceptionClear();
+    e.env->DeleteLocalRef(cls);
+}
+
+// Asks the display for a refresh rate. It may refuse (battery saver, a list of the maker): refreshHz tells what came of it.
+void askRate(Engine& e, float hz) {
+    e.askedHz = hz;
+    // Two ways, as neither is heard everywhere: the frame rate of the surface (Android 11), looked up as the app also runs
+    // on 9, and the mode of the display that the window prefers.
+    // https://developer.android.com/media/optimize/performance/frame-rate
+    using SetRate = int32_t (*)(ANativeWindow*, float, int8_t);
+    static const SetRate setRate = reinterpret_cast<SetRate>(dlsym(RTLD_DEFAULT, "ANativeWindow_setFrameRate"));
+    if (setRate && e.app->window) setRate(e.app->window, hz, 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */);
+    if (!e.env) return;
+    jobject act = e.app->activity->clazz;
+    jclass cls = e.env->GetObjectClass(act);
+    if (!cls) return;
+    if (jmethodID mid = e.env->GetMethodID(cls, "requestRefreshRate", "(F)V")) e.env->CallVoidMethod(act, mid, hz);
+    if (e.env->ExceptionCheck()) e.env->ExceptionClear();
+    e.env->DeleteLocalRef(cls);
+    e.deviceTimer = 0.5f;  // look soon what it is now
+    logf("Display asked for %.0f Hz (surface: %s)", double(hz), setRate ? "yes" : "too old");
+}
+
 // Feeds the averaged accelerometer reading of this frame to the app, in the screen frame.
 void pushMotion(Engine& e, float dt) {
     if (!e.haveAccel) return;
@@ -149,9 +189,12 @@ bool createSurfaceAndSwapchain(Engine& e) {
         if (!e.showcase.init(e.ctx, e.sc.format, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, uiScale, fontPath(),
                              uint32_t(e.sc.images.size())))
             return false;
+        e.showcase.setWaterThread(true);
         e.showcaseReady = true;
     }
-    e.showcase.setOutputs(e.sc.views, e.sc.extent.width, e.sc.extent.height, e.sc.transform);
+    e.showcase.showOn(e.sc);
+    queryRates(e);
+    e.askedHz = 0;  // a new window knows nothing of the old wish
     return true;
 }
 
@@ -283,7 +326,7 @@ void android_main(android_app* app) {
             vkDeviceWaitIdle(e.ctx.device);
             int w = ANativeWindow_getWidth(app->window), h = ANativeWindow_getHeight(app->window);
             if (e.sc.create(e.ctx, e.surface, uint32_t(w), uint32_t(h)))
-                e.showcase.setOutputs(e.sc.views, e.sc.extent.width, e.sc.extent.height, e.sc.transform);
+                e.showcase.showOn(e.sc);
             e.needRecreate = false;
         }
         auto now = std::chrono::steady_clock::now();
@@ -291,17 +334,9 @@ void android_main(android_app* app) {
         e.last = now;
         drainSensors(e);
         pushMotion(e, dt);
-        uint32_t img, slot;
-        VkCommandBuffer cmd;
-        if (!e.sc.acquire(img, cmd, slot)) { e.needRecreate = true; continue; }
         e.deviceTimer -= dt;
         if (e.deviceTimer <= 0) { queryDevice(e); e.deviceTimer = 5.0f; }
-        e.showcase.platform.gpuWaitMs = e.sc.gpuWaitMs;
-        e.showcase.platform.imageWaitMs = e.sc.imageWaitMs;
-        e.showcase.platform.submitMs = e.sc.submitMs;
-        e.showcase.platform.rebuilds = e.sc.builds;
-        e.showcase.outputCmd = e.sc.outputCmd;
-        e.showcase.frame(cmd, slot, img, dt);
-        if (!e.sc.submitAndPresent()) e.needRecreate = true;
+        if (const float hz = e.showcase.wantedHz(); hz > 0 && hz != e.askedHz) askRate(e, hz);
+        if (!e.showcase.drawTo(e.sc, dt)) e.needRecreate = true;
     }
 }

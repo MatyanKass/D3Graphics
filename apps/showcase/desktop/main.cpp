@@ -414,7 +414,8 @@ int runWindow(const Options& o) {
     g_app = &app;
     app.fluxCells = o.fluxCells;
     if (!app.init(ctx, sc.format, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, xs * o.uiScale, findFont(), uint32_t(sc.images.size()))) return 1;
-    app.setOutputs(sc.views, sc.extent.width, sc.extent.height, sc.transform);
+    app.setWaterThread(true);
+    app.showOn(sc);
     applyOptions(app, o);
 
     glfwSetMouseButtonCallback(win, [](GLFWwindow*, int b, int action, int) {
@@ -447,22 +448,13 @@ int runWindow(const Options& o) {
         if (needRecreate || uint32_t(fw) != sc.extent.width || uint32_t(fh) != sc.extent.height) {
             vkDeviceWaitIdle(ctx.device);
             sc.create(ctx, surface, uint32_t(fw), uint32_t(fh));
-            app.setOutputs(sc.views, sc.extent.width, sc.extent.height, sc.transform);
+            app.showOn(sc);
             needRecreate = false;
         }
         auto now = std::chrono::steady_clock::now();
         float dt = std::chrono::duration<float>(now - last).count();
         last = now;
-        uint32_t img, slot;
-        VkCommandBuffer cmd;
-        if (!sc.acquire(img, cmd, slot)) { needRecreate = true; continue; }
-        app.outputCmd = sc.outputCmd;
-        app.platform.gpuWaitMs = sc.gpuWaitMs;
-        app.platform.imageWaitMs = sc.imageWaitMs;
-        app.platform.submitMs = sc.submitMs;
-        app.platform.rebuilds = sc.builds;
-        app.frame(cmd, slot, img, dt);
-        if (!sc.submitAndPresent()) needRecreate = true;
+        if (!app.drawTo(sc, dt)) needRecreate = true;
     }
     vkDeviceWaitIdle(ctx.device);
     app.shutdown();

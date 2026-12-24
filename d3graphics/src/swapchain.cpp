@@ -69,6 +69,8 @@ bool Swapchain::create(Context& ctx, VkSurfaceKHR surface, uint32_t width, uint3
     VkSwapchainKHR sc;
     if (vkCreateSwapchainKHR(dev, &ci, nullptr, &sc) != VK_SUCCESS) return false;
     // Retire the old one.
+    const bool hadHidden = hidden();
+    destroyHidden();
     for (VkImageView v : views) vkDestroyImageView(dev, v, nullptr);
     views.clear();
     if (handle) vkDestroySwapchainKHR(dev, handle, nullptr);
@@ -88,6 +90,7 @@ bool Swapchain::create(Context& ctx, VkSurfaceKHR surface, uint32_t width, uint3
         D3_VK_CHECK(vkCreateImageView(dev, &vci, nullptr, &v));
         views.push_back(v);
     }
+    if (hadHidden) createHidden();
     for (VkSemaphore s : rendered_) vkDestroySemaphore(dev, s, nullptr);
     rendered_.resize(images.size());
     VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
@@ -112,6 +115,25 @@ bool Swapchain::create(Context& ctx, VkSurfaceKHR surface, uint32_t width, uint3
     return true;
 }
 
+void Swapchain::createHidden() {
+    hidden_ = ctx_->createImage(extent.width, extent.height, format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+    views.push_back(hidden_.view);
+}
+
+void Swapchain::destroyHidden() {
+    if (!hidden()) return;
+    if (!views.empty()) views.pop_back();
+    ctx_->destroyImage(hidden_);
+    hidden_ = Image{};
+}
+
+void Swapchain::setHidden(bool on) {
+    if (!ctx_ || !handle || on == hidden()) return;
+    vkDeviceWaitIdle(ctx_->device);
+    if (on) createHidden();
+    else destroyHidden();
+}
+
 bool Swapchain::surfaceChanged() const {
     if (!ctx_ || !handle) return false;
     VkSurfaceCapabilitiesKHR caps;
@@ -124,6 +146,7 @@ void Swapchain::destroy() {
     if (!ctx_) return;
     VkDevice dev = ctx_->device;
     vkDeviceWaitIdle(dev);
+    destroyHidden();
     for (VkImageView v : views) vkDestroyImageView(dev, v, nullptr);
     views.clear();
     for (VkSemaphore s : rendered_) vkDestroySemaphore(dev, s, nullptr);
@@ -140,13 +163,16 @@ void Swapchain::destroy() {
     }
 }
 
-bool Swapchain::acquire(uint32_t& imageIndex, VkCommandBuffer& cmd, uint32_t& slot) {
+bool Swapchain::acquire(uint32_t& imageIndex, VkCommandBuffer& cmd, uint32_t& slot, bool hide) {
     VkDevice dev = ctx_->device;
     const auto t0 = std::chrono::steady_clock::now();
     vkWaitForFences(dev, 1, &fences_[slot_], VK_TRUE, UINT64_MAX);
     const auto t1 = std::chrono::steady_clock::now();
     gpuWaitMs = std::chrono::duration<float, std::milli>(t1 - t0).count();
-    VkResult r = vkAcquireNextImageKHR(dev, handle, UINT64_MAX, acquired_[slot_], VK_NULL_HANDLE, &image_);
+    hide_ = hide && hidden();
+    VkResult r = VK_SUCCESS;
+    if (hide_) image_ = uint32_t(images.size());
+    else r = vkAcquireNextImageKHR(dev, handle, UINT64_MAX, acquired_[slot_], VK_NULL_HANDLE, &image_);
     imageWaitMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t1).count();
     if (r == VK_ERROR_OUT_OF_DATE_KHR) return false;
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) D3_VK_CHECK(r);
@@ -176,12 +202,19 @@ bool Swapchain::submitAndPresent() {
         si[i].commandBufferCount = 1;
         si[i].pCommandBuffers = &cmds[i];
     }
-    si[1].waitSemaphoreCount = 1;
-    si[1].pWaitSemaphores = &acquired_[slot_];
-    si[1].pWaitDstStageMask = &wait;
-    si[1].signalSemaphoreCount = 1;
-    si[1].pSignalSemaphores = &rendered_[image_];
+    if (!hide_) {
+        si[1].waitSemaphoreCount = 1;
+        si[1].pWaitSemaphores = &acquired_[slot_];
+        si[1].pWaitDstStageMask = &wait;
+        si[1].signalSemaphoreCount = 1;
+        si[1].pSignalSemaphores = &rendered_[image_];
+    }
     D3_VK_CHECK(vkQueueSubmit(ctx_->queue, 2, si, fences_[slot_]));
+    if (hide_) {
+        slot_ = (slot_ + 1) % kFrames;
+        submitMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return true;
+    }
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1;
     pi.pWaitSemaphores = &rendered_[image_];
