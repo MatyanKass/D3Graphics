@@ -1,7 +1,9 @@
 package com.matyankass.d3showcase;
 
 import android.app.NativeActivity;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.PowerManager;
 import android.view.View;
 import android.view.WindowManager;
 
@@ -26,6 +28,19 @@ public class ShowcaseActivity extends NativeActivity {
     @SuppressWarnings("deprecation")
     public int displayRotation() {
         return getWindowManager().getDefaultDisplay().getRotation();
+    }
+
+    /** Called from native code: refresh rate of the display, Hz. */
+    @SuppressWarnings("deprecation")
+    public float displayRefreshRate() {
+        return getWindowManager().getDefaultDisplay().getRefreshRate();
+    }
+
+    /** Called from native code: PowerManager.THERMAL_STATUS_*, -1 where Android does not tell (before 10). */
+    public int thermalStatus() {
+        if (Build.VERSION.SDK_INT < 29) return -1;
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        return pm == null ? -1 : pm.getCurrentThermalStatus();
     }
 
     @SuppressWarnings("deprecation")

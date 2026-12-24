@@ -9,6 +9,7 @@
 
 #include "d3/graphics/renderer.h"
 #include "d3/physics/water.h"
+#include "speedtest.h"
 #ifdef D3_HAVE_FLUX
 #include "flux_volume.h"
 #endif
@@ -63,6 +64,10 @@ public:
     // A sideways shove of the tray (m/s^2, tray frame) that fades in a fraction of a second.
     void kick(d3::vec3 a) { kick_ = a; }
     void splash();
+    // Runs the speed test and then puts everything back as it was. framesPerCase 0: by time, about 70 s.
+    void startSpeedTest(int framesPerCase = 0);
+    bool speedTestRunning() const { return test_.running(); }
+    PlatformInfo platform;  // the platform code fills it before every frame
 
     d3::gfx::Camera camera;
     d3::gfx::RenderSettings settings;
@@ -128,6 +133,23 @@ private:
     float tankViewHalfH_ = 0.1f;     // half of the visible height at the bottom plane in gyro mode
     std::vector<float> profMax_, profMean_;
     Btn gyroBtn_{}, splashBtn_{}, resetBtn_{};
+    // Speed test
+    struct Kept {  // what the test changes and gives back
+        d3::gfx::RenderSettings settings, adaptBase;
+        d3::gfx::Camera camera, freeCamera;
+        int preset, adaptLevel, timeSpeed;
+        bool adaptive, gyro, settingsOpen, hideUi;
+    } kept_{};
+    SpeedTest test_;
+    bool testShown_ = false;
+    bool testNext_ = false;  // the case is measured: go on at the start of the next frame
+    int testThermal_ = -1;
+    Btn testBtn_{}, testCloseBtn_{};
+    std::vector<std::string> testHead_;
+    std::chrono::steady_clock::time_point lastFrame_{};
+    void testCase();
+    void testEnd(bool finished);
+    void drawTest();
     void stepWater(float dt);
     void pokeAtScreen(float x, float y, float depth);
     void drawWaterUi();

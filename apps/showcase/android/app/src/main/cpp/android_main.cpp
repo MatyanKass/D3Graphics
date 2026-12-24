@@ -45,6 +45,7 @@ struct Engine {
     bool haveAccel = false;
     int rotation = 1;          // Surface.ROTATION_*: 0, 1 (90), 2 (180), 3 (270)
     float rotationTimer = 0;
+    float deviceTimer = 0;     // s until the next question about refresh rate and heat
     JNIEnv* env = nullptr;
 };
 
@@ -88,6 +89,21 @@ int queryRotation(Engine& e) {
     if (e.env->ExceptionCheck()) { e.env->ExceptionClear(); r = e.rotation; }
     if (cls) e.env->DeleteLocalRef(cls);
     return (r >= 0 && r <= 3) ? r : e.rotation;
+}
+
+// Refresh rate and heat for the speed test. Asked rarely: each is a call into Java.
+void queryDevice(Engine& e) {
+    if (!e.env) return;
+    jobject act = e.app->activity->clazz;
+    jclass cls = e.env->GetObjectClass(act);
+    if (!cls) return;
+    jmethodID hz = e.env->GetMethodID(cls, "displayRefreshRate", "()F");
+    if (hz) { const float v = e.env->CallFloatMethod(act, hz); if (!e.env->ExceptionCheck()) e.showcase.platform.refreshHz = v; }
+    if (e.env->ExceptionCheck()) e.env->ExceptionClear();
+    jmethodID th = e.env->GetMethodID(cls, "thermalStatus", "()I");
+    if (th) { const int v = e.env->CallIntMethod(act, th); if (!e.env->ExceptionCheck()) e.showcase.platform.thermal = v; }
+    if (e.env->ExceptionCheck()) e.env->ExceptionClear();
+    e.env->DeleteLocalRef(cls);
 }
 
 // Feeds the averaged accelerometer reading of this frame to the app, in the screen frame.
@@ -276,6 +292,12 @@ void android_main(android_app* app) {
         uint32_t img, slot;
         VkCommandBuffer cmd;
         if (!e.sc.acquire(img, cmd, slot)) { e.needRecreate = true; continue; }
+        e.deviceTimer -= dt;
+        if (e.deviceTimer <= 0) { queryDevice(e); e.deviceTimer = 5.0f; }
+        e.showcase.platform.gpuWaitMs = e.sc.gpuWaitMs;
+        e.showcase.platform.imageWaitMs = e.sc.imageWaitMs;
+        e.showcase.platform.submitMs = e.sc.submitMs;
+        e.showcase.platform.rebuilds = e.sc.builds;
         e.showcase.frame(cmd, slot, img, dt);
         if (!e.sc.submitAndPresent()) e.needRecreate = true;
     }

@@ -31,6 +31,8 @@ struct RenderSettings {
     int shadowResolution = 2048;
     int shadowSamples = 12;       // PCF taps (<= 16)
     bool shadows = true;
+    bool water = true;            // draw the scene's water and its drops
+    bool passTimes = false;       // measure every pass (FrameStats::passMs): some 20 timestamps, all between render passes
     int skySteps = 20;
     bool ao = true;               // screen-space ambient occlusion
     float aoRadius = 0.3f;       // metres
@@ -89,6 +91,14 @@ struct RenderSettings {
     int rtBackend = 0;            // 0 auto, 1 ray query (compute), 2 ray tracing pipeline, 3 none
 };
 
+// What the time of the graphics card goes to, in the order of the frame. A pass is charged with the time from the end of the
+// one before it to its own end, so that all of them add up to the whole frame.
+enum class GpuPass : int {
+    RtBuild, SunShadow, OtherMaps, SkyTable, Depth, GlassFaces, GlassCube, RtShadow, Ao, Opaque, SceneCopy, Glass, RtGlass, Water, Taa,
+    Exposure, Bloom, Post, Rest, Count
+};
+constexpr int kGpuPasses = int(GpuPass::Count);
+
 struct FrameStats {
     float ev100 = 0;
     vec3 sunDir;
@@ -97,6 +107,7 @@ struct FrameStats {
     bool lampOn = false;
     // GPU time of a recent frame (timestamp queries; 0 when unsupported), ms
     float gpuMs = 0;
+    float passMs[kGpuPasses] = {};  // its parts, only with RenderSettings::passTimes
     float rtMs = 0;               // part of gpuMs spent in RT work (AS builds + RT passes)
     float rtAsMs = 0, rtShadowMs = 0, rtTransMs = 0;  // its parts: AS builds, shadow pass, glass/water pass
     // Screen-space glass: its back faces, its surroundings cube, the glass and water layers with their copies
@@ -376,9 +387,10 @@ private:
     Buffer sbt_[2];
     VkStridedDeviceAddressRegionKHR sbtRegion_[2][4]{};  // raygen, miss, hit, callable
     Image rtShadow_;
-    // GPU timestamps: per frame slot, see kTs* in renderer.cpp
+    // GPU timestamps: per frame slot, the marks written and the pass that each one ends
     VkQueryPool queryPool_ = VK_NULL_HANDLE;
-    std::array<uint32_t, kFramesInFlight> queryWritten_{};
+    std::array<uint32_t, kFramesInFlight> markCount_{};
+    std::array<std::array<uint8_t, 48>, kFramesInFlight> markPass_{};
     void createRt();
     bool createRtResources(std::string& why);  // false: partially created, caller runs destroyRt()
     void destroyRt();

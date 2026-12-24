@@ -10,6 +10,7 @@
 //          --glass 0..3 (glass without rays: flat, phone, high, ultra)  --no-ui  --fov DEG
 //          --flux 0|1  --flux-cells 32|64 (indirect light; needs a build with D3_FLUX_DIR)
 //          --rt-bounces N  --validation  --bench N (GPU timings over N frames after warm-up)
+//          --speedtest N (the speed test of the app with N frames per case, then its table as the picture)
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -64,6 +65,7 @@ struct Options {
     float fov = 0;          // --fov DEG (vertical)
     bool validation = false;
     int bench = 0;          // --bench N
+    int speedTest = 0;      // --speedtest N
     // Pictures in motion, measured by tools/motion_diff.py. The first `still` frames settle, the rest move.
     std::string seq;        // --seq DIR: write every frame after the first `still` ones
     int still = 32;         // --still N
@@ -114,6 +116,7 @@ Options parse(int argc, char** argv) {
         else if (a == "--rt-bounces") o.rtBounces = std::atoi(next());
         else if (a == "--glass") o.glass = std::atoi(next());
         else if (a == "--no-ui") o.noUi = true;
+        else if (a == "--speedtest") o.speedTest = std::clamp(std::atoi(next()), 0, 1000);
         else if (a == "--flux") o.flux = std::atoi(next());
         else if (a == "--flux-cells") o.fluxCells = std::atoi(next());
         else if (a == "--fov") o.fov = float(std::atof(next()));
@@ -277,7 +280,12 @@ int runHeadless(const Options& o) {
         app.camera.fovY = 50.0f * kDegToRad;
         app.resetHistory();
     }
-    for (int f = 0; f < frames; ++f) {
+    const RenderSettings chosen = app.settings;
+    const Camera chosenCam = app.camera;
+    if (o.speedTest > 0) app.startSpeedTest(o.speedTest);
+    int end = frames;
+    for (int f = 0; f < end; ++f) {
+        if (app.speedTestRunning()) end = f + 3;  // until its table is drawn
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         vkBeginCommandBuffer(cmd, &bi);
         if (f == o.splashAt) app.splash();
@@ -304,7 +312,7 @@ int runHeadless(const Options& o) {
             trMs.push_back(app.stats().rtTransMs);
         }
         if (keep) app.renderer().captureDepth(cmd, depthBack.buffer);
-        if (keep || f == frames - 1) {  // last frame of this view
+        if (keep || f == end - 1) {  // last frame of this view
             fullBarrier(cmd);
             VkBufferImageCopy region{};
             region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -334,6 +342,9 @@ int runHeadless(const Options& o) {
             std::fclose(fc); std::fclose(fd); std::fclose(ft);
         }
     }
+    if (o.speedTest > 0)
+        logf("SPEED settings and camera given back: %s", std::memcmp(&chosen, &app.settings, sizeof chosen) == 0 &&
+             std::memcmp(&chosenCam, &app.camera, sizeof chosenCam) == 0 ? "yes" : "NO");
     if (sheet) {
         vmaInvalidateAllocation(ctx.allocator, readback.alloc, 0, VK_WHOLE_SIZE);
         const unsigned char* src = static_cast<const unsigned char*>(readback.mapped);
@@ -445,6 +456,10 @@ int runWindow(const Options& o) {
         uint32_t img, slot;
         VkCommandBuffer cmd;
         if (!sc.acquire(img, cmd, slot)) { needRecreate = true; continue; }
+        app.platform.gpuWaitMs = sc.gpuWaitMs;
+        app.platform.imageWaitMs = sc.imageWaitMs;
+        app.platform.submitMs = sc.submitMs;
+        app.platform.rebuilds = sc.builds;
         app.frame(cmd, slot, img, dt);
         if (!sc.submitAndPresent()) needRecreate = true;
     }

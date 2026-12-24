@@ -97,9 +97,7 @@ static_assert(sizeof(RtDrawInfo) == 144, "RtDrawInfo layout");
 constexpr uint32_t kRtKindWater = 3;
 constexpr uint32_t kRtMaskOpaqueShadow = 0x01, kRtMaskTransmissive = 0x02, kRtMaskOpaqueNoShadow = 0x04;
 
-// Timestamp queries per frame slot
-constexpr uint32_t kTsFrameBegin = 0, kTsFrameEnd = 1, kTsAsBegin = 2, kTsAsEnd = 3, kTsShadowBegin = 4,
-                   kTsShadowEnd = 5, kTsTransBegin = 6, kTsTransEnd = 7, kTsGlassFaces = 8, kTsProbe = 10, kTsGlassDraw = 12, kTsCount = 14;
+constexpr uint32_t kMaxMarks = 48;  // timestamps per frame slot
 
 VkDeviceAddress alignUp(VkDeviceAddress v, VkDeviceAddress a) { return (v + a - 1) / a * a; }
 
@@ -491,7 +489,7 @@ bool Renderer::init(Context& ctx, const Scene& scene, VkFormat outputFormat, VkI
     if (ctx.timestamps) {
         VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
-        qi.queryCount = kTsCount * kFramesInFlight;
+        qi.queryCount = kMaxMarks * kFramesInFlight;
         if (vkCreateQueryPool(ctx.device, &qi, nullptr, &queryPool_) != VK_SUCCESS) queryPool_ = VK_NULL_HANDLE;
     }
     return true;
@@ -1722,7 +1720,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     stats_.interiorIndirectLux = luminance(indirect);
     stats_.lampOn = lampOn;
 
-    const bool hasWater = waterIndexCount_ > 0;
+    const bool hasWater = s.water && waterIndexCount_ > 0;
     {
         WaterGPU wg{};
         if (hasWater) {
@@ -1783,43 +1781,42 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
 
     // GPU time of the last frame recorded in this slot (complete by now: the caller waited
     // for this slot's fence).
-    auto ts = [&](uint32_t q) {
-        if (!queryPool_) return;
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool_, frameSlot * kTsCount + q);
-        queryWritten_[frameSlot] |= 1u << q;
+    auto stamp = [&](GpuPass p) {
+        uint32_t& n = markCount_[frameSlot];
+        if (!queryPool_ || n >= kMaxMarks) return;
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool_, frameSlot * kMaxMarks + n);
+        markPass_[frameSlot][n++] = uint8_t(p);
     };
+    // The end of a pass. Never inside a render pass: tile renderers draw it as a whole later.
+    auto mark = [&](GpuPass p) { if (s.passTimes) stamp(p); };
     if (queryPool_) {
-        uint64_t t[kTsCount] = {};
-        uint32_t ok = 0;
-        for (uint32_t q = 0; q < kTsCount; ++q)
-            if ((queryWritten_[frameSlot] >> q) & 1u)
-                if (vkGetQueryPoolResults(ctx_->device, queryPool_, frameSlot * kTsCount + q, 1, sizeof(uint64_t), &t[q], sizeof(uint64_t),
-                                          VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
-                    ok |= 1u << q;
-        auto span = [&](uint32_t a, uint32_t b) {
-            return ((ok >> a) & 1u) && ((ok >> b) & 1u) && t[b] >= t[a] ? float(double(t[b] - t[a]) * ctx_->timestampPeriod * 1e-6) : 0.0f;
-        };
-        if ((ok & 3u) == 3u) {
-            stats_.gpuMs = span(kTsFrameBegin, kTsFrameEnd);
-            stats_.rtAsMs = span(kTsAsBegin, kTsAsEnd);
-            stats_.rtShadowMs = span(kTsShadowBegin, kTsShadowEnd);
-            stats_.rtTransMs = span(kTsTransBegin, kTsTransEnd);
-            stats_.glassFacesMs = span(kTsGlassFaces, kTsGlassFaces + 1);
-            stats_.glassProbeMs = span(kTsProbe, kTsProbe + 1);
-            stats_.glassDrawMs = span(kTsGlassDraw, kTsGlassDraw + 1);
+        const uint32_t n = markCount_[frameSlot];
+        uint64_t t[kMaxMarks] = {};
+        if (n >= 2 && vkGetQueryPoolResults(ctx_->device, queryPool_, frameSlot * kMaxMarks, n, sizeof t, t, sizeof(uint64_t),
+                                            VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            auto ms = [&](uint64_t from, uint64_t to) { return to > from ? float(double(to - from) * ctx_->timestampPeriod * 1e-6) : 0.0f; };
+            std::fill(std::begin(stats_.passMs), std::end(stats_.passMs), 0.0f);
+            for (uint32_t i = 1; i < n; ++i) stats_.passMs[markPass_[frameSlot][i]] += ms(t[i - 1], t[i]);
+            stats_.gpuMs = ms(t[0], t[n - 1]);
+            auto pass = [&](GpuPass p) { return stats_.passMs[int(p)]; };
+            stats_.rtAsMs = pass(GpuPass::RtBuild);
+            stats_.rtShadowMs = pass(GpuPass::RtShadow);
+            stats_.rtTransMs = pass(GpuPass::RtGlass);
+            stats_.glassFacesMs = pass(GpuPass::GlassFaces);
+            stats_.glassProbeMs = pass(GpuPass::GlassCube);
+            stats_.glassDrawMs = pass(GpuPass::SceneCopy) + pass(GpuPass::Glass) + pass(GpuPass::Water);
             stats_.rtMs = stats_.rtAsMs + stats_.rtShadowMs + stats_.rtTransMs;
         }
-        vkCmdResetQueryPool(cmd, queryPool_, frameSlot * kTsCount, kTsCount);
-        queryWritten_[frameSlot] = 0;
+        vkCmdResetQueryPool(cmd, queryPool_, frameSlot * kMaxMarks, kMaxMarks);
+        markCount_[frameSlot] = 0;
     }
 
     // ---- GPU ----
     fullBarrier(cmd);
-    ts(kTsFrameBegin);
+    stamp(GpuPass::Rest);
     if (rtOn) {
         // Water BLAS: refit from this frame's height field (full rebuild every 64 frames),
         // then the TLAS over every instance, rebuilt from scratch each frame.
-        ts(kTsAsBegin);
         if (hasWaterBody && waterBlas_.as) {
             VkAccelerationStructureGeometryKHR geo{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
             geo.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
@@ -1866,7 +1863,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         const VkAccelerationStructureBuildRangeInfoKHR* pr = &range;
         ctx_->rtfn.cmdBuildAccelerationStructures(cmd, 1, &bi, &pr);
         fullBarrier(cmd);
-        ts(kTsAsEnd);
+        mark(GpuPass::RtBuild);
     }
     VkDescriptorSet gset = globalSet_[frameSlot];
     // RT pass: compute (ray query) or trace rays (pipeline) over the render target.
@@ -1926,6 +1923,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         }
         vkCmdEndRenderPass(cmd);
     }
+    mark(GpuPass::SunShadow);
     // Ceiling lamp shadow map
     if (lampShadowOn) {
         VkClearValue cv{};
@@ -1957,6 +1955,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         drawMeshes(rsmPipe_, DrawKind::Opaque, true);
         vkCmdEndRenderPass(cmd);
     }
+    mark(GpuPass::OtherMaps);
     // Sky LUT
     {
         VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
@@ -1970,6 +1969,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRenderPass(cmd);
     }
+    mark(GpuPass::SkyTable);
     // Depth prepass
     {
         VkClearValue cv{};
@@ -1989,6 +1989,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         vkCmdEndRenderPass(cmd);
     }
     fullBarrier(cmd);
+    mark(GpuPass::Depth);
     // Solid glass draws of one kind of pass: `want` filters by draw index.
     const VkDescriptorSet glassPrev[2] = {glassSets_[probeShown_][0][taaCur_ ^ 1], glassSets_[probeShown_][1][taaCur_ ^ 1]};
     auto drawGlass = [&](VkPipeline pipe, VkPipelineLayout layout, VkDescriptorSet set1, uint32_t flags, auto want) {
@@ -2009,7 +2010,6 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     const int glassLayers = glassQ >= 2 ? 2 : 1;
     if (glassQ > 0) {
         // Depth of the nearest front faces, then normals and depth of the back faces, one layer after the other.
-        ts(kTsGlassFaces);
         VkClearValue cv[2]{};
         VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
         bi.renderPass = prepass_;
@@ -2034,10 +2034,9 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
             vkCmdEndRenderPass(cmd);
         }
         fullBarrier(cmd);
-        ts(kTsGlassFaces + 1);
+        mark(GpuPass::GlassFaces);
 
         if (probeFaces > 0) {
-            ts(kTsProbe);
             const int first = probeNext_, count = probeFaces;
             const int cube = count == 6 ? probeShown_ : probeShown_ ^ 1;
             probeNext_ = count == 6 ? 0 : first + 1;
@@ -2074,15 +2073,14 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
             }
             buildMips(cmd, probe_[cube], uint32_t(first), uint32_t(count));
             probeValid_ = true;
-            ts(kTsProbe + 1);
+            mark(GpuPass::GlassCube);
         }
     }
     // RT sun shadows: one ray per pixel to the sun disk from the prepass depth.
     if (rtShadowOn) {
-        ts(kTsShadowBegin);
         rtDispatch(0);
         fullBarrier(cmd);
-        ts(kTsShadowEnd);
+        mark(GpuPass::RtShadow);
     }
     // SSAO
     {
@@ -2097,6 +2095,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRenderPass(cmd);
     }
+    mark(GpuPass::Ao);
     // One-bounce sunlight gather. When disabled it runs once more to leave zeros in the
     // target (the main pass always reads it), then both passes are skipped.
     if (giOn) giZeroed_ = false;
@@ -2138,6 +2137,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         vkCmdEndRenderPass(cmd);
     }
     fullBarrier(cmd);
+    mark(GpuPass::OtherMaps);
     // Main HDR pass
     {
         VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
@@ -2186,6 +2186,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         }
         vkCmdEndRenderPass(cmd);
     }
+    mark(GpuPass::Opaque);
     // Copies the lit frame (all of it or a box) to where refraction reads it, and rebuilds the mips that frosted
     // glass needs.
     auto copyScene = [&](VkRect2D r) {
@@ -2199,12 +2200,12 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         imageBarrier(cmd, hdr_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         imageBarrier(cmd, sceneColor_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         if (glassQ > 0 && sceneColor_.mips > 1) buildMips(cmd, sceneColor_, 0, 1);
+        mark(GpuPass::SceneCopy);
     };
     const VkRect2D wholeFrame{{0, 0}, {renderW_, renderH_}};
     if (hasWater || rtTransOn || glassQ > 0) {
         // The water and the glass refract what is behind them. With RT the copy is what the ray traced
         // glass and water reuse where a path ends on a visible opaque surface.
-        if (glassQ > 0) ts(kTsGlassDraw);
         copyScene(wholeFrame);
     }
     // A pass over the lit frame for transparent things, depth read-only.
@@ -2221,15 +2222,15 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         beginTrans(glassBox);
         drawGlass(glassRefractPipe_[glassQ], glassPipeLayout_, glassPrev[1], 1, isSolid);
         vkCmdEndRenderPass(cmd);
+        mark(GpuPass::Glass);
         if (hasWater) copyScene(glassBox);
     }
     if (rtTransOn) {
         // Ray traced glass and water written straight into the HDR target.
-        ts(kTsTransBegin);
         imageBarrier(cmd, hdr_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
         rtDispatch(1);
         imageBarrier(cmd, hdr_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        ts(kTsTransEnd);
+        mark(GpuPass::RtGlass);
     }
     if ((hasWater && (!rtOn || !droplets_.empty())) || glassOuterLeft) {
         beginTrans(wholeFrame);
@@ -2253,6 +2254,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         // Flat blended glass: the outer shell of a container after its water (or without any water).
         if (!rtOn && glassQ == 0) drawMeshes(glassOuterPipe_, DrawKind::GlassOuter, false);
         vkCmdEndRenderPass(cmd);
+        mark(GpuPass::Water);
     }
     if (glassQ > 0) {  // the nearest glass, over everything behind it
         if (hasWater || glassLayers == 2) copyScene(glassBox);
@@ -2265,7 +2267,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
             drawGlass(glassPipe_, meshLayout_, meshSets[1], 0, [&](size_t i) { return thinInFront[i] != 0; });
             vkCmdEndRenderPass(cmd);
         }
-        ts(kTsGlassDraw + 1);
+        mark(GpuPass::Glass);
     }
     fullBarrier(cmd);
     // TAA resolve into taa_[taaCur_] (history = the other one)
@@ -2286,6 +2288,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         taaCur_ ^= 1;
         historyValid_ = true;
         fullBarrier(cmd);
+        mark(GpuPass::Taa);
     } else {
         historyValid_ = false;
     }
@@ -2297,6 +2300,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         vkCmdDispatch(cmd, 1, 1, 1);
     }
     fullBarrier(cmd);
+    mark(GpuPass::Exposure);
     // Bloom: downsample chain from the resolved frame, then tent-upsample and add back up.
     if (s.bloom) {
         auto pass = [&](VkRenderPass rp, VkPipeline pipe, int dst, VkDescriptorSet src) {
@@ -2315,6 +2319,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         };
         for (int i = 0; i < kBloomLevels; ++i) pass(bloomDownPass_, bloomDownPipe_, i, i == 0 ? finalHdrSet : bloomSets_[i - 1]);
         for (int i = kBloomLevels - 2; i >= 0; --i) pass(bloomUpPass_, bloomUpPipe_, i, bloomSets_[i + 1]);
+        mark(GpuPass::Bloom);
     }
     // Final: tonemap + UI
     {
@@ -2331,7 +2336,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         if (ui) ui(cmd);
         vkCmdEndRenderPass(cmd);
     }
-    ts(kTsFrameEnd);
+    stamp(s.passTimes ? GpuPass::Post : GpuPass::Rest);
 }
 
 // ---- Volume of indirect light -----------------------------------------------------------------

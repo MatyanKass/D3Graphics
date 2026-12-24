@@ -30,6 +30,9 @@ public:
     std::vector<VkImage> images;
     std::vector<VkImageView> views;
     VkSwapchainKHR handle = VK_NULL_HANDLE;
+    // Of the last frame, ms: waiting for the card to finish an earlier frame, for a free image, and handing the frame over.
+    float gpuWaitMs = 0, imageWaitMs = 0, submitMs = 0;
+    unsigned builds = 0;  // times create() made a swapchain
 
 private:
     Context* ctx_ = nullptr;

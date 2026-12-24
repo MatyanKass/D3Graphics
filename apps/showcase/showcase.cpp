@@ -91,6 +91,11 @@ const TrEntry kTr[] = {
     {"aerosol", "Air haze (aerosols)", "Дымка (аэрозоли)"},
     {"aerosolNote", "1 = pristine mountain air, 10 = ordinary clear day, 40+ = hazy city.",
      "1 = чистый горный воздух, 10 = обычный ясный день, 40+ = городская дымка."},
+    {"adaptLow", "Quality lowered for speed", "Качество снижено ради скорости"},
+    {"test", "Speed test", "Тест скорости"},
+    {"testStop", "Stop", "Стоп"},
+    {"testNote1", "SSR and sky are drawn inside other passes: compare the rows.", "SSR и небо рисуются внутри других проходов: сравнивайте строки."},
+    {"testNote2", "FPS follows the steps of the display, GPU does not.", "FPS идёт ступенями экрана, GPU нет."},
     {"fps", "FPS", "Кадров/с"},
     {"frame", "Frame time", "Время кадра"},
     {"gpu", "GPU", "Видеокарта"},
@@ -334,15 +339,18 @@ void App::adaptQuality(float dt) {
 }
 
 void App::setOutputs(const std::vector<VkImageView>& views, uint32_t physW, uint32_t physH, int transform) {
+    const uint32_t oldW = logicalW_, oldH = logicalH_;
     physW_ = physW;
     physH_ = physH;
     transform_ = transform;
     bool swap = transform == 1 || transform == 3;
     logicalW_ = swap ? physH : physW;
     logicalH_ = swap ? physW : physH;
+    const bool resized = logicalW_ != oldW || logicalH_ != oldH;
     if (!presetSized_) { presetSized_ = true; applyPreset(qualityPreset_); }
     renderer_.resize(logicalW_, logicalH_, settings.renderScale, settings.aoFullRes);
     renderer_.setOutputs(views, physW, physH, transform);
+    if (test_.running() && resized) testCase();  // the phone was turned: measure this case anew
     if (imguiReady_) ImGui_ImplVulkan_SetMinImageCount(2);
 }
 
@@ -361,6 +369,7 @@ void App::layout() {
     float x0 = std::max(m, stickCx_ - total * 0.5f);
     float y = stickCy_ - stickR_ - 16.0f * s - bh;
     for (int i = 0; i < kSpeedCount; ++i) speedBtns_.push_back({x0 + i * (bw + gap), y, bw, bh});
+    testBtn_ = {16.0f * s, 64.0f * s, 150.0f * s, 44.0f * s};  // below the two lines of the info overlay
     // Water controls: bottom right
     float ww = 132.0f * s, wh = 52.0f * s, wg = 10.0f * s;
     gyroBtn_ = {logicalW_ - m - ww, logicalH_ - m - wh, ww, wh};
@@ -374,6 +383,12 @@ void App::touchDown(int id, float x, float y) {
     t.x = t.sx = x;
     t.y = t.sy = y;
     ImGuiIO& io = ImGui::GetIO();
+    auto inside = [&](const Btn& b) { return b.w > 0 && x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h; };
+    if (test_.running() || testShown_) {  // only its own button: the gesture for a screenshot must not close the table
+        if (test_.running() && inside(testBtn_)) testEnd(false);
+        else if (testShown_ && inside(testCloseBtn_)) testShown_ = false;
+        return;
+    }
     const float* r = settingsRect_;
     if (settingsOpen && x >= r[0] && y >= r[1] && x <= r[0] + r[2] && y <= r[1] + r[3]) {
         t.role = 3;
@@ -384,7 +399,8 @@ void App::touchDown(int id, float x, float y) {
         t.role = 0;
     } else {
         t.role = 0;
-        auto in = [&](const Btn& b) { return b.w > 0 && x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h; };
+        const auto& in = inside;
+        if (in(testBtn_)) { startSpeedTest(); return; }
         if (hasWater_ && in(gyroBtn_)) { setGyroMode(!gyroMode_); t.role = -1; }
         else if (hasWater_ && in(splashBtn_)) { splash(); t.role = -1; }
         else if (hasWater_ && in(resetBtn_)) { tank_.reset(); t.role = -1; }
@@ -634,6 +650,156 @@ void App::drawOverlay() {
                       ss, st.sunElevationDeg);
         dl->AddText(ImVec2(16 * s, 12 * s), IM_COL32(255, 255, 255, 200), buf);
     }
+    if (adaptLevel_ > 0) {
+        char buf[160];
+        std::snprintf(buf, sizeof buf, "%s: %d / 4", tr("adaptLow"), adaptLevel_);
+        dl->AddText(ImVec2(16 * s, 36 * s), IM_COL32(255, 200, 90, 230), buf);
+    }
+    dl->AddRectFilled(ImVec2(testBtn_.x, testBtn_.y), ImVec2(testBtn_.x + testBtn_.w, testBtn_.y + testBtn_.h), IM_COL32(20, 22, 28, 170), 10.0f * s);
+    const char* label = tr(test_.running() ? "testStop" : "test");
+    ImVec2 ts = ImGui::CalcTextSize(label);
+    dl->AddText(ImVec2(testBtn_.x + (testBtn_.w - ts.x) * 0.5f, testBtn_.y + (testBtn_.h - ts.y) * 0.5f), IM_COL32(255, 255, 255, 235), label);
+    if (test_.running()) {
+        char buf[160];
+        std::snprintf(buf, sizeof buf, "%d / %d  %s", int(test_.caseIndex() + 1), int(test_.caseCount()), lang == Lang::Ru ? test_.current().ru : test_.current().en);
+        dl->AddText(ImVec2(testBtn_.x, testBtn_.y + testBtn_.h + 8 * s), IM_COL32(255, 255, 255, 235), buf);
+    }
+}
+
+// ---- Speed test ----
+
+void App::startSpeedTest(int framesPerCase) {
+    if (test_.running() || !modelOnly.empty()) return;
+    kept_ = {settings, adaptBase_, camera, freeCamera_, qualityPreset_, adaptLevel_, timeSpeedIndex_, adaptive_, gyroMode_, settingsOpen, hideUi};
+    testShown_ = false;
+    testThermal_ = platform.thermal;
+    touches_.clear();
+    adaptive_ = false;
+    gyroMode_ = false;
+    settingsOpen = false;
+    timeSpeedIndex_ = 0;
+    testNext_ = false;
+    test_.start(renderer_.rtAvailable(), framesPerCase, platform.rebuilds);
+    testCase();
+}
+
+// Settings and scene of the current case, always from the same start.
+void App::testCase() {
+    const SpeedCase& c = test_.current();
+    settings = RenderSettings{};
+    settings.passTimes = true;
+    applyPreset(c.preset);
+    if (c.change) c.change(settings);
+    renderer_.resize(logicalW_, logicalH_, settings.renderScale, settings.aoFullRes);
+    hideUi = !c.ui;
+    if (hasWater_) tank_.reset();
+    simTime_ = 0;
+    idleTimer_ = 0.5f;
+    renderer_.resetHistory();
+    test_.restartCase();
+}
+
+void App::testEnd(bool finished) {
+    test_.stop();
+    testNext_ = false;
+    settings = kept_.settings;
+    adaptBase_ = kept_.adaptBase;
+    camera = kept_.camera;
+    freeCamera_ = kept_.freeCamera;
+    qualityPreset_ = kept_.preset;
+    adaptLevel_ = kept_.adaptLevel;
+    adaptTimer_ = 0;
+    timeSpeedIndex_ = kept_.timeSpeed;
+    adaptive_ = kept_.adaptive;
+    gyroMode_ = kept_.gyro;
+    settingsOpen = kept_.settingsOpen;
+    hideUi = kept_.hideUi;
+    renderer_.resize(logicalW_, logicalH_, settings.renderScale, settings.aoFullRes);
+    renderer_.resetHistory();
+    if (!finished) return;
+
+    const VkPhysicalDeviceProperties& pr = ctx_->props;
+    const uint32_t dv = pr.driverVersion;
+    char b[256];
+    testHead_.clear();
+    std::snprintf(b, sizeof b, "%s, driver %u.%u.%u (0x%x), Vulkan %u.%u", ctx_->deviceName.c_str(), VK_VERSION_MAJOR(dv), VK_VERSION_MINOR(dv),
+                  VK_VERSION_PATCH(dv), dv, VK_VERSION_MAJOR(pr.apiVersion), VK_VERSION_MINOR(pr.apiVersion));
+    testHead_.push_back(b);
+    static const char* heat[7] = {"none", "light", "moderate", "severe", "critical", "emergency", "shutdown"};
+    auto heatName = [&](int t) { return t >= 0 && t < 7 ? heat[t] : "?"; };
+    std::snprintf(b, sizeof b, "output %ux%u, rotation %d, display %.0f Hz, throttling %s -> %s, swapchain rebuilt %u times", physW_, physH_, transform_,
+                  double(platform.refreshHz), heatName(testThermal_), heatName(platform.thermal), test_.rebuilds(platform.rebuilds));
+    testHead_.push_back(b);
+    static const char* names[4] = {"Low", "Medium", "High", "Ultra"};
+    std::snprintf(b, sizeof b, "before the test: %s, adaptive %s, target %d, lowered %d / 4 (off in the test); build %s%s", names[std::clamp(kept_.preset, 0, 3)],
+                  kept_.adaptive ? "on" : "off", targetFps_, kept_.adaptLevel, __DATE__, ctx_->timestamps ? "" : "; NO GPU TIMESTAMPS");
+    testHead_.push_back(b);
+
+    logf("SPEED TEST begin");
+    for (const std::string& l : testHead_) logf("SPEED %s", l.c_str());
+    for (const std::string& l : test_.detailLines()) logf("SPEED %s", l.c_str());
+    logf("SPEED TEST end");
+    testShown_ = true;
+}
+
+void App::drawTest() {
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    ImFont* font = ImGui::GetFont();
+    const bool ru = lang == Lang::Ru;
+    const SpeedTest::Rows tables[2] = {test_.caseRows(ru), test_.passRows(ru)};
+    std::vector<std::string> head = testHead_;
+    head.push_back(tr("testNote1"));
+    head.push_back(tr("testNote2"));
+    // Everything measured with a letter height of 1, then scaled to what fits the screen.
+    const float unit = 32.0f, line = 1.28f, gap = 0.7f;
+    auto width = [&](const std::string& t) { return font->CalcTextSizeA(unit, 1e9f, 0.0f, t.c_str()).x / unit; };
+    std::vector<float> cols[2];
+    float tw[2] = {0, 0}, headW = 0;
+    for (int t = 0; t < 2; ++t) {
+        for (const auto& row : tables[t]) {
+            cols[t].resize(std::max(cols[t].size(), row.size()), 0.0f);
+            for (size_t c = 0; c < row.size(); ++c) cols[t][c] = std::max(cols[t][c], width(row[c]) + (c ? gap : 0.0f));
+        }
+        for (float w : cols[t]) tw[t] += w;
+    }
+    for (const std::string& h : head) headW = std::max(headW, width(h));
+    const bool wide = logicalW_ > logicalH_;
+    // Away from the round corners and the camera hole
+    const float mx = wide ? 0.05f * float(logicalW_) : 0.02f * float(logicalW_), my = wide ? 0.03f * float(logicalH_) : 0.05f * float(logicalH_);
+    const float W = float(logicalW_) - 2 * mx, H = float(logicalH_) - 2 * my, close = 1.8f;
+    const float rows0 = float(tables[0].size()), rows1 = float(tables[1].size()), headRows = float(head.size());
+    const float allW = wide ? std::max(tw[0] + 2.0f + tw[1], headW + 7.0f) : std::max(std::max(tw[0], tw[1]), headW);
+    const float allH = wide ? (headRows + 0.6f + std::max(rows0, rows1)) * line : (headRows + rows0 + rows1 + 1.2f) * line + close + 0.5f;
+    const float size = std::min(W / allW, H / allH);
+
+    dl->AddRectFilled(ImVec2(0, 0), ImVec2(float(logicalW_), float(logicalH_)), IM_COL32(10, 12, 16, 238));
+    auto text = [&](float x, float y, const std::string& t, ImU32 col) { dl->AddText(font, size, ImVec2(x, y), col, t.c_str()); };
+    float y = my;
+    for (const std::string& h : head) { text(mx, y, h, IM_COL32(200, 210, 225, 255)); y += line * size; }
+    y += 0.6f * line * size;
+    float x = mx;
+    for (int t = 0; t < 2; ++t) {
+        float ry = y;
+        for (size_t r = 0; r < tables[t].size(); ++r) {
+            if (r % 2 == 0 && r) dl->AddRectFilled(ImVec2(x, ry), ImVec2(x + tw[t] * size, ry + line * size), IM_COL32(255, 255, 255, 14));
+            float cx = x;
+            for (size_t c = 0; c < tables[t][r].size(); ++c) {
+                const std::string& cell = tables[t][r][c];
+                cx += cols[t][c] * size;
+                const float left = c ? cx - width(cell) * size : x;
+                text(left, ry + 0.12f * size, cell, r == 0 ? IM_COL32(130, 185, 255, 255) : IM_COL32(255, 255, 255, 245));
+            }
+            ry += line * size;
+        }
+        if (wide) x += (tw[t] + 2.0f) * size;
+        else y = ry + 0.6f * line * size;
+    }
+    const float cw = 6.0f * size, ch = close * size;
+    testCloseBtn_ = wide ? Btn{float(logicalW_) - mx - cw, my, cw, ch} : Btn{(float(logicalW_) - cw) * 0.5f, y, cw, ch};
+    const Btn& b = testCloseBtn_;
+    dl->AddRectFilled(ImVec2(b.x, b.y), ImVec2(b.x + b.w, b.y + b.h), IM_COL32(90, 150, 255, 215), 0.4f * size);
+    const std::string label = tr("close");
+    text(b.x + (b.w - width(label) * size) * 0.5f, b.y + (b.h - size) * 0.5f, label, IM_COL32(255, 255, 255, 255));
 }
 
 void App::drawSettings() {
@@ -838,6 +1004,11 @@ void App::rotateDrawData(ImDrawData* dd) {
 }
 
 void App::frame(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIndex, float dt) {
+    using Clock = std::chrono::steady_clock;
+    auto msBetween = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<float, std::milli>(b - a).count(); };
+    const Clock::time_point t0 = Clock::now();
+    const float sinceLast = lastFrame_ == Clock::time_point{} ? 0.0f : msBetween(lastFrame_, t0);
+    lastFrame_ = t0;
     dt = std::clamp(dt, 0.0f, 0.25f);
     if (dt > 0) {
         float fps = 1.0f / dt;
@@ -846,9 +1017,24 @@ void App::frame(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIndex, f
     }
     settings.timeOfDayHours = std::fmod(settings.timeOfDayHours + dt * kTimeSpeeds[timeSpeedIndex_] / 3600.0, 24.0);
     layout();
-    updateCamera(dt);
-    stepWater(dt);
-    if (!settingsOpen) adaptQuality(dt);  // not while the user is tuning by hand
+    if (testNext_) {  // now, not after the last record: new images may not take the place of those that it uses
+        testNext_ = false;
+        if (test_.running()) testCase();
+        else testEnd(true);
+    }
+    if (test_.running()) {  // one look to the left and to the right over the whole scene, with a small step aside
+        const float a = 2.0f * kPi * std::max(test_.path(), 0.0f);
+        camera = Camera{};
+        camera.pos = vec3(6.62f, 1.06f, 7.05f) + vec3(0.25f, 0.0f, -0.20f) * std::sin(a);
+        camera.yaw = 0.70f + 0.45f * std::sin(a);
+        camera.pitch = -0.52f + 0.12f * std::sin(2.0f * a);
+    } else {
+        updateCamera(dt);
+    }
+    const Clock::time_point t1 = Clock::now();
+    if (settings.water) stepWater(dt);
+    const Clock::time_point t2 = Clock::now();
+    if (!settingsOpen && !testShown_) adaptQuality(dt);  // not while the user is tuning by hand
 
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2(float(logicalW_), float(logicalH_));
@@ -856,15 +1042,33 @@ void App::frame(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIndex, f
     io.DeltaTime = dt > 0 ? dt : 1.0f / 60.0f;
     ImGui_ImplVulkan_NewFrame();
     ImGui::NewFrame();
-    if (modelOnly.empty() && !hideUi) {  // model sheets are clean renders
+    if (testShown_) {
+        drawTest();
+    } else if (modelOnly.empty() && !hideUi) {  // model sheets are clean renders
         drawOverlay();
         drawSettings();
     }
     ImGui::Render();
     ImDrawData* dd = ImGui::GetDrawData();
     rotateDrawData(dd);
-    renderer_.record(cmd, frameSlot, outputIndex, camera, settings, dt,
-                     [dd](VkCommandBuffer c) { ImGui_ImplVulkan_RenderDrawData(dd, c); });
+    const Clock::time_point t3 = Clock::now();
+    float uiRecord = 0;
+    renderer_.record(cmd, frameSlot, outputIndex, camera, settings, dt, [&](VkCommandBuffer c) {
+        const Clock::time_point u = Clock::now();
+        ImGui_ImplVulkan_RenderDrawData(dd, c);
+        uiRecord = msBetween(u, Clock::now());
+    });
+    if (!test_.running()) return;
+    if (sinceLast > 3000.0f) { test_.restartCase(); return; }  // the app was away
+    FrameTimes ft;
+    ft.frame = sinceLast;
+    ft.water = msBetween(t1, t2);
+    ft.ui = msBetween(t2, t3) + uiRecord;
+    ft.record = msBetween(t3, Clock::now()) - uiRecord;
+    ft.gpu = renderer_.stats().gpuMs;
+    std::copy(std::begin(renderer_.stats().passMs), std::end(renderer_.stats().passMs), ft.pass);
+    ft.platform = platform;
+    testNext_ = test_.add(ft, renderer_.renderWidth(), renderer_.renderHeight());
 }
 
 }  // namespace showcase

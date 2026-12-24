@@ -1,5 +1,6 @@
 #include "d3/graphics/swapchain.h"
 
+#include <chrono>
 #include <algorithm>
 
 namespace d3::gfx {
@@ -72,6 +73,7 @@ bool Swapchain::create(Context& ctx, VkSurfaceKHR surface, uint32_t width, uint3
     views.clear();
     if (handle) vkDestroySwapchainKHR(dev, handle, nullptr);
     handle = sc;
+    ++builds;
 
     vkGetSwapchainImagesKHR(dev, handle, &n, nullptr);
     images.resize(n);
@@ -140,8 +142,12 @@ void Swapchain::destroy() {
 
 bool Swapchain::acquire(uint32_t& imageIndex, VkCommandBuffer& cmd, uint32_t& slot) {
     VkDevice dev = ctx_->device;
+    const auto t0 = std::chrono::steady_clock::now();
     vkWaitForFences(dev, 1, &fences_[slot_], VK_TRUE, UINT64_MAX);
+    const auto t1 = std::chrono::steady_clock::now();
+    gpuWaitMs = std::chrono::duration<float, std::milli>(t1 - t0).count();
     VkResult r = vkAcquireNextImageKHR(dev, handle, UINT64_MAX, acquired_[slot_], VK_NULL_HANDLE, &image_);
+    imageWaitMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t1).count();
     if (r == VK_ERROR_OUT_OF_DATE_KHR) return false;
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) D3_VK_CHECK(r);
     vkResetFences(dev, 1, &fences_[slot_]);
@@ -157,6 +163,7 @@ bool Swapchain::acquire(uint32_t& imageIndex, VkCommandBuffer& cmd, uint32_t& sl
 
 bool Swapchain::submitAndPresent() {
     VkCommandBuffer cmd = cmds_[slot_];
+    const auto t0 = std::chrono::steady_clock::now();
     vkEndCommandBuffer(cmd);
     VkPipelineStageFlags wait = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -176,6 +183,7 @@ bool Swapchain::submitAndPresent() {
     pi.pImageIndices = &image_;
     VkResult r = vkQueuePresentKHR(ctx_->queue, &pi);
     slot_ = (slot_ + 1) % kFrames;
+    submitMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return !(r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR);
 }
 
