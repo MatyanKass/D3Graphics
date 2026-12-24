@@ -14,7 +14,7 @@
 //      the distance behind the glass: what touches it stays sharp.
 //
 // Two layers: the nearest glass surfaces (near) are drawn last and read a frame that already holds
-// the glass and water behind them (far). Known ideas: C. Wyman, "An approximate image-space approach
+// the glass and water behind them (far; below ultra glass_far.frag has blended it in, at half the price of all glass). Known ideas: C. Wyman, "An approximate image-space approach
 // for interactive refraction", SIGGRAPH 2005 (back-face depth and normals); screen-space refraction in
 // general, e.g. https://gamedev.net/shaderlab/52-screen-space-refraction/ . The solver, the mirrored
 // third normal and the fall back to a parallax-corrected cube are our own arrangement.

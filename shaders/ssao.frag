@@ -36,7 +36,7 @@ vec3 reconstructNormal(vec2 uv, vec3 P) {
 
 void main() {
     float d0 = textureLod(uDepth, vUv, 0.0).r;
-    if (d0 <= 0.0 || F.aoParams.z < 0.5) { outAo = vec4(1.0); return; }
+    if (d0 <= 0.0 || F.aoParams.z < 0.5) { outAo = vec4(1.0, d0, 0.0, 0.0); return; }
     vec3 P = viewPos(vUv);
     vec3 N = reconstructNormal(vUv, P);
     vec3 toCam = F.camPos.xyz - P;
@@ -64,5 +64,5 @@ void main() {
     }
     float A = max(0.0, 1.0 - 2.0 * 0.5 / float(n) * sum * radius);
     A = pow(A, F.aoParams.y);
-    outAo = vec4(A);
+    outAo = vec4(A, d0, 0.0, 0.0);  // the depth is for the way back to full size
 }

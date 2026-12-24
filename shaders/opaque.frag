@@ -13,7 +13,7 @@ layout(location = 2) in vec2 vUv;
 layout(location = 3) flat in uint vMaterial;
 
 layout(location = 0) out vec4 outColor;
-layout(set = 1, binding = 1) uniform sampler2D uAo;   // full or half resolution
+layout(set = 1, binding = 1) uniform sampler2D uAo;   // r AO, g depth; full or half resolution
 #ifndef D3_FLUX  // else the volume, see flux.glsl
 layout(set = 1, binding = 2) uniform sampler2D uGi;   // half resolution, one-bounce sun (lux)
 #endif
@@ -38,9 +38,9 @@ void main() {
         ao = 0.0;
         for (int k = 0; k < 4; ++k) {
             vec2 o = vec2((k & 1) == 0 ? -0.75 : 0.75, (k & 2) == 0 ? -0.75 : 0.75) * at;
-            float dT = max(textureLod(uSceneDepth, uv + o, 0.0).r, 1e-6);
-            float w = exp(-abs(dC / dT - 1.0) * 60.0) + 1e-3;
-            ao += textureLod(uAo, uv + o, 0.0).r * w;
+            vec2 t = textureLod(uAo, uv + o, 0.0).rg;
+            float w = exp(-abs(dC / max(t.g, 1e-6) - 1.0) * 60.0) + 1e-3;
+            ao += t.r * w;
             aw += w;
         }
         ao /= aw;

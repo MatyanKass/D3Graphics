@@ -121,6 +121,7 @@ struct ExposureState {
     float wb[4];
 };
 
+constexpr VkFormat kAoFormat = VK_FORMAT_R16G16_SFLOAT;  // AO and the depth it belongs to
 constexpr uint32_t kSkyLutW = 192, kSkyLutH = 108;
 
 // Matches `Water` in shaders/water.glsl (followed by nx * nz floats).
@@ -634,7 +635,7 @@ void Renderer::createStaticResources() {
                            VK_IMAGE_LAYOUT_UNDEFINED, false);
     prepass_ = makePass(dev, VK_FORMAT_UNDEFINED, VK_IMAGE_LAYOUT_UNDEFINED, depthFormat_,
                         VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, true);
-    aoPass_ = makePass(dev, VK_FORMAT_R8_UNORM, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_FORMAT_UNDEFINED,
+    aoPass_ = makePass(dev, kAoFormat, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_FORMAT_UNDEFINED,
                        VK_IMAGE_LAYOUT_UNDEFINED, false);
     finalPass_ = makePass(dev, outFormat_, outFinalLayout_, VK_FORMAT_UNDEFINED, VK_IMAGE_LAYOUT_UNDEFINED, false);
     hiddenPass_ = makePass(dev, outFormat_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_FORMAT_UNDEFINED, VK_IMAGE_LAYOUT_UNDEFINED, false);
@@ -1111,7 +1112,7 @@ void Renderer::createScenePipelines() {
     bloomDownPipe_ = makePipeline(dev, d);
     d.fs = bloomUpFs; d.pass = bloomUpPass_; d.blend = 2;
     bloomUpPipe_ = makePipeline(dev, d);
-    // Glass behind the nearest glass, on phones
+    // Glass behind the nearest glass, below ultra
     d = PipeDesc{};
     d.layout = glassPipeLayout_; d.vs = meshVs; d.fs = farFs; d.pass = mainPass_; d.meshInput = true;
     d.depthTest = true; d.depthWrite = false; d.blend = 1;
@@ -1206,7 +1207,7 @@ void Renderer::createSizeDependent() {
                                VK_IMAGE_ASPECT_DEPTH_BIT);
     aoW_ = std::max(1u, aoFull_ ? renderW_ : renderW_ / 2);
     aoH_ = std::max(1u, aoFull_ ? renderH_ : renderH_ / 2);
-    ao_ = ctx_->createImage(aoW_, aoH_, VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+    ao_ = ctx_->createImage(aoW_, aoH_, kAoFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                             VK_IMAGE_ASPECT_COLOR_BIT);
     mainFb_ = makeFb(dev, mainPass_, {hdr_.view, depth_.view}, renderW_, renderH_);
     prepassFb_ = makeFb(dev, prepass_, {depth_.view}, renderW_, renderH_);
@@ -2116,7 +2117,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         }
     };
     auto isSolid = [&](size_t i) { return glassDraws_[i].solid; };
-    const int glassLayers = glassQ >= 2 ? 2 : 1;
+    const int glassLayers = glassQ >= 3 ? 2 : 1;  // 1: what lies behind the nearest glass is blended in with the opaque pass
     if (glassQ > 0) {
         // Depth of the nearest front faces, then normals and depth of the back faces, one layer after the other.
         VkClearValue cv[2]{};
@@ -2271,7 +2272,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         vkCmdDraw(cmd, 3, 1, 0, 0);
         if (glassQ > 0) {
             // Solid glass bends the picture and comes after it; here only what is blended: thin panes behind
-            // the solid glass and, on phones, the glass behind the nearest glass.
+            // the solid glass and, below ultra, the glass behind the nearest glass.
             drawGlass(glassPipe_, meshLayout_, meshSets[1], 0, [&](size_t i) { return glassDraws_[i].thin && !thinInFront[i]; });
             if (glassLayers == 1) {
                 drawGlass(glassFarPipe_, glassPipeLayout_, glassPrev[0], 1, isSolid);
