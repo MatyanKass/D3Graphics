@@ -280,6 +280,15 @@ vec4 traceSSR(vec3 P, vec3 R, float rough, vec2 pixel) {
               (1.0 - smoothstep(0.35, 0.6, rough));
     return vec4(col, w);
 }
+// The same for a surface that mirrors the share `spec` of the light. With few steps (phones) a ray that could change the
+// picture by less than 2 % of what it finds is not marched; up to 4 % it fades in.
+vec4 traceSSR(vec3 P, vec3 R, float rough, vec2 pixel, vec3 spec) {
+    if (F.ssr.y > 24.0) return traceSSR(P, R, rough, pixel);
+    float seen = smoothstep(0.02, 0.04, max(spec.r, max(spec.g, spec.b)) * (1.0 - smoothstep(0.35, 0.6, rough)));
+    if (seen <= 0.0) return vec4(0.0);
+    vec4 r = traceSSR(P, R, rough, pixel);
+    return vec4(r.rgb, r.a * seen);
+}
 #endif
 
 vec3 skyLut(vec3 d) { return textureLod(uSkyLut, skyLutUv(d), 0.0).rgb * 1000.0 + F.nightSky.rgb; }
@@ -334,7 +343,7 @@ vec3 shade(Surface s, vec2 pixel, float ao) {
         // Outdoors a glossy surface keeps the sky's own picture: a cell knows only a cosine average.
         vec3 envSpec = inside ? mix(farR, glossy / PI, known) : farR;
 #ifdef D3_SSR
-        vec4 rr = traceSSR(s.P, R, s.rough, pixel);
+        vec4 rr = traceSSR(s.P, R, s.rough, pixel, specAmb);
         envSpec = mix(envSpec, rr.rgb, rr.a);
 #endif
         if (s.transmission > 0.0) { known = fluxLight(s.P, -s.N, -s.V, R, false, lit, glossy); E += mix(far, lit, known) * s.transmission; }
@@ -359,7 +368,7 @@ vec3 shade(Surface s, vec2 pixel, float ao) {
         // Interreflected light: uniform estimate from the split-flux method.
         vec3 envSpec = F.indirect.rgb / PI;
 #ifdef D3_SSR
-        vec4 rr = traceSSR(s.P, reflect(-s.V, s.N), s.rough, pixel);
+        vec4 rr = traceSSR(s.P, reflect(-s.V, s.N), s.rough, pixel, specAmb);
         envSpec = mix(envSpec, rr.rgb, rr.a);
 #endif
         col += (diffAlb / PI * F.indirect.rgb * (1.0 + s.transmission) + specAmb * envSpec) * ao;
@@ -369,7 +378,7 @@ vec3 shade(Surface s, vec2 pixel, float ao) {
         R.y = max(R.y, 0.01);
         vec3 envSpec = skyLut(normalize(R));
 #ifdef D3_SSR
-        vec4 rr = traceSSR(s.P, reflect(-s.V, s.N), s.rough, pixel);
+        vec4 rr = traceSSR(s.P, reflect(-s.V, s.N), s.rough, pixel, specAmb);
         envSpec = mix(envSpec, rr.rgb, rr.a);
 #endif
         col += specAmb * envSpec * ao;

@@ -45,10 +45,11 @@ vec3 sampleHistory(vec2 uv) {
 void main() {
     vec2 texel = F.screen.zw;
     vec3 cur = textureLod(uCur, vUv, 0.0).rgb;
+    vec3 curT = toYCoCg(tm(cur));
     vec3 m1 = vec3(0.0), m2 = vec3(0.0);
     for (int y = -1; y <= 1; ++y)
         for (int x = -1; x <= 1; ++x) {
-            vec3 s = toYCoCg(tm(textureLod(uCur, vUv + vec2(x, y) * texel, 0.0).rgb));
+            vec3 s = x == 0 && y == 0 ? curT : toYCoCg(tm(textureLod(uCur, vUv + vec2(x, y) * texel, 0.0).rgb));
             m1 += s;
             m2 += s * s;
         }
@@ -72,7 +73,6 @@ void main() {
     vec3 a = abs(v / e);
     float ma = max(a.x, max(a.y, a.z));
     if (ma > 1.0) hist = c + v / ma;
-    vec3 curT = toYCoCg(tm(cur));
     vec3 res = mix(hist, curT, 0.1);
     outColor = vec4(itm(fromYCoCg(res)), 1.0);
 }
