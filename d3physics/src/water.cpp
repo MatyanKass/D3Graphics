@@ -8,6 +8,20 @@ namespace d3::phys {
 namespace {
 constexpr float kDry = 1e-5f;        // m: thinner than this is a dry bottom
 constexpr float kRippleSpeed = 0.26f; // m/s: capillary-gravity waves of 1-3 cm travel at ~0.23-0.3
+
+// Largest magnitude of a row of numbers. Eight running values: one alone waits for the one before it at every number.
+float largest(const std::vector<float>& a) {
+    float m[8] = {};
+    const size_t n = a.size(), whole = n - n % 8;
+    const float* __restrict v = a.data();
+    for (size_t i = 0; i < whole; i += 8)
+        for (int k = 0; k < 8; ++k) {
+            const float x = std::fabs(v[i + k]);
+            m[k] = m[k] < x ? x : m[k];
+        }
+    for (size_t i = whole; i < n; ++i) m[0] = std::max(m[0], std::fabs(v[i]));
+    return *std::max_element(m, m + 8);
+}
 }
 
 void WaterTank::init(const WaterTankDesc& d) {
@@ -67,13 +81,17 @@ void WaterTank::poke(float x, float z, float radius, float depthChange) {
 }
 
 // The loops below are written for the compiler to do several cells at once: rows by pointer, no branches, a missing
-// neighbour replaced by the row itself (its difference is zero). Every value is the same as from the plain cell by cell form.
+// neighbour replaced by the row itself (its difference is zero). Divisions are the dearest thing here on a phone (ten
+// cycles for four cells), so a cell of the momentum loops has one: the drag  fr = 0.25 + 6e-6 / hm^2 + 0.025 |u| / hm
+// (viscous bottom, turbulent) in  v / (1 + dt fr)  is multiplied out by hm^2.
 void WaterTank::substep(float dt, float g, float ax, float az, float yawRate, float yawAccel) {
     const int nx = d_.nx, nz = d_.nz;
     const size_t un = size_t(nx) + 1;
     const float hx = d_.sizeX * 0.5f, hz = d_.sizeZ * 0.5f;
     const float dx = dx_, dz = dz_;
     const float w2 = yawRate * yawRate;
+    const float perDx = 1.0f / dx, perDz = 1.0f / dz;
+    const float still = 1.0f + dt * 0.25f, viscous = dt * 6e-6f, turbulent = dt * 0.025f;
     auto larger = [](float a, float b) { return a < b ? b : a; };
     // ---- momentum: pressure gradient + body force + advection + friction ----
     for (int j = 0; j < nz; ++j) {
@@ -93,15 +111,14 @@ void WaterTank::substep(float dt, float g, float ax, float az, float yawRate, fl
             const float body = ax + w2 * x - yawAccel * z + 2.0f * yawRate * wc;
             // upwind advection u du/dx + w du/dz
             const float dl = uc - u[i - 1], dr = u[i + 1] - uc, db = uc - below[i], da = above[i] - uc;
-            const float dudx = (uc > 0 ? dl : dr) / dx;
-            const float dudz = (wc > 0 ? db : da) / dz;
+            const float dudx = (uc > 0 ? dl : dr) * perDx;
+            const float dudz = (wc > 0 ? db : da) * perDz;
             const float hm = larger(0.5f * (hl + hr), 1e-3f);
-            const float fr = 0.25f + 6e-6f / (hm * hm) + 2.5f * std::fabs(uc) / hm * 0.01f;  // viscous bottom + turbulent drag
-            float v = uc + dt * (-g * (hr - hl) / dx + body - uc * dudx - wc * dudz);
+            float v = uc + dt * (-g * (hr - hl) * perDx + body - uc * dudx - wc * dudz);
             // a dry cell has nothing to give (water may still flow into it)
             v = ((hl <= kDry) & (v > 0)) ? 0.0f : v;
             v = ((hr <= kDry) & (v < 0)) ? 0.0f : v;
-            out[i] = v / (1.0f + dt * fr);
+            out[i] = v * hm * hm / (still * hm * hm + turbulent * std::fabs(uc) * hm + viscous);
         }
     }
     for (int j = 1; j < nz; ++j) {
@@ -121,14 +138,13 @@ void WaterTank::substep(float dt, float g, float ax, float az, float yawRate, fl
                 const float uc = 0.25f * (u0[i] + u0[i + 1] + u1[i] + u1[i + 1]);
                 const float body = az + w2 * z + yawAccel * x - 2.0f * yawRate * uc;
                 const float db = wc - below[i], da = above[i] - wc, dl = wc - left[i], dr = right[i] - wc;
-                const float dwdz = (wc > 0 ? db : da) / dz;
-                const float dwdx = (uc > 0 ? dl : dr) / dx;
+                const float dwdz = (wc > 0 ? db : da) * perDz;
+                const float dwdx = (uc > 0 ? dl : dr) * perDx;
                 const float hm = larger(0.5f * (hl + hr), 1e-3f);
-                const float fr = 0.25f + 6e-6f / (hm * hm) + 2.5f * std::fabs(wc) / hm * 0.01f;
-                float v = wc + dt * (-g * (hr - hl) / dz + body - wc * dwdz - uc * dwdx);
+                float v = wc + dt * (-g * (hr - hl) * perDz + body - wc * dwdz - uc * dwdx);
                 v = ((hl <= kDry) & (v > 0)) ? 0.0f : v;
                 v = ((hr <= kDry) & (v < 0)) ? 0.0f : v;
-                out[i] = v / (1.0f + dt * fr);
+                out[i] = v * hm * hm / (still * hm * hm + turbulent * std::fabs(wc) * hm + viscous);
             }
         };
         cells(0, 1, w, nx > 1 ? w + 1 : w);
@@ -145,10 +161,7 @@ void WaterTank::substep(float dt, float g, float ax, float az, float yawRate, fl
     };
     for (int j = 0; j < nz; ++j) limit(&u_[size_t(j) * un + 1], &un_[size_t(j) * un + 1], nx - 1);
     limit(&w_[size_t(nx)], &wn_[size_t(nx)], (nz - 1) * nx);
-    float ms = 0;
-    for (float v : u_) ms = larger(ms, std::fabs(v));  // the outer faces are walls and stay zero
-    for (float v : w_) ms = larger(ms, std::fabs(v));
-    maxSpeed_ = ms;
+    maxSpeed_ = std::max(largest(u_), largest(w_));  // the outer faces are walls and stay zero
     // ---- continuity: upwind fluxes, limited so no cell gives away more than it holds ----
     for (int j = 0; j < nz; ++j) {
         const float* __restrict h = &h_[size_t(j) * nx];
@@ -172,7 +185,7 @@ void WaterTank::substep(float dt, float g, float ax, float az, float yawRate, fl
             f[i] = w[i] * (w[i] > 0 ? hl : hr) * dx;
         }
     }
-    const float cellArea = dx * dz;
+    const float cellArea = dx * dz, perArea = 1.0f / cellArea, hold = cellArea / dt;
     // The limiter goes cell by cell, as each cut changes the neighbour's sum. But a cut only makes a sum smaller: rows
     // up to the first cell that gives away too much are right as they are, and mostly there is no such cell.
     for (int j = 0; j < nz; ++j) {
@@ -183,10 +196,10 @@ void WaterTank::substep(float dt, float g, float ax, float az, float yawRate, fl
         auto pos = [](float v) { return 0.0f < v ? v : 0.0f; };
         auto given = [&](int i) { return pos(-fx[i]) + pos(fx[i + 1]) + pos(-f0[i]) + pos(f1[i]); };
         int over = 0;
-        for (int i = 0; i < nx; ++i) over |= int(given(i) > h[i] * cellArea / dt);
+        for (int i = 0; i < nx; ++i) over |= int(given(i) > h[i] * hold);
         if (!over) continue;
         for (int i = 0; i < nx; ++i) {
-            const float out = given(i), have = h[i] * cellArea / dt;
+            const float out = given(i), have = h[i] * hold;
             if (out > have && out > 0) {
                 const float k = have / out;
                 if (fx[i] < 0) fx[i] *= k;
@@ -204,7 +217,7 @@ void WaterTank::substep(float dt, float g, float ax, float az, float yawRate, fl
         float* __restrict h = &h_[size_t(j) * nx];
         for (int i = 0; i < nx; ++i) {
             const float div = fx[i + 1] - fx[i] + f1[i] - f0[i];
-            const float r = -div / cellArea, nh = h[i] + dt * r;
+            const float r = -div * perArea, nh = h[i] + dt * r;
             rate[i] = r;
             h[i] = 0.0f < nh ? nh : 0.0f;
         }
@@ -214,7 +227,7 @@ void WaterTank::substep(float dt, float g, float ax, float az, float yawRate, fl
 void WaterTank::rippleStep(float dt, float jolt) {
     const int nx = d_.nx, nz = d_.nz;
     const float c2 = kRippleSpeed * kRippleSpeed;
-    const float dx2 = dx_ * dx_, dz2 = dz_ * dz_, fade = 1.0f / (1.0f + dt * 3.5f);
+    const float perDx2 = 1.0f / (dx_ * dx_), perDz2 = 1.0f / (dz_ * dz_), fade = 1.0f / (1.0f + dt * 3.5f);
     auto row = [&](std::vector<float>& a, int j) { return &a[size_t(std::clamp(j, 0, nz - 1)) * nx]; };
     for (int j = 0; j < nz; ++j) {
         const float* __restrict r = row(r_, j);
@@ -226,7 +239,7 @@ void WaterTank::rippleStep(float dt, float jolt) {
         float* __restrict v = row(rv_, j);
         auto cell = [&](int i, int left, int right, int left2, int right2, float kick) {
             const float c = r[i];
-            const float lap = (r[left] + r[right] - 2 * c) / dx2 + (r0[i] + r1[i] - 2 * c) / dz2;
+            const float lap = (r[left] + r[right] - 2 * c) * perDx2 + (r0[i] + r1[i] - 2 * c) * perDz2;
             // source: the part of dh/dt its neighbourhood does not share (steep fronts, wall slaps)
             const float src = d[i] - 0.25f * (d[left2] + d[right2] + d0[i] + d1[i]);
             v[i] = (v[i] + (dt * (c2 * lap + 1.2f * src - 60.0f * c) + kick)) * fade;  // weak restoring term keeps the mean at zero
@@ -275,8 +288,7 @@ void WaterTank::step(float dt, vec3 gravity, float yawRate) {
     prevG_ = gravity;
     prevYaw_ = yawRate;
 
-    float hmax = 0;
-    for (float h : h_) hmax = std::max(hmax, h);
+    const float hmax = largest(h_);
     float c = std::sqrt(g * std::max(hmax, 1e-3f)) + maxSpeed_;
     float dtMax = 0.35f * std::min(dx_, dz_) / c;
     int n = std::clamp(int(std::ceil(dt / dtMax)), 1, 40);
@@ -420,7 +432,7 @@ void WaterTank::spray(float dt, vec3 gravity) {
 
 void WaterTank::publish() {
     for (size_t k = 0; k < h_.size(); ++k) {
-        float fade = clampf(h_[k] / 0.004f, 0.0f, 1.0f);  // no ripples on a film of water
+        float fade = clampf(h_[k] * 250.0f, 0.0f, 1.0f);  // no ripples on a film of water
         shown_[k] = clampf(h_[k] + r_[k] * fade, 0.0f, d_.wallHeight);
     }
 }
