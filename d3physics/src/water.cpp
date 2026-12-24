@@ -66,132 +66,195 @@ void WaterTank::poke(float x, float z, float radius, float depthChange) {
     for (float& h : h_) h += add;
 }
 
+// The loops below are written for the compiler to do several cells at once: rows by pointer, no branches, a missing
+// neighbour replaced by the row itself (its difference is zero). Every value is the same as from the plain cell by cell form.
 void WaterTank::substep(float dt, float g, float ax, float az, float yawRate, float yawAccel) {
     const int nx = d_.nx, nz = d_.nz;
+    const size_t un = size_t(nx) + 1;
     const float hx = d_.sizeX * 0.5f, hz = d_.sizeZ * 0.5f;
+    const float dx = dx_, dz = dz_;
     const float w2 = yawRate * yawRate;
+    auto larger = [](float a, float b) { return a < b ? b : a; };
     // ---- momentum: pressure gradient + body force + advection + friction ----
-    for (int j = 0; j < nz; ++j)
+    for (int j = 0; j < nz; ++j) {
+        const float* __restrict h = &h_[size_t(j) * nx];
+        const float* __restrict u = &u_[size_t(j) * un];
+        const float* __restrict below = j > 0 ? u - un : u;
+        const float* __restrict above = j < nz - 1 ? u + un : u;
+        const float* __restrict w0 = &w_[size_t(j) * nx];
+        const float* __restrict w1 = w0 + nx;
+        float* __restrict out = &un_[size_t(j) * un];
+        const float z = (j + 0.5f) * dz - hz;
         for (int i = 1; i < nx; ++i) {
-            float hl = H(i - 1, j), hr = H(i, j);
-            float& u = U(i, j);
-            if (hl <= kDry && hr <= kDry) { un_[size_t(j) * (nx + 1) + i] = 0; continue; }
-            float x = i * dx_ - hx, z = (j + 0.5f) * dz_ - hz;
+            const float hl = h[i - 1], hr = h[i], uc = u[i];
+            const float x = i * dx - hx;
             // rotating frame about +Y: centrifugal + Euler (Coriolis is tiny at these speeds, kept anyway)
-            float wc = 0.25f * (W(i - 1, j) + W(i, j) + W(i - 1, j + 1) + W(i, j + 1));
-            float body = ax + w2 * x - yawAccel * z + 2.0f * yawRate * wc;
+            const float wc = 0.25f * (w0[i - 1] + w0[i] + w1[i - 1] + w1[i]);
+            const float body = ax + w2 * x - yawAccel * z + 2.0f * yawRate * wc;
             // upwind advection u du/dx + w du/dz
-            float dudx = u > 0 ? (u - U(i - 1, j)) / dx_ : (U(i + 1, j) - u) / dx_;
-            float dudz = 0;
-            if (wc > 0) { if (j > 0) dudz = (u - U(i, j - 1)) / dz_; }
-            else if (j < nz - 1) dudz = (U(i, j + 1) - u) / dz_;
-            float hm = std::max(0.5f * (hl + hr), 1e-3f);
-            float fr = 0.25f + 6e-6f / (hm * hm) + 2.5f * std::fabs(u) / hm * 0.01f;  // viscous bottom + turbulent drag
-            float v = u + dt * (-g * (hr - hl) / dx_ + body - u * dudx - wc * dudz);
+            const float dl = uc - u[i - 1], dr = u[i + 1] - uc, db = uc - below[i], da = above[i] - uc;
+            const float dudx = (uc > 0 ? dl : dr) / dx;
+            const float dudz = (wc > 0 ? db : da) / dz;
+            const float hm = larger(0.5f * (hl + hr), 1e-3f);
+            const float fr = 0.25f + 6e-6f / (hm * hm) + 2.5f * std::fabs(uc) / hm * 0.01f;  // viscous bottom + turbulent drag
+            float v = uc + dt * (-g * (hr - hl) / dx + body - uc * dudx - wc * dudz);
             // a dry cell has nothing to give (water may still flow into it)
-            if (hl <= kDry && v > 0) v = 0;
-            if (hr <= kDry && v < 0) v = 0;
-            un_[size_t(j) * (nx + 1) + i] = v / (1.0f + dt * fr);
+            v = ((hl <= kDry) & (v > 0)) ? 0.0f : v;
+            v = ((hr <= kDry) & (v < 0)) ? 0.0f : v;
+            out[i] = v / (1.0f + dt * fr);
         }
-    for (int j = 1; j < nz; ++j)
-        for (int i = 0; i < nx; ++i) {
-            float hl = H(i, j - 1), hr = H(i, j);
-            float& w = W(i, j);
-            if (hl <= kDry && hr <= kDry) { wn_[size_t(j) * nx + i] = 0; continue; }
-            float x = (i + 0.5f) * dx_ - hx, z = j * dz_ - hz;
-            float uc = 0.25f * (U(i, j - 1) + U(i + 1, j - 1) + U(i, j) + U(i + 1, j));
-            float body = az + w2 * z + yawAccel * x - 2.0f * yawRate * uc;
-            float dwdz = w > 0 ? (w - W(i, j - 1)) / dz_ : (W(i, j + 1) - w) / dz_;
-            float dwdx = 0;
-            if (uc > 0) { if (i > 0) dwdx = (w - W(i - 1, j)) / dx_; }
-            else if (i < nx - 1) dwdx = (W(i + 1, j) - w) / dx_;
-            float hm = std::max(0.5f * (hl + hr), 1e-3f);
-            float fr = 0.25f + 6e-6f / (hm * hm) + 2.5f * std::fabs(w) / hm * 0.01f;
-            float v = w + dt * (-g * (hr - hl) / dz_ + body - w * dwdz - uc * dwdx);
-            if (hl <= kDry && v > 0) v = 0;
-            if (hr <= kDry && v < 0) v = 0;
-            wn_[size_t(j) * nx + i] = v / (1.0f + dt * fr);
-        }
+    }
+    for (int j = 1; j < nz; ++j) {
+        const float* __restrict h1 = &h_[size_t(j) * nx];
+        const float* __restrict h0 = h1 - nx;
+        const float* __restrict w = &w_[size_t(j) * nx];
+        const float* __restrict below = w - nx;
+        const float* __restrict above = w + nx;
+        const float* __restrict u1 = &u_[size_t(j) * un];
+        const float* __restrict u0 = u1 - un;
+        float* __restrict out = &wn_[size_t(j) * nx];
+        const float z = j * dz - hz;
+        auto cells = [&](int from, int to, const float* __restrict left, const float* __restrict right) {
+            for (int i = from; i < to; ++i) {
+                const float hl = h0[i], hr = h1[i], wc = w[i];
+                const float x = (i + 0.5f) * dx - hx;
+                const float uc = 0.25f * (u0[i] + u0[i + 1] + u1[i] + u1[i + 1]);
+                const float body = az + w2 * z + yawAccel * x - 2.0f * yawRate * uc;
+                const float db = wc - below[i], da = above[i] - wc, dl = wc - left[i], dr = right[i] - wc;
+                const float dwdz = (wc > 0 ? db : da) / dz;
+                const float dwdx = (uc > 0 ? dl : dr) / dx;
+                const float hm = larger(0.5f * (hl + hr), 1e-3f);
+                const float fr = 0.25f + 6e-6f / (hm * hm) + 2.5f * std::fabs(wc) / hm * 0.01f;
+                float v = wc + dt * (-g * (hr - hl) / dz + body - wc * dwdz - uc * dwdx);
+                v = ((hl <= kDry) & (v > 0)) ? 0.0f : v;
+                v = ((hr <= kDry) & (v < 0)) ? 0.0f : v;
+                out[i] = v / (1.0f + dt * fr);
+            }
+        };
+        cells(0, 1, w, nx > 1 ? w + 1 : w);
+        cells(1, nx - 1, w - 1, w + 1);
+        if (nx > 1) cells(nx - 1, nx, w - 1, w);
+    }
     // speed limit keeps the explicit scheme inside its CFL bound whatever the input
-    const float vmax = 0.45f * std::min(dx_, dz_) / dt;
+    const float vmax = 0.45f * std::min(dx, dz) / dt;
+    auto limit = [vmax](float* __restrict to, const float* __restrict from, int n) {
+        for (int i = 0; i < n; ++i) {
+            const float v = from[i], lo = v < -vmax ? -vmax : v;
+            to[i] = lo > vmax ? vmax : lo;
+        }
+    };
+    for (int j = 0; j < nz; ++j) limit(&u_[size_t(j) * un + 1], &un_[size_t(j) * un + 1], nx - 1);
+    limit(&w_[size_t(nx)], &wn_[size_t(nx)], (nz - 1) * nx);
     float ms = 0;
-    for (int j = 0; j < nz; ++j)
-        for (int i = 1; i < nx; ++i) {
-            float v = clampf(un_[size_t(j) * (nx + 1) + i], -vmax, vmax);
-            U(i, j) = v;
-            ms = std::max(ms, std::fabs(v));
-        }
-    for (int j = 1; j < nz; ++j)
-        for (int i = 0; i < nx; ++i) {
-            float v = clampf(wn_[size_t(j) * nx + i], -vmax, vmax);
-            W(i, j) = v;
-            ms = std::max(ms, std::fabs(v));
-        }
+    for (float v : u_) ms = larger(ms, std::fabs(v));  // the outer faces are walls and stay zero
+    for (float v : w_) ms = larger(ms, std::fabs(v));
     maxSpeed_ = ms;
     // ---- continuity: upwind fluxes, limited so no cell gives away more than it holds ----
     for (int j = 0; j < nz; ++j) {
-        fx_[size_t(j) * (nx + 1)] = fx_[size_t(j) * (nx + 1) + nx] = 0;
+        const float* __restrict h = &h_[size_t(j) * nx];
+        const float* __restrict u = &u_[size_t(j) * un];
+        float* __restrict f = &fx_[size_t(j) * un];
+        f[0] = f[nx] = 0;
         for (int i = 1; i < nx; ++i) {
-            float u = U(i, j);
-            fx_[size_t(j) * (nx + 1) + i] = u * (u > 0 ? H(i - 1, j) : H(i, j)) * dz_;  // m^3/s
+            const float hl = h[i - 1], hr = h[i];
+            f[i] = u[i] * (u[i] > 0 ? hl : hr) * dz;  // m^3/s
         }
     }
-    for (int i = 0; i < nx; ++i) {
-        fz_[i] = fz_[size_t(nz) * nx + i] = 0;
-        for (int j = 1; j < nz; ++j) {
-            float w = W(i, j);
-            fz_[size_t(j) * nx + i] = w * (w > 0 ? H(i, j - 1) : H(i, j)) * dx_;
-        }
-    }
-    const float cellArea = dx_ * dz_;
-    for (int j = 0; j < nz; ++j)
+    std::fill(fz_.begin(), fz_.begin() + nx, 0.0f);
+    std::fill(fz_.end() - nx, fz_.end(), 0.0f);
+    for (int j = 1; j < nz; ++j) {
+        const float* __restrict h1 = &h_[size_t(j) * nx];
+        const float* __restrict h0 = h1 - nx;
+        const float* __restrict w = &w_[size_t(j) * nx];
+        float* __restrict f = &fz_[size_t(j) * nx];
         for (int i = 0; i < nx; ++i) {
-            float& fl = fx_[size_t(j) * (nx + 1) + i];
-            float& frr = fx_[size_t(j) * (nx + 1) + i + 1];
-            float& fb = fz_[size_t(j) * nx + i];
-            float& ft = fz_[size_t(j + 1) * nx + i];
-            float out = std::max(0.0f, -fl) + std::max(0.0f, frr) + std::max(0.0f, -fb) + std::max(0.0f, ft);
-            float have = H(i, j) * cellArea / dt;
+            const float hl = h0[i], hr = h1[i];
+            f[i] = w[i] * (w[i] > 0 ? hl : hr) * dx;
+        }
+    }
+    const float cellArea = dx * dz;
+    // The limiter goes cell by cell, as each cut changes the neighbour's sum. But a cut only makes a sum smaller: rows
+    // up to the first cell that gives away too much are right as they are, and mostly there is no such cell.
+    for (int j = 0; j < nz; ++j) {
+        float* fx = &fx_[size_t(j) * un];
+        float* f0 = &fz_[size_t(j) * nx];
+        float* f1 = f0 + nx;
+        const float* h = &h_[size_t(j) * nx];
+        auto pos = [](float v) { return 0.0f < v ? v : 0.0f; };
+        auto given = [&](int i) { return pos(-fx[i]) + pos(fx[i + 1]) + pos(-f0[i]) + pos(f1[i]); };
+        int over = 0;
+        for (int i = 0; i < nx; ++i) over |= int(given(i) > h[i] * cellArea / dt);
+        if (!over) continue;
+        for (int i = 0; i < nx; ++i) {
+            const float out = given(i), have = h[i] * cellArea / dt;
             if (out > have && out > 0) {
-                float k = have / out;
-                if (fl < 0) fl *= k;
-                if (frr > 0) frr *= k;
-                if (fb < 0) fb *= k;
-                if (ft > 0) ft *= k;
+                const float k = have / out;
+                if (fx[i] < 0) fx[i] *= k;
+                if (fx[i + 1] > 0) fx[i + 1] *= k;
+                if (f0[i] < 0) f0[i] *= k;
+                if (f1[i] > 0) f1[i] *= k;
             }
         }
-    for (int j = 0; j < nz; ++j)
+    }
+    for (int j = 0; j < nz; ++j) {
+        const float* __restrict fx = &fx_[size_t(j) * un];
+        const float* __restrict f0 = &fz_[size_t(j) * nx];
+        const float* __restrict f1 = f0 + nx;
+        float* __restrict rate = &dh_[size_t(j) * nx];
+        float* __restrict h = &h_[size_t(j) * nx];
         for (int i = 0; i < nx; ++i) {
-            float div = fx_[size_t(j) * (nx + 1) + i + 1] - fx_[size_t(j) * (nx + 1) + i] + fz_[size_t(j + 1) * nx + i] -
-                        fz_[size_t(j) * nx + i];
-            float rate = -div / cellArea;
-            dh_[size_t(j) * nx + i] = rate;
-            H(i, j) = std::max(0.0f, H(i, j) + dt * rate);
+            const float div = fx[i + 1] - fx[i] + f1[i] - f0[i];
+            const float r = -div / cellArea, nh = h[i] + dt * r;
+            rate[i] = r;
+            h[i] = 0.0f < nh ? nh : 0.0f;
         }
+    }
 }
 
 void WaterTank::rippleStep(float dt, float jolt) {
     const int nx = d_.nx, nz = d_.nz;
     const float c2 = kRippleSpeed * kRippleSpeed;
-    auto R = [&](int i, int j) { return r_[size_t(clampf(float(j), 0, float(nz - 1))) * nx + size_t(clampf(float(i), 0, float(nx - 1)))]; };
-    auto DH = [&](int i, int j) { return dh_[size_t(std::clamp(j, 0, nz - 1)) * nx + size_t(std::clamp(i, 0, nx - 1))]; };
-    for (int j = 0; j < nz; ++j)
-        for (int i = 0; i < nx; ++i) {
-            float c = r_[size_t(j) * nx + i];
-            float lap = (R(i - 1, j) + R(i + 1, j) - 2 * c) / (dx_ * dx_) + (R(i, j - 1) + R(i, j + 1) - 2 * c) / (dz_ * dz_);
+    const float dx2 = dx_ * dx_, dz2 = dz_ * dz_, fade = 1.0f / (1.0f + dt * 3.5f);
+    auto row = [&](std::vector<float>& a, int j) { return &a[size_t(std::clamp(j, 0, nz - 1)) * nx]; };
+    for (int j = 0; j < nz; ++j) {
+        const float* __restrict r = row(r_, j);
+        const float* __restrict r0 = row(r_, j - 1);
+        const float* __restrict r1 = row(r_, j + 1);
+        const float* __restrict d = row(dh_, j);
+        const float* __restrict d0 = row(dh_, j - 2);
+        const float* __restrict d1 = row(dh_, j + 2);
+        float* __restrict v = row(rv_, j);
+        auto cell = [&](int i, int left, int right, int left2, int right2, float kick) {
+            const float c = r[i];
+            const float lap = (r[left] + r[right] - 2 * c) / dx2 + (r0[i] + r1[i] - 2 * c) / dz2;
             // source: the part of dh/dt its neighbourhood does not share (steep fronts, wall slaps)
-            float src = DH(i, j) - 0.25f * (DH(i - 2, j) + DH(i + 2, j) + DH(i, j - 2) + DH(i, j + 2));
-            float kick = jolt > 0 ? jolt * (rng_.uniform() - 0.5f) : 0.0f;
-            float& v = rv_[size_t(j) * nx + i];
-            v += dt * (c2 * lap + 1.2f * src - 60.0f * c) + kick;  // weak restoring term keeps the mean at zero
-            v *= 1.0f / (1.0f + dt * 3.5f);
+            const float src = d[i] - 0.25f * (d[left2] + d[right2] + d0[i] + d1[i]);
+            v[i] = (v[i] + (dt * (c2 * lap + 1.2f * src - 60.0f * c) + kick)) * fade;  // weak restoring term keeps the mean at zero
+        };
+        auto edge = [&](int i, float kick) {
+            cell(i, std::max(i - 1, 0), std::min(i + 1, nx - 1), std::max(i - 2, 0), std::min(i + 2, nx - 1), kick);
+        };
+        if (jolt > 0) {
+            for (int i = 0; i < nx; ++i) edge(i, jolt * (rng_.uniform() - 0.5f));
+        } else {
+            for (int i = 0; i < std::min(2, nx); ++i) edge(i, 0.0f);
+            for (int i = 2; i < nx - 2; ++i) cell(i, i - 1, i + 1, i - 2, i + 2, 0.0f);
+            for (int i = std::max(2, nx - 2); i < nx; ++i) edge(i, 0.0f);
         }
-    double mean = 0;
-    for (size_t k = 0; k < r_.size(); ++k) {
-        r_[k] = clampf(r_[k] + dt * rv_[k], -0.0008f, 0.0008f);
-        if (h_[k] <= 4 * kDry) { r_[k] = 0; rv_[k] = 0; }
-        mean += r_[k];
     }
+    {
+        const float* __restrict h = h_.data();
+        float* __restrict r = r_.data();
+        float* __restrict v = rv_.data();
+        for (size_t k = 0, n = r_.size(); k < n; ++k) {
+            const float a = r[k] + dt * v[k], lo = a < -0.0008f ? -0.0008f : a, c = lo > 0.0008f ? 0.0008f : lo;
+            const bool dry = h[k] <= 4 * kDry;
+            r[k] = dry ? 0.0f : c;
+            v[k] = dry ? 0.0f : v[k];
+        }
+    }
+    double mean = 0;
+    for (float r : r_) mean += r;
     float m = float(mean / double(r_.size()));
     for (float& r : r_) r -= m;
 }
