@@ -310,7 +310,7 @@ desktop. Temporal reconstruction everywhere.
    What went: gloss reads the light of the diffuse part on rough surfaces (from 0.35 on phones, 0.6 elsewhere) and shares sides with
    it; reflections of little weight take 3 reads. 99 % of the pixels change by at most 10 steps of 255, the most by 33 (reflection low in the balls).
 
-   **Mali-G76 MC4: an estimate, nothing was measured** [NEEDS TEST]. Four cores at 800 MHz
+   **Mali-G76 MC4: an estimate, nothing was measured** [NEEDS TEST]; the first phone was slower than such counts by a large factor, see "First numbers from a real phone" below. Four cores at 800 MHz
    ([MediaTek](https://www.mediatek.com/products/smartphones/mediatek-helio-g90)); 2 texels per clock and core
    ([AnandTech](https://www.anandtech.com/show/12834/arm-announces-the-mali-g76-scaling-up-bifrost/2)) and 24 lanes per core
    ([Android Authority](https://androidauthority.com/arm-mali-g76-gpu-deep-dive-870897)), both seen only in a search excerpt, the
@@ -349,6 +349,56 @@ desktop. Temporal reconstruction everywhere.
    which also says that a volume read takes twice the cycles of a flat one; it describes G71, not G76).
    For the glass and Flux part alone, 4 ms is met by the count of reads only. Low (scale 0.5) takes 0.6 of all this. Not done: a copy at half resolution (about
    -0.7 ms, but everything behind clear glass gets soft) and Flux at half resolution (saves little: the way back up costs 4 reads itself).
+   **First numbers from a real phone, and what the estimates missed.** Owner, 2026-12-24, Xiaomi 15 (Adreno 830), build 87ee82f without
+   Flux, camera turning over the main scene, adaptive mode on with a target of 60, so partly at reduced quality; read off the FPS line:
+
+   | preset | measured, pictures a second | measured, ms | estimated before |
+   |---|---|---|---|
+   | Low | ~55 | ~18 | none |
+   | High | ~35 | ~29 | none |
+   | High + RT | 19-20 | 50-53 | none |
+   | Ultra | 23-29 | 34-43 | none |
+
+   This phone had no estimate of its own. The one above is for a Mali-G76 at Medium: 4 ms by reads for glass and Flux, more by operations,
+   without the other passes. An Adreno 830 should need a small part of that, so the counts missed most of the frame: they know shader work only.
+   Most likely cause [NEEDS TEST]: in landscape the app made a **new swapchain after every frame**. `Swapchain::create()` asks for the
+   identity transform, Android's loader then answers `VK_SUBOPTIMAL_KHR` to every present
+   ([source, `pre_transform != window_transform_hint`](https://android.googlesource.com/platform/frameworks/native/+/refs/heads/main/vulkan/libvulkan/swapchain.cpp)),
+   and the app took that for "make a new one": wait for the idle GPU, new screen buffers, new framebuffers, no work of CPU and GPU at the
+   same time. Found by reading; the line "swapchain rebuilt N times" of the speed test proves or refutes it. Until a table from the
+   phone stands here, do not trim shaders on the strength of the counts above.
+
+   **Speed test.** Button "Speed test" in the showcase (about 70 s), or `--headless out.png --speedtest N` with N frames per case; the same text goes to
+   the log as lines with `SPEED`. A pass is charged with the time from the end of the one before to its own end. Sky and SSR are drawn inside
+   other passes: only the rows "without" show SSR, the sky has none.
+
+   **What a tile based GPU dislikes here** (weights are guesses from the sizes, for High at 2136 x 960 with 8 bytes a pixel, about 16 MB per
+   full image [NEEDS TEST]). Fixed ones change no pixel (byte for byte equal pictures on lavapipe):
+
+   | what | weight | state |
+   |---|---|---|
+   | swapchain made anew every frame | very high | fixed |
+   | the whole frame waited for the image of the screen (`ALL_COMMANDS`) | medium: whole display steps when just too slow | fixed: scene and output are two submissions |
+   | water pass loaded and stored colour and depth of the whole frame for a small tank | medium, ~49 MB | fixed: box of the water and its drops |
+   | depth written back by passes that only read it | small to medium, ~8 MB each | fixed where `VK_EXT_load_store_op_none` exists; also ends a write-while-sampled hazard that synchronisation validation reported |
+   | barriers from everything to everything, so vertices of a pass waited for the pixels of the last one | medium on Mali, small on Adreno | fixed without rays; with rays as before |
+   | 9 reads of bounced light and 9 for AO per opaque pixel although both were off | medium (bounced light is off in all presets) | fixed |
+   | frame created for storage use although no rays are traced: may switch its compression off | unknown, up to medium | fixed: only with rays |
+   | sun shadow map (2048, Ultra 4096) and sky table drawn every frame | small; the table more on weak GPUs | fixed: only on change. While time flows, still every frame |
+   | sky shader wrote depth, so it ran behind everything | small | fixed |
+   | exposure buffer not marked read-only in the pixel shaders | unknown, small | fixed |
+   | AO pass drawn while AO is off | very small | fixed |
+   | water step on the render thread, 12 inner steps at 60 FPS, twice as many at 30: a slow phone gets slower | medium on weak CPUs | step 3.7 -> 1.8 ms (clang -O2, this server, lively motion), same bits; still on the render thread |
+   | all colour targets 16 bit float (8 bytes); `B10G11R11` halves them | high | open: changes the picture (bands, 5-6 bits of mantissa, in the TAA history above all) |
+   | copy of the whole lit frame, then two more of the glass box | medium, 33 MB + boxes | open: only the box plus what bent rays reach would do; half size blurs |
+   | 3 to 5 passes over the lit frame, each loads and stores its box | medium | open: needs subpass inputs or fewer layers |
+   | compositor turns the picture by 90 degrees (identity transform) | unknown | open: `post.frag` can draw rotated; an earlier attempt gave stretched pictures and wrong touches |
+   | uniform switches keep dear paths in one shader (registers) | medium | open: specialisation constants for SSR, AO, shadow samples, lamp |
+   | no 16 bit arithmetic anywhere | medium to high on Mali | open: changes low bits, needs a look at every shader |
+   | arrays read with a running index (`kPoisson`, clipped window polygon) may go through memory | unknown | open: look at them if "opaque" is high in the table |
+   | sky at full resolution inside the opaque pass | small | open |
+   | depth drawn first, then again with colour | small, few triangles | keep: AO, SSR and glass read it |
+
    **Changes at run time.** Draws may be moved, removed or added from geometry the renderer has, without a call; new vertices, indices or
    materials need `Renderer::sceneChanged()`, which waits for the GPU and uploads the scene whole (a hitch: for loading, not for every
    frame). Ray tracing steps aside until that call. `tests/test_runtime.cpp` (ctest `runtime_<mode>_<part>`, under validation, lavapipe) adds clear
@@ -671,3 +721,4 @@ Next steps for D3Graphics (in order):
 | 2026-12-23 | The run-time test split into four parts per mode (12 tests, 16 with Flux); same comparisons, same limit of 1.0, same 40 frames at rest. Parts that leave a comparison to another one run on for 4 frames there. `d3_runtime_tests` without arguments still does all in one go. Undo: revert the commit. |
 | 2026-12-23 | Tank: a ray that leaves through the far wall loses the Fresnel part and the absorption of that pane (5.2 item 5). Coloured shadows and caustics put off, design noted under items 4 and 5. Undo: revert the commit. |
 | 2026-12-23 | Flux through its public calls only (7.1, items 1-4); the 1 % check on light behind a thin wall holds at 64 cells; no light round outer edges; cloth no longer too dark. Undo: revert the commit (needs `flux_impl.h` again); for the edges alone, take the last part of `fluxPlace` out of `shaders/flux.glsl`. |
+| 2026-12-24 | First numbers from a phone (5.2): the app made a new swapchain in every frame in landscape; fixed. Speed test in the showcase, GPU time of every pass, amber line when adaptive quality is lowered. Work that tile based GPUs dislike cut without changing a pixel; the list with weights is in 5.2. Undo: revert the single commits; for the submission in two parts alone, never set `App::outputCmd` and give the wait semaphore to the first submission in `swapchain.cpp`. |
