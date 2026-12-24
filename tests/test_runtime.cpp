@@ -73,6 +73,7 @@ struct Rig {
 #endif
     Rig(Context& c, Scene& s, int quality, int rt, bool withFlux) : ctx(c), scene(s) {
         set.glassQuality = quality; set.glassProbeSize = 64; set.glassProbeInterval = 1;
+        set.compactFrame = quality < 3;  // not used with rays
         set.renderScale = 1; set.shadowResolution = 512; set.shadowSamples = 4; set.skySteps = 6; set.timeOfDayHours = 13;
         set.gi = false; set.bloom = true; set.taa = true; set.lampMode = 2; set.planarReflection = false;
         set.rtBackend = rt; set.rayTracing = rt == 0;
@@ -247,9 +248,11 @@ int main(int argc, char** argv) {
         untold();
         report("no glass left, another size", 80, 60);
         s.draws = kept;
-        g.set.glassQuality = mode.quality == 3 ? 1 : 3;  // and another quality in between
+        g.set.glassQuality = mode.quality == 3 ? 1 : 3;  // and another quality and colour format in between
+        g.set.compactFrame = !g.set.compactFrame;
         g.run(3);
         g.set.glassQuality = mode.quality;
+        g.set.compactFrame = !g.set.compactFrame;
         g.size(96, 72);
         untold();
         report("glass back, first size");
