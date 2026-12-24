@@ -386,6 +386,44 @@ desktop. Temporal reconstruction everywhere.
    takes longer than with them. The GPU lowers its clock until the frame is only just ready for the display. So neither the reserve nor
    the price of a pass can be read from this table; that is what the full load below is for.
 
+   **At full load** (same phone, build 33dda06, speed test, medians, ms) [VERIFIED]; always limited by the GPU, 1 % slower after a minute:
+
+   | | Low | Medium | High | Ultra | High + RT |
+   |---|---|---|---|---|---|
+   | possible FPS | 451 | 244 | 113 | 61 | 73 |
+   | GPU | 2.22 | 4.09 | 9.07 | 16.76 | 13.36 |
+   | CPU, with recording and submission | 0.89 | 1.46 | 1.60 | 1.30 | 1.57 |
+   | water step, own thread | 4.71 | 4.72 | 4.71 | 3.28 | 4.71 |
+   | opaque + sky | 0.84 | 1.58 | 3.12 | 5.33 | 2.66 |
+   | glass | 0.42 | 0.62 | 2.71 | 4.07 | (RT glass, water) 7.05 |
+   | water, GPU | 0.12 | 0.17 | 0.41 | 0.51 | - |
+   | TAA | 0.29 | 0.48 | 0.73 | 1.15 | 0.73 |
+   | AO | - | 0.23 | 0.40 | 3.27 | 0.41 |
+   | bloom | - | 0.37 | 0.51 | 0.72 | 0.48 |
+   | post + UI | 0.34 | 0.34 | 0.34 | 0.35 | 0.34 |
+   | scene copy | 0.06 | 0.11 | 0.23 | 0.38 | 0.16 |
+
+   High without one thing, GPU: flat glass 6.65, no TAA 6.90, no SSR 7.66, no sun shadow 8.20, no AO 8.33, no water 8.40, no bloom 8.58, half the
+   scale 3.01. TAA seemed to cost 2.17 where its pass takes 0.73: without TAA the renderer has no last picture for reflections and
+   leaves SSR out too, and 0.73 + 1.41 is that sum. The row is now called "no TAA, SSR". From Medium to High the pixels grow 1.5 times, glass 4.4 times and opaque 2 times: the dear part was
+   the second layer of glass and SSR, not the size. High needs 9.1 ms, so 90 Hz with a quarter to spare (8.9) was just missed, and
+   the display stayed at 60 Hz as designed (or the phone is set to 60: unknown).
+
+   **What was cut after that table** (High; pictures on lavapipe, 480 x 270 and 640 x 360, steps of 255):
+
+   | what | picture | expected on that phone |
+   |---|---|---|
+   | lit frame, its copy and glow in `B10G11R11` (4 bytes), dithered; Low to High without rays. TAA history stays 16 bit | mean 0.2 | half the bandwidth of the lit frame, ms unknown |
+   | opaque shader compiled for what the frame has (`constant_id` 1-8), on a thread; the general one draws until then | equal | unknown |
+   | glass below Ultra: light with a share under 8 % is read from the cube by the short way; red and blue use the distance that green found | mean 0.1, single pixels up to 60 | with the next row 2.7 -> about 1.2 ms |
+   | High: the glass behind the nearest glass is blended in with the opaque pass, as on Low; one pass and one copy less | mean 0.3 for both; the box around tank and glass is 12.0 / 16.1 from the traced picture, before 12.0 / 15.8 | |
+   | SSR marches in clip space; with up to 24 steps no march where it could change less than 2 % of the light | at most 4 | up to 0.7 ms |
+   | window light without arrays, horizon cut edge by edge | with the rows above | unknown |
+   | AO keeps its depth: 4 reads in place of 7 on the way back up | at most 8 | about 0.1 ms |
+   | Ultra: AO at half resolution, 16 samples | mean 0.06, at most 9 | 3.3 -> about 0.8 ms |
+
+   The expected times are the phone's table times the ratio of the pass on lavapipe, or guesses [NEEDS TEST].
+
    **Water step, 5.3 to 6.6 ms** where this server needs 1.8 or less. Not a slow path: clang makes NEON loops of all the
    large loops (checked in the arm64 assembly); only the search for the largest speed went one by one. By the model of `llvm-mca` for a Cortex-X4 (this phone has
    other cores [NEEDS TEST]) a step at rest took about 5.3 million cycles, 1.2 ms at 4.3 GHz; 6.6 ms would be a clock of about
@@ -430,13 +468,13 @@ desktop. Temporal reconstruction everywhere.
    | exposure buffer not marked read-only in the pixel shaders | unknown, small | fixed |
    | AO pass drawn while AO is off | very small | fixed |
    | water step on the render thread, 12 inner steps at 60 FPS, twice as many at 30: a slow phone gets slower | medium on weak CPUs | fixed: a thread of its own; step 3.7 -> 1.3 ms (clang -O2, this server, lively motion) |
-   | all colour targets 16 bit float (8 bytes); `B10G11R11` halves them | high | open: changes the picture (bands, 5-6 bits of mantissa, in the TAA history above all) |
+   | all colour targets 16 bit float (8 bytes); `B10G11R11` halves them | high | done for the lit frame, its copy and the glow, dithered, below Ultra; the TAA history stays |
    | copy of the whole lit frame, then two more of the glass box | medium, 33 MB + boxes | open: only the box plus what bent rays reach would do; half size blurs |
-   | 3 to 5 passes over the lit frame, each loads and stores its box | medium | open: needs subpass inputs or fewer layers |
+   | 3 to 5 passes over the lit frame, each loads and stores its box | medium | one less on High (one layer of glass); more needs subpass inputs |
    | compositor turns the picture by 90 degrees (identity transform) | unknown | open: `post.frag` can draw rotated; an earlier attempt gave stretched pictures and wrong touches |
-   | uniform switches keep dear paths in one shader (registers) | medium | open: specialisation constants for SSR, AO, shadow samples, lamp |
+   | uniform switches keep dear paths in one shader (registers) | medium | done for the opaque shader; water and glass still ask |
    | no 16 bit arithmetic anywhere | medium to high on Mali | open: changes low bits, needs a look at every shader |
-   | arrays read with a running index (`kPoisson`, clipped window polygon) may go through memory | unknown | open: look at them if "opaque" is high in the table |
+   | arrays read with a running index (`kPoisson`, clipped window polygon) may go through memory | unknown | polygon: done; `kPoisson` open |
    | sky at full resolution inside the opaque pass | small | open |
    | depth drawn first, then again with colour | small, few triangles | keep: AO, SSR and glass read it |
 
@@ -764,3 +802,5 @@ Next steps for D3Graphics (in order):
 | 2026-12-23 | Flux through its public calls only (7.1, items 1-4); the 1 % check on light behind a thin wall holds at 64 cells; no light round outer edges; cloth no longer too dark. Undo: revert the commit (needs `flux_impl.h` again); for the edges alone, take the last part of `fluxPlace` out of `shaders/flux.glsl`. |
 | 2026-12-24 | First numbers from a phone (5.2): the app made a new swapchain in every frame in landscape; fixed. Speed test in the showcase, GPU time of every pass, amber line when adaptive quality is lowered. Work that tile based GPUs dislike cut without changing a pixel; the list with weights is in 5.2. Undo: revert the single commits; for the submission in two parts alone, never set `App::outputCmd` and give the wait semaphore to the first submission in `swapchain.cpp`. |
 | 2026-12-24 | Reserve, water thread, frame rate (5.2). Speed test at full load; water on a thread of its own; 90 / 120 Hz where the reserve allows. The smoothed FPS came from the mean of rates, where the first frame counted as millions a second and hid slowness for some ten seconds; now from the mean of times. Undo, each alone: `fullLoad = false` in `SpeedCase`; the call `setWaterThread(true)`; `rateMode_ = 60`. |
+| 2026-12-24 | Adaptive quality by missed frames, GPU time and the measured reserve (5.2, "Adaptive quality"). Undo: revert the commit. |
+| 2026-12-24 | High made cheaper after the first table at full load (5.2, "What was cut"). Aim: under 6.5 ms on an Adreno 830. Undo, each alone: `compactFrame = false`; return null from `Renderer::opaqueFor()`; `glassLayers` back to `glassQ >= 2`; `littleLight()` false; `traceSSR` with `spec` returns the plain one; `aoFullRes = true` for Ultra. |

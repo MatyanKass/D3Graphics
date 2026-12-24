@@ -24,7 +24,7 @@ const SpeedCase kCases[] = {
     {"High: no SSR", "Выс.: без SSR", 2, [](RenderSettings& r) { r.ssr = false; }},
     {"High: no AO", "Выс.: без AO", 2, [](RenderSettings& r) { r.ao = false; }},
     {"High: no bloom", "Выс.: без bloom", 2, [](RenderSettings& r) { r.bloom = false; }},
-    {"High: no TAA", "Выс.: без TAA", 2, [](RenderSettings& r) { r.taa = false; }},
+    {"High: no TAA, SSR", "Выс.: без TAA, SSR", 2, [](RenderSettings& r) { r.taa = false; }},
     {"High: no sun shadow", "Выс.: без теней", 2, [](RenderSettings& r) { r.shadows = false; }},
     {"High: no UI", "Выс.: без кнопок", 2, nullptr, false},
     {"High: half scale", "Выс.: масштаб / 2", 2, [](RenderSettings& r) { r.renderScale *= 0.5f; }},
