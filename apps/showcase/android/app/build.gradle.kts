@@ -23,7 +23,7 @@ android {
         }
     }
 
-    // A fixed, public debug key so every CI build installs over the previous one.
+    // A debug key that is not in the repository; CI makes a new one for every build (see build.yml).
     // It is NOT a release key: never use it for anything published to a store.
     signingConfigs {
         create("showcase") {

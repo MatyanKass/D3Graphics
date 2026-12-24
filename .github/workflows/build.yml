@@ -48,6 +48,12 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+      - name: Throwaway debug key  # not in the repository: an APK of another build has to be uninstalled first
+        working-directory: apps/showcase/android
+        run: |
+          [ -f debug.keystore ] || keytool -genkeypair -keystore debug.keystore -storetype PKCS12 \
+            -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 \
+            -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
       - name: Build APK
         working-directory: apps/showcase/android
         run: |

@@ -5,6 +5,7 @@ apps/showcase/android/app/build/
 apps/showcase/android/app/.cxx/
 apps/showcase/android/local.properties
 *.apk
+*.keystore
 *.png
 !docs/renders/*.png
 /build-prebuilt/
