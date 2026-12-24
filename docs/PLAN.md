@@ -406,6 +406,13 @@ desktop. Temporal reconstruction everywhere.
    it goes one step down, before the quality does; after two minutes the reserve is measured again. By hand: tab Optimizer. What the
    phone makes of the wish is [NEEDS TEST].
 
+   **Adaptive quality.** Down one level (of 4) when the rate is more than 7 % below the target for a second and the time of the graphics card is
+   above three quarters of a frame; when frames are missed the clock is up and that time can be trusted. If the card is not what is late,
+   fewer samples would not help and nothing is lowered. Up only by the measured reserve, first 8 s after the quality was lowered: neither the frame rate nor the
+   GPU time shows it under the pace of the display. The better level is on trial: measured at once, taken back below 1.1 times the target, and then asked for again after
+   16, 32 ... 120 s. The old rule waited for 97 % of the target for 8 to 120 s and then guessed. While the settings are open they show and
+   change the chosen values, not the lowered ones.
+
    **What a tile based GPU dislikes here** (weights are guesses from the sizes, for High at 2136 x 960 with 8 bytes a pixel, about 16 MB per
    full image [NEEDS TEST]). Fixed ones change no pixel (byte for byte equal pictures on lavapipe):
 

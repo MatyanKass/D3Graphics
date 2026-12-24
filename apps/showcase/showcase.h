@@ -171,9 +171,8 @@ private:
     void drawOverlay();
     void drawSettings();
     void applyPreset(int p);
-    // Adaptive quality: keeps the frame rate at the target by lowering the costliest
-    // per-pixel knobs (no resolution change, so no hitch), and restores them when there
-    // is headroom. Level 0 = the settings as chosen; each level trims more.
+    // Adaptive quality: lowers the costliest settings when frames are missed and brings them back when the measured reserve
+    // allows. Level 0 = the settings as chosen; each level trims more.
     bool adaptive_ = true;
     // Frame rate. Chosen by hand, or the highest one of the display that the device has the reserve for. The reserve is
     // measured: under the pace of the display a graphics card lowers its clock until it is only just ready, and its times then
@@ -187,20 +186,22 @@ private:
         std::chrono::steady_clock::time_point start{}, from{};
         float fps = 0;            // what the device can do with these settings
     } reserve_;
-    float rateTimer_ = 0, slowFor_ = 0;
+    float changed_ = 0, slowFor_ = 0;      // s since rate or level changed, s below the target
+    float gpuSmoothed_ = 0;                // ms
+    float levelFps_[5] = {}, levelAge_[5] = {};  // reserve per level, 0: not known; s since then
+    float retry_ = 8.0f;                   // s until the next look, longer after every one in vain
+    bool justRaised_ = false;              // the level is on trial
     bool wasOpen_ = false;
     int frameRate() const { return rateMode_ ? rateMode_ : autoRate_; }
     int baseRate() const;         // the one to fall back to: 60, or what the display has next to it
     float targetFps() const;      // what the display really gives, at most
     void measureReserve(float dt);
-    void chooseRate();
-    void tendRate(float dt);
+    void useReserve();
+    void forgetReserve();
+    void adapt(float dt);
     int adaptLevel_ = 0;
-    float adaptTimer_ = 0.0f;
-    float adaptProbe_ = 8.0f;     // seconds at target before trying one level up
-    bool adaptJustRaised_ = false;
+    int heldLevel_ = 0;  // while the settings are open: they show and change what was chosen, not what is left of it
     d3::gfx::RenderSettings adaptBase_;
-    void adaptQuality(float dt);
     void applyAdaptLevel(int level);
     void rotateDrawData(ImDrawData* dd);
     const char* tr(const char* key) const;

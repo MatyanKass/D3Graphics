@@ -21,6 +21,7 @@ const float kSpeeds[] = {0.05f, 0.1f, 0.2f, 0.5f, 1.0f, 2.0f, 4.0f};
 const int kSpeedCount = 7;
 const float kTimeSpeeds[] = {0.0f, 60.0f, 600.0f, 3600.0f};
 const float kWalk = 1.2f;  // m/s at x1
+const float kRetry = 8.0f;  // s from a lowered quality to the first look whether it can come back
 
 struct TrEntry { const char* key; const char* en; const char* ru; };
 const TrEntry kTr[] = {
@@ -62,11 +63,10 @@ const TrEntry kTr[] = {
     {"giStrength", "Bounce light strength", "Сила отражённого света"},
     {"giSamples", "Bounce light samples", "Выборок отражённого света"},
     {"output", "Output (image, rotation)", "Вывод (кадр, поворот)"},
-    {"optNote", "Adaptive quality keeps the frame rate at the target: when the device cannot keep up it shortens "
-                "the close-up detail radius, reflection rays and light samples (the resolution stays), and brings them "
-                "back when there is headroom.",
-     "Адаптивное качество держит частоту кадров на цели: если устройство не успевает, сокращает радиус детализации "
-     "вблизи, лучи отражений и выборки света (разрешение не меняется), а при запасе возвращает их."},
+    {"optNote", "When frames are missed, adaptive quality shortens reflection rays, light samples and glass, at last also the "
+                "resolution. Now and then the possible FPS is measured for less than a second; with enough of it the quality comes back.",
+     "Если кадры не успевают, адаптивное качество сокращает лучи отражений, выборки света и стекло, в конце и разрешение. "
+     "Иногда меньше секунды измеряется возможный FPS; если запаса хватает, качество возвращается."},
     {"adaptive", "Adaptive quality", "Адаптивное качество"},
     {"targetFps", "Frame rate", "Частота кадров"},
     {"display", "Display", "Экран"},
@@ -291,8 +291,8 @@ void App::applyPreset(int p) {
     // Never shade more than ~1080 lines: beyond that a phone screen shows no difference.
     if (p < 3 && logicalH_ > 0) r.renderScale = std::min(r.renderScale, 1080.0f / float(std::min(logicalW_, logicalH_)) );
     if (logicalW_) renderer_.resize(logicalW_, logicalH_, settings.renderScale, settings.aoFullRes);
-    adaptLevel_ = 0;
-    adaptTimer_ = 0.0f;
+    adaptLevel_ = heldLevel_ = 0;
+    forgetReserve();
 }
 
 void App::applyAdaptLevel(int level) {
@@ -319,29 +319,6 @@ void App::applyAdaptLevel(int level) {
         }
     }
     adaptLevel_ = level;
-}
-
-void App::adaptQuality(float dt) {
-    if (!adaptive_ || dt <= 0) return;
-    adaptTimer_ += dt;
-    if (adaptTimer_ < 1.5f) return;  // let the smoothed rate settle after each change
-    // With vsync the rate never shows headroom above the display refresh, so going back
-    // up is a probe: after a while at the target, try one level better; if that drops
-    // the rate again soon, wait twice as long before the next probe.
-    if (rateMode_ == 0 && autoRate_ > baseRate()) return;  // first the rate, see tendRate()
-    const float target = targetFps();
-    if (fpsSmoothed_ < target * 0.9f && adaptLevel_ < 4) {
-        if (adaptJustRaised_ && adaptTimer_ < 4.0f) adaptProbe_ = std::min(adaptProbe_ * 2.0f, 120.0f);
-        applyAdaptLevel(adaptLevel_ + 1);
-        adaptTimer_ = 0.0f;
-        adaptJustRaised_ = false;
-    } else if (adaptLevel_ > 0 && fpsSmoothed_ >= target * 0.97f && adaptTimer_ > adaptProbe_) {
-        applyAdaptLevel(adaptLevel_ - 1);
-        adaptTimer_ = 0.0f;
-        adaptJustRaised_ = true;
-    } else if (adaptTimer_ > 4.0f) {
-        adaptJustRaised_ = false;
-    }
 }
 
 void App::setOutputs(const std::vector<VkImageView>& views, uint32_t physW, uint32_t physH, int transform, int hidden) {
@@ -419,18 +396,26 @@ float App::targetFps() const {
 
 void App::measureReserve(float dt) {
     using Clock = std::chrono::steady_clock;
-    if (settingsOpen != wasOpen_) {
+    if (settingsOpen != wasOpen_ && !test_.running()) {
         wasOpen_ = settingsOpen;
-        if (!settingsOpen) { reserve_.known = false; reserve_.wait = 1.0f; }  // maybe other settings now
+        if (settingsOpen) {
+            heldLevel_ = adaptLevel_;
+            applyAdaptLevel(0);
+        } else {
+            applyAdaptLevel(adaptive_ ? heldLevel_ : 0);
+            forgetReserve();  // maybe other settings now
+            changed_ = 0;
+        }
     }
     if (!hasDisplay_ || test_.running() || testShown_ || settingsOpen) { reserve_.running = false; return; }
     const Clock::time_point now = Clock::now();
     auto since = [&](Clock::time_point t) { return std::chrono::duration<float>(now - t).count(); };
     if (!reserve_.running) {
-        const float most = displayRates.empty() ? 0.0f : *std::max_element(displayRates.begin(), displayRates.end());
-        if (reserve_.known || rateMode_ != 0 || most < float(baseRate()) * 1.15f) return;
+        for (float& a : levelAge_) a += dt;
         reserve_.wait -= dt;
-        if (reserve_.wait > 0) return;
+        const float most = displayRates.empty() ? 0.0f : *std::max_element(displayRates.begin(), displayRates.end());
+        const bool forRate = rateMode_ == 0 && most > float(baseRate()) * 1.15f;
+        if (reserve_.wait > 0 || !(forRate || adaptLevel_ > 0)) return;
         reserve_.running = true;
         reserve_.frames = -1;  // not begun to count
         reserve_.start = now;
@@ -447,35 +432,82 @@ void App::measureReserve(float dt) {
     reserve_.fps = float(reserve_.frames) / since(reserve_.from);
     reserve_.running = false;
     reserve_.known = true;
-    chooseRate();
-    logf("Reserve: %.0f frames per second possible, display asked for %d Hz", double(reserve_.fps), autoRate_);
+    const int level = adaptLevel_;
+    useReserve();
+    logf("Reserve: %.0f frames per second possible at level %d; now level %d, %d Hz", double(reserve_.fps), level, adaptLevel_, frameRate());
 }
 
-// A quarter more than needed: a phone does not hold its highest clocks for long, and other work wants its share.
-void App::chooseRate() {
+void App::forgetReserve() {
+    reserve_.known = false;
+    reserve_.wait = 1.0f;
+    retry_ = kRetry;
+    justRaised_ = false;
+    for (float& f : levelFps_) f = 0;
+}
+
+// What follows from the measured reserve: first the quality comes back, then the rate goes up.
+void App::useReserve() {
+    const float enough = targetFps() * 1.1f;
+    levelFps_[adaptLevel_] = reserve_.fps;
+    levelAge_[adaptLevel_] = 0;
+    changed_ = 0;
+    if (justRaised_ && reserve_.fps < enough) {  // not as good as hoped: back, and not again so soon
+        justRaised_ = false;
+        applyAdaptLevel(adaptLevel_ + 1);
+        reserve_.wait = retry_;
+        retry_ = std::min(retry_ * 2.0f, 120.0f);
+        return;
+    }
+    justRaised_ = false;
+    if (adaptLevel_ > 0) {
+        // The better level counts as a quarter dearer, unless it was measured itself in the last two minutes.
+        const int up = adaptLevel_ - 1;
+        const float there = levelFps_[up] > 0 && levelAge_[up] < 120.0f ? levelFps_[up] : reserve_.fps / 1.25f;
+        if (there >= enough) {
+            applyAdaptLevel(up);
+            justRaised_ = true;
+            reserve_.wait = 0.5f;
+        } else {
+            reserve_.wait = retry_;
+            retry_ = std::min(retry_ * 2.0f, 120.0f);
+        }
+        return;
+    }
+    retry_ = kRetry;
+    reserve_.wait = 300.0f;  // for a higher rate, should the phone be cooler then
+    if (rateMode_ != 0) return;
+    // A quarter more than needed: a phone does not hold its highest clocks for long, and other work wants its share.
     autoRate_ = baseRate();
     for (float r : displayRates)
         if (reserve_.fps >= r * 1.25f) autoRate_ = std::max(autoRate_, int(std::lround(r)));
-    rateTimer_ = 0;
 }
 
-// The reserve can shrink (heat, a dearer view). Then first the rate goes down one step, before the quality does.
-void App::tendRate(float dt) {
-    if (rateMode_ != 0 || dt <= 0) return;
-    rateTimer_ += dt;
-    if (autoRate_ <= baseRate()) {
-        if (reserve_.known && rateTimer_ > 120.0f) { reserve_.known = false; reserve_.wait = 0; }  // cooler by now?
+// Down when frames are missed for a second. Up only by a measured reserve: under the pace of the display neither the frame
+// rate (never above it) nor the time of the graphics card (its clock is just as low as it can be) tells of any.
+void App::adapt(float dt) {
+    if (dt <= 0) return;
+    const float target = targetFps(), gpu = renderer_.stats().gpuMs;
+    gpuSmoothed_ += (gpu - gpuSmoothed_) * 0.05f;
+    changed_ += dt;
+    slowFor_ = fpsSmoothed_ < target * 0.93f ? slowFor_ + dt : 0.0f;  // one hitch is over sooner than a second
+    if (changed_ < 1.5f || slowFor_ < 1.0f) return;
+    slowFor_ = 0;
+    if (rateMode_ == 0 && autoRate_ > baseRate()) {  // the rate goes before the quality
+        int next = baseRate();
+        for (float r : displayRates)
+            if (const int hz = int(std::lround(r)); hz < autoRate_) next = std::max(next, hz);
+        autoRate_ = next;
+        reserve_.wait = 120.0f;
+    } else if (adaptive_ && adaptLevel_ < 4 && (!ctx_->timestamps || gpuSmoothed_ > 750.0f / target)) {
+        // When frames are missed the clock is up and the time can be trusted: below three quarters of a frame it is not the
+        // graphics card that is late, and fewer samples would help nobody.
+        applyAdaptLevel(adaptLevel_ + 1);
+        justRaised_ = false;
+        reserve_.wait = retry_;
+    } else {
         return;
     }
-    slowFor_ = fpsSmoothed_ < targetFps() * 0.9f ? slowFor_ + dt : 0.0f;  // one hitch is over sooner than this
-    if (rateTimer_ < 3.0f || slowFor_ < 1.0f) return;
-    slowFor_ = 0;
-    int next = baseRate();
-    for (float r : displayRates)
-        if (const int hz = int(std::lround(r)); hz < autoRate_) next = std::max(next, hz);
-    autoRate_ = next;
-    rateTimer_ = 0;
-    adaptTimer_ = 0;
+    changed_ = 0;
 }
 
 void App::layout() {
@@ -832,7 +864,7 @@ void App::testEnd(bool finished) {
     freeCamera_ = kept_.freeCamera;
     qualityPreset_ = kept_.preset;
     adaptLevel_ = kept_.adaptLevel;
-    adaptTimer_ = 0;
+    forgetReserve();
     timeSpeedIndex_ = kept_.timeSpeed;
     adaptive_ = kept_.adaptive;
     gyroMode_ = kept_.gyro;
@@ -1075,7 +1107,7 @@ void App::drawSettings() {
                 if (platform.refreshHz > 0) ImGui::Text("%s: %.0f Hz", tr("display"), double(platform.refreshHz));
                 if (reserve_.known) ImGui::Text("%s: %.0f", tr("reserve"), double(reserve_.fps));
             }
-            ImGui::Text("%s: %d / 4", tr("adaptLevel"), adaptLevel_);
+            ImGui::Text("%s: %d / 4", tr("adaptLevel"), adaptive_ ? heldLevel_ : 0);
             ImGui::SliderFloat(tr("pileRadius"), &settings.pileRadius, 0.3f, 2.5f, "%.1f m");
             ImGui::TextWrapped("%s", tr("optNote"));
             ImGui::EndTabItem();
@@ -1147,10 +1179,11 @@ void App::frame(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIndex, f
     const Clock::time_point t0 = Clock::now();
     const float sinceLast = lastFrame_ == Clock::time_point{} ? 0.0f : msBetween(lastFrame_, t0);
     lastFrame_ = t0;
+    const float ms = std::clamp(dt, 0.0f, 1.0f) * 1000.0f;
     dt = std::clamp(dt, 0.0f, 0.25f);
     if (dt > 0 && !reserve_.running) {
         // The time is smoothed, not the rate: one frame of a microsecond (the first) would count as a million a second.
-        frameMs_ = frameMs_ <= 0 ? dt * 1000 : frameMs_ + (dt * 1000 - frameMs_) * 0.05f;
+        frameMs_ = frameMs_ <= 0 ? ms : frameMs_ + (ms - frameMs_) * 0.05f;
         fpsSmoothed_ = frameMs_ > 0 ? 1000.0f / frameMs_ : 0.0f;
     }
     settings.timeOfDayHours = std::fmod(settings.timeOfDayHours + dt * kTimeSpeeds[timeSpeedIndex_] / 3600.0, 24.0);
@@ -1174,8 +1207,7 @@ void App::frame(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIndex, f
     measureReserve(dt);
     const Clock::time_point t2 = Clock::now();
     if (!settingsOpen && !testShown_ && !test_.running() && !reserve_.running) {  // not while the user is tuning by hand
-        tendRate(dt);
-        adaptQuality(dt);
+        adapt(dt);
     }
 
     ImGuiIO& io = ImGui::GetIO();
