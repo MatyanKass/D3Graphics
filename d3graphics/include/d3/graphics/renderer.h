@@ -323,6 +323,8 @@ private:
     uint32_t frameIndex_ = 0;
     mat4 prevViewProj_ = mat4::identity();
     int shadowRes_ = 0;
+    // What the sun's shadow map and the table of the sky were drawn from: drawn again only when it changes.
+    uint64_t shadowKey_ = 0, skyKey_ = 0;  // 0: not drawn yet
     uint32_t logicalW_ = 0, logicalH_ = 0, renderW_ = 0, renderH_ = 0;
     uint32_t physW_ = 0, physH_ = 0;
     int transform_ = 0;

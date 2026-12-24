@@ -137,6 +137,15 @@ struct PileGPU {
 constexpr uint32_t kMaxPiles = 8;
 constexpr float kPileCell = 0.03f;
 
+// FNV-1a over raw bytes. Only fields without padding may go in.
+template <class T>
+void hashIn(uint64_t& h, const T& v) {
+    unsigned char b[sizeof(T)];
+    std::memcpy(b, &v, sizeof b);
+    for (unsigned char c : b) h = (h ^ c) * 0x100000001b3ull;
+}
+constexpr uint64_t kHashStart = 0xcbf29ce484222325ull;
+
 VkRenderPass makePass(VkDevice dev, VkFormat color, VkImageLayout colorFinal, VkFormat depth, VkImageLayout depthFinal,
                       bool depthStore, bool colorLoad = false) {
     VkAttachmentDescription att[2]{};
@@ -522,6 +531,7 @@ void Renderer::rebuildScene() {
     sceneDirty_ = false;
     destroySizeDependent();
     destroyRt();
+    shadowKey_ = 0;
     for (Buffer* b : {&vbo_, &ibo_, &materials_}) ctx_->destroyBuffer(*b);
     uploadScene();
     writeGlobalSets();
@@ -870,6 +880,7 @@ void Renderer::createShadowMap(int res) {
                                 VK_IMAGE_ASPECT_DEPTH_BIT);
     shadowFb_ = makeFb(dev, shadowPass_, {shadow_.view}, uint32_t(res), uint32_t(res));
     shadowRes_ = res;
+    shadowKey_ = 0;
     // The shadow map starts in UNDEFINED layout; the global sets reference it as read-only.
     VkCommandBuffer cmd = ctx_->beginOneShot();
     imageBarrier(cmd, shadow_.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
@@ -907,6 +918,7 @@ void Renderer::updateMultiScatter(float aerosol) {
     vkDeviceWaitIdle(ctx_->device);
     ctx_->uploadImage(multiScatter_, px.data(), px.size() * sizeof(uint16_t), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     msAerosol_ = aerosol;
+    skyKey_ = 0;
     cachedAerosol_ = -1;  // force sky lighting refresh
 }
 
@@ -1905,8 +1917,21 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     };
     auto drawMeshes = [&](VkPipeline pipe, DrawKind kind, bool shadowPass) { drawMeshesSided(pipe, kind, shadowPass, 2); };
 
-    // Shadow map
-    {
+    // Shadow map: only after the sun, a shadow caster or the map itself has changed
+    uint64_t shadowKey = kHashStart;
+    hashIn(shadowKey, svp);
+    hashIn(shadowKey, u.shadowExtra.z);
+    for (const DrawItem& d : scene_->draws) {
+        if (d.kind != DrawKind::Opaque || !d.castsShadow) continue;
+        hashIn(shadowKey, d.model);
+        hashIn(shadowKey, d.firstIndex);
+        hashIn(shadowKey, d.indexCount);
+        hashIn(shadowKey, d.vertexOffset);
+        hashIn(shadowKey, d.material);
+        hashIn(shadowKey, isMasked(d));
+    }
+    if (shadowKey != shadowKey_) {
+        shadowKey_ = shadowKey;
         VkClearValue cv{};
         cv.depthStencil = {1.0f, 0};
         VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
@@ -1956,8 +1981,11 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         vkCmdEndRenderPass(cmd);
     }
     mark(GpuPass::OtherMaps);
-    // Sky LUT
-    {
+    // Sky LUT: of the sun and the air alone
+    uint64_t skyKey = kHashStart;
+    for (const vec4& v : {u.sunDir, u.atmo0, u.atmoRayleigh, u.atmoMie, u.atmoOzone, u.atmo1}) hashIn(skyKey, v);
+    if (skyKey != skyKey_) {
+        skyKey_ = skyKey;
         VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
         bi.renderPass = skyLutPass_;
         bi.framebuffer = skyLutFb_;
