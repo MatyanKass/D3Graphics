@@ -184,7 +184,11 @@ bool Swapchain::submitAndPresent() {
     VkResult r = vkQueuePresentKHR(ctx_->queue, &pi);
     slot_ = (slot_ + 1) % kFrames;
     submitMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    return !(r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR);
+    // SUBOPTIMAL is no reason for a new swapchain: Android answers it to every single frame while the display is rotated
+    // and the compositor does the rotating, as it does here (create() asks for the identity transform):
+    // https://android.googlesource.com/platform/frameworks/native/+/refs/heads/main/vulkan/libvulkan/swapchain.cpp
+    // A real change of the surface is found by surfaceChanged().
+    return r != VK_ERROR_OUT_OF_DATE_KHR;
 }
 
 }  // namespace d3::gfx
