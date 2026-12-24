@@ -433,5 +433,5 @@ void main() {
     }
     // brdfDirect uses Schlick with F0 = 0.04: rescale to the exact value.
     vec3 refl = env * R1 + spec * (R1 / mix(0.04, 1.0, pow(1.0 - cosI, 5.0))) * E.exposure;
-    outColor = vec4(min(refl + trans, vec3(60000.0)), 1.0);
+    outColor = vec4(forFrame(min(refl + trans, vec3(60000.0)), gl_FragCoord.xy), 1.0);
 }

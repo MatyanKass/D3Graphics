@@ -67,5 +67,5 @@ void main() {
 #ifndef D3_FLUX
     L += (1.0 - s.metal) * s.albedo / PI * gi * F.giParams.w * mix(1.0, ao, 0.5);
 #endif
-    outColor = vec4(min(L * E.exposure, vec3(60000.0)), 1.0);
+    outColor = vec4(forFrame(min(L * E.exposure, vec3(60000.0)), gl_FragCoord.xy), 1.0);
 }

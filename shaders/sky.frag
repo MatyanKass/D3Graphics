@@ -21,5 +21,5 @@ void main() {
         float solid = PI * r * r;
         L += F.sunIlluminance.rgb / solid * limb;
     }
-    outColor = vec4(min(L * E.exposure, vec3(60000.0)), 1.0);
+    outColor = vec4(forFrame(min(L * E.exposure, vec3(60000.0)), gl_FragCoord.xy), 1.0);
 }

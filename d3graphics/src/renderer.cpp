@@ -495,6 +495,9 @@ bool Renderer::init(Context& ctx, const Scene& scene, VkFormat outputFormat, VkI
     if (depthFormat_ == VK_FORMAT_UNDEFINED) fatal("no sampleable depth format");
     if (!ctx.formatSupports(hdrFormat_, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))
         fatal("RGBA16F render targets are not supported");
+    const VkFormat compact = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+    compactOk_ = ctx.formatSupports(compact, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
+    compactMips_ = ctx.formatSupports(compact, VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT);
     msLut_ = new MultiScatterLUT();
     createStaticResources();
     createPipelines();
@@ -541,7 +544,7 @@ void Renderer::rebuildScene() {
     writeGlobalSets();
     createRt();
     for (GlassDraw& g : glassDraws_) g.known = false;
-    createSizeDependent();
+    sizeDirty_ = true;
 }
 
 void Renderer::createStaticResources() {
@@ -632,8 +635,6 @@ void Renderer::createStaticResources() {
                         VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, true);
     aoPass_ = makePass(dev, VK_FORMAT_R8_UNORM, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_FORMAT_UNDEFINED,
                        VK_IMAGE_LAYOUT_UNDEFINED, false);
-    mainPass_ = makeMainPass(dev, hdrFormat_, depthFormat_, false, ctx_->storeOpNone);
-    transPass_ = makeMainPass(dev, hdrFormat_, depthFormat_, true, ctx_->storeOpNone);
     finalPass_ = makePass(dev, outFormat_, outFinalLayout_, VK_FORMAT_UNDEFINED, VK_IMAGE_LAYOUT_UNDEFINED, false);
     hiddenPass_ = makePass(dev, outFormat_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_FORMAT_UNDEFINED, VK_IMAGE_LAYOUT_UNDEFINED, false);
     skyLutFb_ = makeFb(dev, skyLutPass_, {skyLut_.view}, kSkyLutW, kSkyLutH);
@@ -745,10 +746,6 @@ void Renderer::createStaticResources() {
     ai.pSetLayouts = &hdrLayout_;
     for (VkDescriptorSet& bs : bloomSets_) D3_VK_CHECK(vkAllocateDescriptorSets(dev, &ai, &bs));
     D3_VK_CHECK(vkAllocateDescriptorSets(dev, &ai, &giBlurSet_));
-    bloomDownPass_ = makePass(dev, hdrFormat_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_FORMAT_UNDEFINED,
-                              VK_IMAGE_LAYOUT_UNDEFINED, false);
-    bloomUpPass_ = makePass(dev, hdrFormat_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_FORMAT_UNDEFINED,
-                            VK_IMAGE_LAYOUT_UNDEFINED, false, true);
 
     // Reflective shadow map (fixed size) and its pass
     rsmFlux_ = ctx_->createImage(kRsmRes, kRsmRes, hdrFormat_, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
@@ -965,20 +962,16 @@ void Renderer::createPipelines() {
     VkDevice dev = ctx_->device;
     auto mod = [&](const uint32_t* code, size_t bytes) { return ctx_->shaderModule(code, bytes); };
     VkShaderModule meshVs = mod(mesh_vert, sizeof mesh_vert), shadowVs = mod(shadow_vert, sizeof shadow_vert),
-                   opaqueFs = mod(opaque_frag, sizeof opaque_frag), glassFs = mod(glass_frag, sizeof glass_frag),
-                   fullVs = mod(fullscreen_vert, sizeof fullscreen_vert), skyFs = mod(sky_frag, sizeof sky_frag),
+                   fullVs = mod(fullscreen_vert, sizeof fullscreen_vert),
                    skyLutFs = mod(skylut_frag, sizeof skylut_frag), postFs = mod(post_frag, sizeof post_frag),
                    expCs = mod(exposure_comp, sizeof exposure_comp), aoFs = mod(ssao_frag, sizeof ssao_frag),
                    rsmVs = mod(rsm_vert, sizeof rsm_vert), rsmFs = mod(rsm_frag, sizeof rsm_frag),
                    giFs = mod(gi_frag, sizeof gi_frag), taaFs = mod(taa_frag, sizeof taa_frag),
-                   strandVs = mod(strand_vert, sizeof strand_vert), strandFs = mod(strand_frag, sizeof strand_frag),
+                   strandVs = mod(strand_vert, sizeof strand_vert),
                    lampVs = mod(lampshadow_vert, sizeof lampshadow_vert), maskedFs = mod(masked_frag, sizeof masked_frag),
                    shadowMaskedVs = mod(shadowmasked_vert, sizeof shadowmasked_vert),
                    reflVs = mod(refl_vert, sizeof refl_vert), reflFs = mod(refl_frag, sizeof refl_frag),
-                   bloomDownFs = mod(bloomdown_frag, sizeof bloomdown_frag), bloomUpFs = mod(bloomup_frag, sizeof bloomup_frag),
-                   giBlurFs = mod(giblur_frag, sizeof giblur_frag),
-                   waterVs = mod(water_vert, sizeof water_vert), waterFs = mod(water_frag, sizeof water_frag),
-                   dropVs = mod(drop_vert, sizeof drop_vert), dropFs = mod(drop_frag, sizeof drop_frag);
+                   giBlurFs = mod(giblur_frag, sizeof giblur_frag);
 
     PipeDesc d;
     d.layout = meshLayout_;
@@ -1003,6 +996,79 @@ void Renderer::createPipelines() {
     d.fs = maskedFs;
     prepassMaskedPipe_ = makePipeline(dev, d);
     d.fs = VK_NULL_HANDLE;
+    // Sky LUT
+    d = PipeDesc{};
+    d.layout = meshLayout_; d.vs = fullVs; d.fs = skyLutFs; d.pass = skyLutPass_; d.cull = VK_CULL_MODE_NONE;
+    skyLutPipe_ = makePipeline(dev, d);
+    // SSAO (half resolution)
+    d = PipeDesc{};
+    d.layout = meshLayout_; d.vs = fullVs; d.fs = aoFs; d.pass = aoPass_; d.cull = VK_CULL_MODE_NONE;
+    aoPipe_ = makePipeline(dev, d);
+    // Pile strands: procedural vertices (no vertex input), both faces
+    d = PipeDesc{};
+    d.layout = meshLayout_; d.vs = strandVs; d.fs = VK_NULL_HANDLE; d.pass = prepass_; d.cull = VK_CULL_MODE_NONE;
+    d.depthTest = true; d.depthWrite = true; d.hasColor = false;
+    strandPrepassPipe_ = makePipeline(dev, d);
+    // Planar reflection: mirrored camera, reverse-Z, both faces (mirroring flips winding)
+    d = PipeDesc{};
+    d.layout = meshLayout_; d.vs = reflVs; d.fs = reflFs; d.pass = reflPass_; d.meshInput = true;
+    d.depthTest = true; d.depthWrite = true; d.depthOp = VK_COMPARE_OP_GREATER_OR_EQUAL; d.cull = VK_CULL_MODE_NONE;
+    reflPipe_ = makePipeline(dev, d);
+    const VkShaderModule reflFluxFs = mod(refl_flux_frag, sizeof refl_flux_frag);
+    d.fs = reflFluxFs;
+    reflFluxPipe_ = makePipeline(dev, d);
+    // RSM: forward Z like the shadow map, two colour targets
+    d = PipeDesc{};
+    d.layout = meshLayout_; d.vs = rsmVs; d.fs = rsmFs; d.pass = rsmPass_; d.meshInput = true;
+    d.depthTest = true; d.depthWrite = true; d.depthOp = VK_COMPARE_OP_LESS_OR_EQUAL; d.cull = VK_CULL_MODE_NONE;
+    d.colorCount = 2;
+    rsmPipe_ = makePipeline(dev, d);
+    // One-bounce gather (half resolution)
+    d = PipeDesc{};
+    d.layout = meshLayout_; d.vs = fullVs; d.fs = giFs; d.pass = giPass_; d.cull = VK_CULL_MODE_NONE;
+    giPipe_ = makePipeline(dev, d);
+    d.layout = postLayout_; d.fs = giBlurFs;
+    giBlurPipe_ = makePipeline(dev, d);
+    // TAA resolve
+    d = PipeDesc{};
+    d.layout = taaPipeLayout_; d.vs = fullVs; d.fs = taaFs; d.pass = taaPass_; d.cull = VK_CULL_MODE_NONE;
+    taaPipe_ = makePipeline(dev, d);
+    // Post
+    d = PipeDesc{};
+    d.layout = postLayout_; d.vs = fullVs; d.fs = postFs; d.pass = finalPass_; d.cull = VK_CULL_MODE_NONE;
+    postPipe_ = makePipeline(dev, d);
+    // Exposure compute
+    VkComputePipelineCreateInfo cci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    cci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cci.stage.module = expCs;
+    cci.stage.pName = "main";
+    cci.layout = postLayout_;
+    D3_VK_CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cci, nullptr, &exposurePipe_));
+
+    for (VkShaderModule m : {meshVs, shadowVs, fullVs, skyLutFs, postFs, expCs, aoFs, rsmVs, rsmFs, giFs, taaFs, strandVs, lampVs, maskedFs, shadowMaskedVs, reflVs, reflFs, reflFluxFs, giBlurFs})
+        vkDestroyShaderModule(dev, m, nullptr);
+    writeGlobalSets();
+}
+
+// Passes and pipelines that draw into the lit frame, for the format it has now.
+void Renderer::createScenePipelines() {
+    VkDevice dev = ctx_->device;
+    mainPass_ = makeMainPass(dev, sceneFormat_, depthFormat_, false, ctx_->storeOpNone);
+    transPass_ = makeMainPass(dev, sceneFormat_, depthFormat_, true, ctx_->storeOpNone);
+    bloomDownPass_ = makePass(dev, sceneFormat_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_FORMAT_UNDEFINED,
+                              VK_IMAGE_LAYOUT_UNDEFINED, false);
+    bloomUpPass_ = makePass(dev, sceneFormat_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_FORMAT_UNDEFINED,
+                            VK_IMAGE_LAYOUT_UNDEFINED, false, true);
+    auto mod = [&](const uint32_t* code, size_t bytes) { return ctx_->shaderModule(code, bytes); };
+    VkShaderModule meshVs = mod(mesh_vert, sizeof mesh_vert), opaqueFs = mod(opaque_frag, sizeof opaque_frag),
+                   glassFs = mod(glass_frag, sizeof glass_frag), fullVs = mod(fullscreen_vert, sizeof fullscreen_vert),
+                   skyFs = mod(sky_frag, sizeof sky_frag), strandVs = mod(strand_vert, sizeof strand_vert),
+                   strandFs = mod(strand_frag, sizeof strand_frag), waterVs = mod(water_vert, sizeof water_vert),
+                   waterFs = mod(water_frag, sizeof water_frag), dropVs = mod(drop_vert, sizeof drop_vert),
+                   dropFs = mod(drop_frag, sizeof drop_frag), farFs = mod(glass_far_frag, sizeof glass_far_frag),
+                   bloomDownFs = mod(bloomdown_frag, sizeof bloomdown_frag), bloomUpFs = mod(bloomup_frag, sizeof bloomup_frag);
+    PipeDesc d;
     // Opaque: depth already known, shade only the visible surface
     d = PipeDesc{};
     d.layout = meshLayout_; d.vs = meshVs; d.fs = opaqueFs; d.pass = mainPass_; d.meshInput = true;
@@ -1010,8 +1076,7 @@ void Renderer::createPipelines() {
     opaquePipe_ = makePipeline(dev, d);
     d.cull = VK_CULL_MODE_NONE;
     opaque2Pipe_ = makePipeline(dev, d);
-    VkShaderModule opaqueFluxFs = ctx_->shaderModule(opaque_flux_frag, sizeof opaque_flux_frag), strandFluxFs = ctx_->shaderModule(strand_flux_frag, sizeof strand_flux_frag),
-                   reflFluxFs = ctx_->shaderModule(refl_flux_frag, sizeof refl_flux_frag);
+    VkShaderModule opaqueFluxFs = ctx_->shaderModule(opaque_flux_frag, sizeof opaque_flux_frag), strandFluxFs = ctx_->shaderModule(strand_flux_frag, sizeof strand_flux_frag);
     d.fs = opaqueFluxFs;
     opaque2FluxPipe_ = makePipeline(dev, d);
     d.cull = VK_CULL_MODE_BACK_BIT;
@@ -1033,71 +1098,35 @@ void Renderer::createPipelines() {
     d.layout = meshLayout_; d.vs = fullVs; d.fs = skyFs; d.pass = mainPass_; d.cull = VK_CULL_MODE_NONE;
     d.depthTest = true; d.depthWrite = false; d.depthOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
     skyPipe_ = makePipeline(dev, d);
-    // Sky LUT
-    d = PipeDesc{};
-    d.layout = meshLayout_; d.vs = fullVs; d.fs = skyLutFs; d.pass = skyLutPass_; d.cull = VK_CULL_MODE_NONE;
-    skyLutPipe_ = makePipeline(dev, d);
-    // SSAO (half resolution)
-    d = PipeDesc{};
-    d.layout = meshLayout_; d.vs = fullVs; d.fs = aoFs; d.pass = aoPass_; d.cull = VK_CULL_MODE_NONE;
-    aoPipe_ = makePipeline(dev, d);
-    // Pile strands: procedural vertices (no vertex input), both faces
-    d = PipeDesc{};
-    d.layout = meshLayout_; d.vs = strandVs; d.fs = VK_NULL_HANDLE; d.pass = prepass_; d.cull = VK_CULL_MODE_NONE;
-    d.depthTest = true; d.depthWrite = true; d.hasColor = false;
-    strandPrepassPipe_ = makePipeline(dev, d);
     d = PipeDesc{};
     d.layout = meshLayout_; d.vs = strandVs; d.fs = strandFs; d.pass = mainPass_; d.cull = VK_CULL_MODE_NONE;
     d.depthTest = true; d.depthWrite = false; d.depthOp = VK_COMPARE_OP_EQUAL;
     strandPipe_ = makePipeline(dev, d);
     d.fs = strandFluxFs;
     strandFluxPipe_ = makePipeline(dev, d);
-    // Planar reflection: mirrored camera, reverse-Z, both faces (mirroring flips winding)
-    d = PipeDesc{};
-    d.layout = meshLayout_; d.vs = reflVs; d.fs = reflFs; d.pass = reflPass_; d.meshInput = true;
-    d.depthTest = true; d.depthWrite = true; d.depthOp = VK_COMPARE_OP_GREATER_OR_EQUAL; d.cull = VK_CULL_MODE_NONE;
-    reflPipe_ = makePipeline(dev, d);
-    d.fs = reflFluxFs;
-    reflFluxPipe_ = makePipeline(dev, d);
-    for (VkShaderModule m : {opaqueFluxFs, strandFluxFs, reflFluxFs}) vkDestroyShaderModule(dev, m, nullptr);
-    // RSM: forward Z like the shadow map, two colour targets
-    d = PipeDesc{};
-    d.layout = meshLayout_; d.vs = rsmVs; d.fs = rsmFs; d.pass = rsmPass_; d.meshInput = true;
-    d.depthTest = true; d.depthWrite = true; d.depthOp = VK_COMPARE_OP_LESS_OR_EQUAL; d.cull = VK_CULL_MODE_NONE;
-    d.colorCount = 2;
-    rsmPipe_ = makePipeline(dev, d);
-    // One-bounce gather (half resolution)
-    d = PipeDesc{};
-    d.layout = meshLayout_; d.vs = fullVs; d.fs = giFs; d.pass = giPass_; d.cull = VK_CULL_MODE_NONE;
-    giPipe_ = makePipeline(dev, d);
-    d.layout = postLayout_; d.fs = giBlurFs;
-    giBlurPipe_ = makePipeline(dev, d);
-    // TAA resolve
-    d = PipeDesc{};
-    d.layout = taaPipeLayout_; d.vs = fullVs; d.fs = taaFs; d.pass = taaPass_; d.cull = VK_CULL_MODE_NONE;
-    taaPipe_ = makePipeline(dev, d);
-    // Post
-    d = PipeDesc{};
-    d.layout = postLayout_; d.vs = fullVs; d.fs = postFs; d.pass = finalPass_; d.cull = VK_CULL_MODE_NONE;
-    postPipe_ = makePipeline(dev, d);
     // Bloom
     d = PipeDesc{};
     d.layout = postLayout_; d.vs = fullVs; d.fs = bloomDownFs; d.pass = bloomDownPass_; d.cull = VK_CULL_MODE_NONE;
     bloomDownPipe_ = makePipeline(dev, d);
     d.fs = bloomUpFs; d.pass = bloomUpPass_; d.blend = 2;
     bloomUpPipe_ = makePipeline(dev, d);
-    // Exposure compute
-    VkComputePipelineCreateInfo cci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-    cci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    cci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    cci.stage.module = expCs;
-    cci.stage.pName = "main";
-    cci.layout = postLayout_;
-    D3_VK_CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cci, nullptr, &exposurePipe_));
-
-    for (VkShaderModule m : {meshVs, shadowVs, opaqueFs, glassFs, fullVs, skyFs, skyLutFs, postFs, expCs, aoFs, rsmVs, rsmFs, giFs, taaFs, strandVs, strandFs, lampVs, maskedFs, shadowMaskedVs, reflVs, reflFs, bloomDownFs, bloomUpFs, giBlurFs, waterVs, waterFs, dropVs, dropFs})
+    // Glass behind the nearest glass, on phones
+    d = PipeDesc{};
+    d.layout = glassPipeLayout_; d.vs = meshVs; d.fs = farFs; d.pass = mainPass_; d.meshInput = true;
+    d.depthTest = true; d.depthWrite = false; d.blend = 1;
+    glassFarPipe_ = makePipeline(dev, d);
+    for (VkShaderModule m : {meshVs, opaqueFs, glassFs, fullVs, skyFs, strandVs, strandFs, waterVs, waterFs, dropVs, dropFs, farFs, bloomDownFs, bloomUpFs, opaqueFluxFs, strandFluxFs})
         vkDestroyShaderModule(dev, m, nullptr);
-    writeGlobalSets();
+}
+
+void Renderer::swapScenePipelines() {
+    VkRenderPass* passes[] = {&mainPass_, &transPass_, &bloomDownPass_, &bloomUpPass_};
+    VkPipeline* pipes[] = {&opaquePipe_, &opaque2Pipe_, &opaqueFluxPipe_, &opaque2FluxPipe_, &glassPipe_, &glassOuterPipe_, &waterPipe_, &dropPipe_, &skyPipe_,
+                           &strandPipe_, &strandFluxPipe_, &bloomDownPipe_, &bloomUpPipe_, &glassFarPipe_, &glassRefractPipe_[1], &glassRefractPipe_[2], &glassRefractPipe_[3]};
+    static_assert(sizeof passes / sizeof passes[0] == sizeof otherPasses_ / sizeof otherPasses_[0]);
+    static_assert(sizeof pipes / sizeof pipes[0] == sizeof otherPipes_ / sizeof otherPipes_[0]);
+    for (size_t i = 0; i < sizeof passes / sizeof passes[0]; ++i) std::swap(*passes[i], otherPasses_[i]);
+    for (size_t i = 0; i < sizeof pipes / sizeof pipes[0]; ++i) std::swap(*pipes[i], otherPipes_[i]);
 }
 
 void Renderer::resize(uint32_t width, uint32_t height, float renderScale, bool aoFullRes) {
@@ -1105,18 +1134,16 @@ void Renderer::resize(uint32_t width, uint32_t height, float renderScale, bool a
     uint32_t rh = std::max(1u, uint32_t(height * clampf(renderScale, 0.25f, 1.0f) + 0.5f));
     if (width == logicalW_ && height == logicalH_ && rw == renderW_ && rh == renderH_ && aoFullRes == aoFull_) return;
     aoFull_ = aoFullRes;
-    vkDeviceWaitIdle(ctx_->device);
-    destroySizeDependent();
     logicalW_ = width;
     logicalH_ = height;
     renderW_ = rw;
     renderH_ = rh;
-    createSizeDependent();
+    sizeDirty_ = true;  // the images follow in record(), which knows their format
 }
 
 void Renderer::createSizeDependent() {
     VkDevice dev = ctx_->device;
-    hdr_ = ctx_->createImage(renderW_, renderH_, hdrFormat_,
+    hdr_ = ctx_->createImage(renderW_, renderH_, sceneFormat_,
                              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                  (hdrStorage_ ? VK_IMAGE_USAGE_STORAGE_BIT : 0),
                              VK_IMAGE_ASPECT_COLOR_BIT);
@@ -1131,7 +1158,7 @@ void Renderer::createSizeDependent() {
     ImageDesc scd;
     scd.width = renderW_;
     scd.height = renderH_;
-    scd.format = hdrFormat_;
+    scd.format = sceneFormat_;
     scd.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     if (glassRough_)
         while (scd.mips < 8 && (std::max(renderW_, renderH_) >> scd.mips) > 0) ++scd.mips;
@@ -1169,7 +1196,7 @@ void Renderer::createSizeDependent() {
     for (int i = 0; i < kBloomLevels; ++i) {
         bloomW_[i] = std::max(1u, renderW_ >> (i + 1));
         bloomH_[i] = std::max(1u, renderH_ >> (i + 1));
-        bloom_[i] = ctx_->createImage(bloomW_[i], bloomH_[i], hdrFormat_,
+        bloom_[i] = ctx_->createImage(bloomW_[i], bloomH_[i], sceneFormat_,
                                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
         bloomFb_[i] = makeFb(dev, bloomDownPass_, {bloom_[i].view}, bloomW_[i], bloomH_[i]);
     }
@@ -1379,17 +1406,19 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     // Before anything is recorded: these wait for the GPU and make new targets.
     if (sceneDirty_) rebuildScene();
     classifyGlass();
-    if (glassRough_ && sceneColor_.mips == 1 && std::max(renderW_, renderH_) > 1) {  // the first frosted glass
-        vkDeviceWaitIdle(ctx_->device);
-        destroySizeDependent();
-        createSizeDependent();
-    }
     // Only the ray traced pass writes the lit frame as a storage image. Without that use the driver may keep it compressed.
-    if (const bool rays = rtReady_ && chooseRtBackend(s) != 0; rays != hdrStorage_) {
+    const bool rays = rtReady_ && chooseRtBackend(s) != 0;
+    const VkFormat want = s.compactFrame && compactOk_ && (compactMips_ || !glassRough_) && !rays ? VK_FORMAT_B10G11R11_UFLOAT_PACK32 : hdrFormat_;
+    const bool firstFrosted = glassRough_ && sceneColor_.mips == 1 && std::max(renderW_, renderH_) > 1;
+    if (sizeDirty_ || want != sceneFormat_ || rays != hdrStorage_ || firstFrosted) {
         vkDeviceWaitIdle(ctx_->device);
         destroySizeDependent();
         hdrStorage_ = rays;
+        if (want != sceneFormat_) swapScenePipelines();  // those of the other format are kept: the choice may come back
+        sceneFormat_ = want;
+        if (!mainPass_) createScenePipelines();
         createSizeDependent();
+        sizeDirty_ = false;
     }
     if (s.shadowResolution != shadowRes_) {
         vkDeviceWaitIdle(ctx_->device);
@@ -1684,7 +1713,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     // Blocker search radius: penumbra for blockers up to 6 m away.
     float searchTex = std::fmax(2.0f, 6.0f * 2.0f * std::tan(atmo_.sunAngularRadius) / texel);
     u.shadowParams = vec4(texel, depthRange, std::fmin(searchTex, 24.0f), float(std::clamp(s.shadowSamples, 4, 16)));
-    u.shadowExtra = vec4(1.5f, 0.0004f, s.shadows && sunDir.y > -0.01f ? 1.0f : 0.0f, 0.0f);
+    u.shadowExtra = vec4(1.5f, 0.0004f, s.shadows && sunDir.y > -0.01f ? 1.0f : 0.0f, sceneFormat_ == hdrFormat_ ? 0.0f : 1.0f / 90.0f);
     u.screen = vec4(float(renderW_), float(renderH_), 1.0f / renderW_, 1.0f / renderH_);
     u.exposureCtl = vec4(s.manualEV100, float(s.exposureMode), s.evCompensation, std::fmin(dt, 0.25f));
     u.post = vec4(s.saturation, s.contrast, s.dither, float(transform_));
@@ -2557,7 +2586,7 @@ void Renderer::createGlassPipelines() {
     probePass_ = makePass(dev, hdrFormat_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, depthFormat_,
                           VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, false);
     VkShaderModule meshVs = ctx_->shaderModule(mesh_vert, sizeof mesh_vert), backVs = ctx_->shaderModule(glass_back_vert, sizeof glass_back_vert), backFs = ctx_->shaderModule(glass_back_frag, sizeof glass_back_frag),
-                   farFs = ctx_->shaderModule(glass_far_frag, sizeof glass_far_frag), probeVs = ctx_->shaderModule(probe_vert, sizeof probe_vert),
+                   probeVs = ctx_->shaderModule(probe_vert, sizeof probe_vert),
                    probeFs = ctx_->shaderModule(probe_frag, sizeof probe_frag), probeFluxFs = ctx_->shaderModule(probe_flux_frag, sizeof probe_flux_frag), skyFs = ctx_->shaderModule(probe_sky_frag, sizeof probe_sky_frag),
                    fullVs = ctx_->shaderModule(fullscreen_vert, sizeof fullscreen_vert);
     PipeDesc d;
@@ -2566,8 +2595,6 @@ void Renderer::createGlassPipelines() {
     glassFrontPipe_ = makePipeline(dev, d);
     d.layout = glassPipeLayout_; d.vs = backVs; d.fs = backFs; d.pass = glassBackPass_; d.hasColor = true; d.cull = VK_CULL_MODE_FRONT_BIT;
     glassBackPipe_ = makePipeline(dev, d);
-    d.vs = meshVs; d.fs = farFs; d.pass = mainPass_; d.cull = VK_CULL_MODE_BACK_BIT; d.depthWrite = false; d.blend = 1;
-    glassFarPipe_ = makePipeline(dev, d);
     // Cube faces: cube maps mirror the winding, so no culling.
     d = PipeDesc{};
     d.layout = meshLayout_; d.vs = probeVs; d.fs = probeFs; d.pass = probePass_; d.meshInput = true;
@@ -2577,7 +2604,7 @@ void Renderer::createGlassPipelines() {
     probeFluxPipe_ = makePipeline(dev, d);
     d.vs = fullVs; d.fs = skyFs; d.meshInput = false; d.depthWrite = false;  // at depth 0, where nothing was drawn
     probeSkyPipe_ = makePipeline(dev, d);
-    for (VkShaderModule m : {meshVs, backVs, backFs, farFs, probeVs, probeFs, probeFluxFs, skyFs, fullVs}) vkDestroyShaderModule(dev, m, nullptr);
+    for (VkShaderModule m : {meshVs, backVs, backFs, probeVs, probeFs, probeFluxFs, skyFs, fullVs}) vkDestroyShaderModule(dev, m, nullptr);
 }
 
 void Renderer::ensureGlass(int quality, int probeSize) {
@@ -3287,6 +3314,8 @@ void Renderer::shutdown() {
         if (texArr_[a]) vmaDestroyImage(ctx_->allocator, texArr_[a], texAlloc_[a]);
     }
     if (texSampler_) vkDestroySampler(dev, texSampler_, nullptr);
+    for (VkRenderPass rp : otherPasses_) if (rp) vkDestroyRenderPass(dev, rp, nullptr);
+    for (VkPipeline p : otherPipes_) if (p) vkDestroyPipeline(dev, p, nullptr);
     for (VkPipeline p : {shadowPipe_, prepassPipe_, aoPipe_, opaquePipe_, glassPipe_, skyPipe_, skyLutPipe_, exposurePipe_,
                          postPipe_, rsmPipe_, giPipe_, taaPipe_, waterPipe_, glassOuterPipe_, dropPipe_, opaque2Pipe_, prepass2Pipe_, strandPrepassPipe_, strandPipe_, lampShadowPipe_, prepassMaskedPipe_, shadowMaskedPipe_, reflPipe_, bloomDownPipe_, bloomUpPipe_, giBlurPipe_,
                          glassFrontPipe_, glassBackPipe_, glassFarPipe_, glassRefractPipe_[1], glassRefractPipe_[2], glassRefractPipe_[3], probePipe_, probeSkyPipe_,

@@ -34,5 +34,5 @@ void main() {
     s.albedo = vec3(0.0); s.rough = 0.04; s.metal = 0.0; s.emission = vec3(0.0); s.transmission = 0.0;
     float schlick = mix(0.04, 1.0, pow(1.0 - cosI, 5.0));
     vec3 refl = min(shade(s, gl_FragCoord.xy, 1.0) * (R / schlick) * E.exposure, vec3(60000.0));
-    outColor = vec4(scene + refl, 1.0);
+    outColor = vec4(forFrame(scene + refl, gl_FragCoord.xy), 1.0);
 }

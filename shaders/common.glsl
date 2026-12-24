@@ -22,7 +22,7 @@ layout(std140, set = 0, binding = 0) uniform Frame {
     vec4 lampPos;           // xyz, w radius (m)
     vec4 lampIntensity;     // rgb luminous intensity (cd), w on
     vec4 shadowParams;      // x texel (m), y depth range (m), z search radius (texels), w samples
-    vec4 shadowExtra;       // x normal bias (texels), y depth bias, z enabled, w unused
+    vec4 shadowExtra;       // x normal bias (texels), y depth bias, z enabled, w noise for the compact frame format, 0: none
     vec4 screen;            // w, h, 1/w, 1/h of the render target
     vec4 exposureCtl;       // x manual EV100, y mode (0 auto, 1 manual), z EV comp, w dt
     vec4 post;              // x saturation, y contrast, z dither, w output transform
@@ -75,5 +75,8 @@ float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 float ign(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
 // Same, animated per frame so TAA averages the pattern away.
 float ignT(vec2 p) { return ign(p + 5.588238 * mod(F.taa.z, 64.0)); }
+// Colour on its way into the lit frame. In the compact format (6, 6, 5 bits of mantissa) noise of about one step hides the
+// steps, which would show as bands on plain walls; TAA averages it away.
+vec3 forFrame(vec3 c, vec2 pixel) { return c * (1.0 + (ignT(pixel + 31.0) - 0.5) * F.shadowExtra.w * vec3(1.0, 1.0, 2.0)); }
 
 #endif

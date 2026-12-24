@@ -36,5 +36,5 @@ void main() {
     // the in-pile darkening is the root profile above.
     float ao = mix(1.0, aoMultiBounce(textureLod(uAo, uv, 0.0).r, s.albedo), 0.3);
     vec3 L = shade(s, gl_FragCoord.xy, ao * rootDark);
-    outColor = vec4(min(L * E.exposure, vec3(60000.0)), 1.0);
+    outColor = vec4(forFrame(min(L * E.exposure, vec3(60000.0)), gl_FragCoord.xy), 1.0);
 }

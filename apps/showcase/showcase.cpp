@@ -49,6 +49,7 @@ const TrEntry kTr[] = {
     {"aoPower", "AO strength", "Сила AO"},
     {"aoSamples", "AO samples", "Выборок AO"},
     {"taa", "Temporal anti-aliasing (TAA)", "Временное сглаживание (TAA)"},
+    {"compact", "Compact colour format (faster)", "Сжатый формат цвета (быстрее)"},
     {"aoFull", "AO at full resolution", "AO в полном разрешении"},
     {"lampShadows", "Ceiling lamp shadows", "Тени от люстры"},
     {"ssr", "Screen-space reflections", "Отражения (SSR)"},
@@ -266,6 +267,7 @@ void App::applyPreset(int p) {
     // This scene has no rugs, no ceiling lamp and no window pane, and the one-bounce sun
     // gather adds almost nothing in an empty grey box: those passes stay off everywhere.
     r.gi = false; r.lampShadows = false; r.pileDetail = false; r.planarReflection = false; r.lampMode = 2; r.taa = true;
+    r.compactFrame = p < 3;
     switch (p) {
         case 0:  // Low: weak phones
             r.renderScale = 0.5f; r.shadowResolution = 1024; r.shadowSamples = 6; r.skySteps = 10;
@@ -1038,6 +1040,7 @@ void App::drawSettings() {
             ImGui::SliderFloat(tr("pileRadius"), &settings.pileRadius, 0.3f, 2.5f, "%.1f m");
             ImGui::SliderFloat(tr("pileDensity"), &settings.pileDensity, 0.25f, 3.0f, "x%.2f");
             ImGui::Checkbox(tr("taa"), &settings.taa);
+            ImGui::Checkbox(tr("compact"), &settings.compactFrame);
 #ifdef D3_HAVE_FLUX
             ImGui::Checkbox(tr("flux"), &settings.flux);
 #endif

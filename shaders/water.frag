@@ -79,5 +79,5 @@ void main() {
         float schlick = mix(0.04, 1.0, pow(1.0 - cosI, 5.0));
         refl = min(shade(s, gl_FragCoord.xy, 1.0) * (R / schlick) * E.exposure, vec3(60000.0));
     }
-    outColor = vec4(refl + trans, 1.0);
+    outColor = vec4(forFrame(refl + trans, gl_FragCoord.xy), 1.0);
 }

@@ -32,6 +32,7 @@ struct RenderSettings {
     int shadowSamples = 12;       // PCF taps (<= 16)
     bool shadows = true;
     bool water = true;            // draw the scene's water and its drops
+    bool compactFrame = false;    // lit frame in 4 bytes a pixel (11, 11, 10 bit float, dithered) in place of 8; not with ray tracing
     bool passTimes = false;       // measure every pass (FrameStats::passMs): some 20 timestamps, all between render passes
     int skySteps = 20;
     bool ao = true;               // screen-space ambient occlusion
@@ -183,6 +184,13 @@ private:
     VkImageLayout outFinalLayout_ = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
     VkFormat depthFormat_ = VK_FORMAT_D32_SFLOAT;
     VkFormat hdrFormat_ = VK_FORMAT_R16G16B16A16_SFLOAT;
+    VkFormat sceneFormat_ = VK_FORMAT_R16G16B16A16_SFLOAT;  // of the lit frame, its copy and the glow
+    bool compactOk_ = false, compactMips_ = false;  // supported; also for frosted glass, which needs smaller copies
+    VkRenderPass otherPasses_[4] = {};  // for the format that is not in use, see swapScenePipelines()
+    VkPipeline otherPipes_[17] = {};
+    void createScenePipelines();
+    void swapScenePipelines();
+    bool sizeDirty_ = false;
 
     // Geometry and materials
     Buffer vbo_, ibo_, materials_;
