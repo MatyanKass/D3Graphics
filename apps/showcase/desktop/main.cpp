@@ -456,6 +456,7 @@ int runWindow(const Options& o) {
         uint32_t img, slot;
         VkCommandBuffer cmd;
         if (!sc.acquire(img, cmd, slot)) { needRecreate = true; continue; }
+        app.outputCmd = sc.outputCmd;
         app.platform.gpuWaitMs = sc.gpuWaitMs;
         app.platform.imageWaitMs = sc.imageWaitMs;
         app.platform.submitMs = sc.submitMs;

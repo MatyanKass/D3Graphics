@@ -95,7 +95,7 @@ struct RenderSettings {
 // one before it to its own end, so that all of them add up to the whole frame.
 enum class GpuPass : int {
     RtBuild, SunShadow, OtherMaps, SkyTable, Depth, GlassFaces, GlassCube, RtShadow, Ao, Opaque, SceneCopy, Glass, RtGlass, Water, Taa,
-    Exposure, Bloom, Post, Rest, Count
+    Exposure, Bloom, Post, ImageWait, Rest, Count
 };
 constexpr int kGpuPasses = int(GpuPass::Count);
 
@@ -106,7 +106,7 @@ struct FrameStats {
     float interiorIndirectLux = 0;
     bool lampOn = false;
     // GPU time of a recent frame (timestamp queries; 0 when unsupported), ms
-    float gpuMs = 0;
+    float gpuMs = 0;  // without the wait for the image of the screen (GpuPass::ImageWait)
     float passMs[kGpuPasses] = {};  // its parts, only with RenderSettings::passTimes
     float rtMs = 0;               // part of gpuMs spent in RT work (AS builds + RT passes)
     float rtAsMs = 0, rtShadowMs = 0, rtTransMs = 0;  // its parts: AS builds, shadow pass, glass/water pass
@@ -140,6 +140,9 @@ public:
     // Reads back the exposure state written by the GPU in earlier frames (for the HUD).
     float lastEV100() const;
     // After a cut of the camera: nothing is taken over from the frames before.
+    // The last pass, which alone touches the output, goes into this command buffer instead of the one given to record():
+    // submitted on its own, only it has to wait for the image of the screen. Null (the default): all in one.
+    void setOutputCommands(VkCommandBuffer cmd) { outputCmd_ = cmd; }
     void resetHistory() { historyValid_ = probeValid_ = false; }
     // Scene::draws may change between frames without a call: moved (`model`), removed, or added from geometry and materials
     // that the renderer already has. With ray tracing on, the frames after that are drawn without it until this call.
@@ -251,6 +254,7 @@ private:
     Buffer dropVbo_, dropIbo_;
     uint32_t dropIndexCount_ = 0;
     VkPipeline dropPipe_ = VK_NULL_HANDLE;
+    VkCommandBuffer outputCmd_ = VK_NULL_HANDLE;
     bool giZeroed_ = false;
     bool hdrStorage_ = false;  // the lit frame can be written by the ray traced pass
     bool aoOnes_ = false;  // AO is off and its target holds ones

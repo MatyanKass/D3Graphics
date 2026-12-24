@@ -97,7 +97,7 @@ bool Swapchain::create(Context& ctx, VkSurfaceKHR surface, uint32_t width, uint3
         VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         ai.commandPool = ctx.pool;
         ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        ai.commandBufferCount = kFrames;
+        ai.commandBufferCount = kFrames * 2;
         D3_VK_CHECK(vkAllocateCommandBuffers(dev, &ai, cmds_.data()));
         VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
@@ -135,7 +135,7 @@ void Swapchain::destroy() {
             vkDestroyFence(dev, fences_[i], nullptr);
             vkDestroySemaphore(dev, acquired_[i], nullptr);
         }
-        vkFreeCommandBuffers(dev, ctx_->pool, kFrames, cmds_.data());
+        vkFreeCommandBuffers(dev, ctx_->pool, kFrames * 2, cmds_.data());
         syncCreated_ = false;
     }
 }
@@ -151,30 +151,37 @@ bool Swapchain::acquire(uint32_t& imageIndex, VkCommandBuffer& cmd, uint32_t& sl
     if (r == VK_ERROR_OUT_OF_DATE_KHR) return false;
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) D3_VK_CHECK(r);
     vkResetFences(dev, 1, &fences_[slot_]);
-    cmd = cmds_[slot_];
-    vkResetCommandBuffer(cmd, 0);
+    cmd = cmds_[slot_ * 2];
+    outputCmd = cmds_[slot_ * 2 + 1];
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(cmd, &bi);
+    for (VkCommandBuffer c : {cmd, outputCmd}) {
+        vkResetCommandBuffer(c, 0);
+        vkBeginCommandBuffer(c, &bi);
+    }
     imageIndex = image_;
     slot = slot_;
     return true;
 }
 
 bool Swapchain::submitAndPresent() {
-    VkCommandBuffer cmd = cmds_[slot_];
     const auto t0 = std::chrono::steady_clock::now();
-    vkEndCommandBuffer(cmd);
-    VkPipelineStageFlags wait = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    si.waitSemaphoreCount = 1;
-    si.pWaitSemaphores = &acquired_[slot_];
-    si.pWaitDstStageMask = &wait;
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &cmd;
-    si.signalSemaphoreCount = 1;
-    si.pSignalSemaphores = &rendered_[image_];
-    D3_VK_CHECK(vkQueueSubmit(ctx_->queue, 1, &si, fences_[slot_]));
+    const VkCommandBuffer* cmds = &cmds_[slot_ * 2];
+    vkEndCommandBuffer(cmds[0]);
+    vkEndCommandBuffer(cmds[1]);
+    // The scene draws into images of its own and need not wait until the display lets go of the acquired one.
+    const VkPipelineStageFlags wait = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkSubmitInfo si[2] = {{VK_STRUCTURE_TYPE_SUBMIT_INFO}, {VK_STRUCTURE_TYPE_SUBMIT_INFO}};
+    for (int i = 0; i < 2; ++i) {
+        si[i].commandBufferCount = 1;
+        si[i].pCommandBuffers = &cmds[i];
+    }
+    si[1].waitSemaphoreCount = 1;
+    si[1].pWaitSemaphores = &acquired_[slot_];
+    si[1].pWaitDstStageMask = &wait;
+    si[1].signalSemaphoreCount = 1;
+    si[1].pSignalSemaphores = &rendered_[image_];
+    D3_VK_CHECK(vkQueueSubmit(ctx_->queue, 2, si, fences_[slot_]));
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1;
     pi.pWaitSemaphores = &rendered_[image_];

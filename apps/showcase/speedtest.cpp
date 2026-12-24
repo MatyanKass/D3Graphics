@@ -39,7 +39,7 @@ const Name kPassNames[] = {
     {"depth, normals", "глубина, нормали"}, {"glass back faces", "грани стекла"}, {"cube", "куб окружения"}, {"RT shadow", "тени лучами"},
     {"AO", "AO"}, {"opaque + sky", "сцена + небо"}, {"scene copy, mips", "копия кадра, mip"}, {"glass", "стекло"},
     {"RT glass, water", "стекло, вода лучами"}, {"water", "вода"}, {"TAA", "TAA"}, {"exposure", "экспозиция"}, {"bloom", "bloom"},
-    {"post + UI", "финал + кнопки"}, {"rest", "остальное"},
+    {"post + UI", "финал + кнопки"}, {"wait for image*", "ждёт кадр экрана*"}, {"rest", "остальное"},
 };
 static_assert(sizeof kPassNames / sizeof kPassNames[0] == size_t(kGpuPasses));
 
@@ -143,8 +143,9 @@ bool SpeedTest::add(const FrameTimes& t, uint32_t renderW, uint32_t renderH) {
         r.gpuMean += f.gpu * share;
         for (int p = 0; p < kGpuPasses; ++p) r.pass[p] += f.pass[p] * share;
     }
+    const float imageWait = r.pass[int(GpuPass::ImageWait)];  // not work: outside the sum
     float& rest = r.pass[int(GpuPass::Rest)];
-    rest = r.gpuMean;
+    rest = r.gpuMean + imageWait;
     for (int p = 0; p < int(GpuPass::Rest); ++p) rest -= r.pass[p];
     if (std::fabs(rest) < 0.005f) rest = 0.0f;  // rounding
     results_.push_back(r);

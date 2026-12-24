@@ -1821,7 +1821,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
             auto ms = [&](uint64_t from, uint64_t to) { return to > from ? float(double(to - from) * ctx_->timestampPeriod * 1e-6) : 0.0f; };
             std::fill(std::begin(stats_.passMs), std::end(stats_.passMs), 0.0f);
             for (uint32_t i = 1; i < n; ++i) stats_.passMs[markPass_[frameSlot][i]] += ms(t[i - 1], t[i]);
-            stats_.gpuMs = ms(t[0], t[n - 1]);
+            stats_.gpuMs = std::fmax(ms(t[0], t[n - 1]) - stats_.passMs[int(GpuPass::ImageWait)], 0.0f);
             auto pass = [&](GpuPass p) { return stats_.passMs[int(p)]; };
             stats_.rtAsMs = pass(GpuPass::RtBuild);
             stats_.rtShadowMs = pass(GpuPass::RtShadow);
@@ -2390,6 +2390,11 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         for (int i = 0; i < kBloomLevels; ++i) pass(bloomDownPass_, bloomDownPipe_, i, i == 0 ? finalHdrSet : bloomSets_[i - 1]);
         for (int i = kBloomLevels - 2; i >= 0; --i) pass(bloomUpPass_, bloomUpPipe_, i, bloomSets_[i + 1]);
         mark(GpuPass::Bloom);
+    }
+    if (outputCmd_) {
+        stamp(GpuPass::Rest);
+        cmd = outputCmd_;  // from here on, the stamps too
+        stamp(GpuPass::ImageWait);
     }
     // Final: tonemap + UI
     {

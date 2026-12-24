@@ -95,7 +95,7 @@ const TrEntry kTr[] = {
     {"test", "Speed test", "Тест скорости"},
     {"testStop", "Stop", "Стоп"},
     {"testNote1", "SSR and sky are drawn inside other passes: compare the rows.", "SSR и небо рисуются внутри других проходов: сравнивайте строки."},
-    {"testNote2", "FPS follows the steps of the display, GPU does not.", "FPS идёт ступенями экрана, GPU нет."},
+    {"testNote2", "FPS follows the steps of the display, GPU does not. * not part of the total.", "FPS идёт ступенями экрана, GPU нет. * не входит в сумму."},
     {"fps", "FPS", "Кадров/с"},
     {"frame", "Frame time", "Время кадра"},
     {"gpu", "GPU", "Видеокарта"},
@@ -1053,6 +1053,7 @@ void App::frame(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIndex, f
     rotateDrawData(dd);
     const Clock::time_point t3 = Clock::now();
     float uiRecord = 0;
+    renderer_.setOutputCommands(outputCmd);
     renderer_.record(cmd, frameSlot, outputIndex, camera, settings, dt, [&](VkCommandBuffer c) {
         const Clock::time_point u = Clock::now();
         ImGui_ImplVulkan_RenderDrawData(dd, c);

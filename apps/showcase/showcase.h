@@ -67,6 +67,7 @@ public:
     // Runs the speed test and then puts everything back as it was. framesPerCase 0: by time, about 70 s.
     void startSpeedTest(int framesPerCase = 0);
     bool speedTestRunning() const { return test_.running(); }
+    VkCommandBuffer outputCmd = VK_NULL_HANDLE;  // see Renderer::setOutputCommands; set before every frame, or never
     PlatformInfo platform;  // the platform code fills it before every frame
 
     d3::gfx::Camera camera;

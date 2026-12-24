@@ -31,6 +31,7 @@ struct Engine {
     bool showcaseReady = false;
     bool windowReady = false;
     bool needRecreate = false;
+    unsigned frames = 0;
     bool focused = true;
     std::chrono::steady_clock::time_point last;
     // Motion sensors
@@ -275,8 +276,9 @@ void android_main(android_app* app) {
             timeout = (e.windowReady && e.focused) ? 0 : -1;
         }
         if (!e.windowReady || !e.focused) continue;
-        // Rotation can land after the window was created: compare every frame.
-        if (!e.needRecreate && e.sc.surfaceChanged()) e.needRecreate = true;
+        // Rotation can land after the window was created and not every driver tells: a question to the window system,
+        // so not in every frame.
+        if (!e.needRecreate && ++e.frames % 8 == 0 && e.sc.surfaceChanged()) e.needRecreate = true;
         if (e.needRecreate) {
             vkDeviceWaitIdle(e.ctx.device);
             int w = ANativeWindow_getWidth(app->window), h = ANativeWindow_getHeight(app->window);
@@ -298,6 +300,7 @@ void android_main(android_app* app) {
         e.showcase.platform.imageWaitMs = e.sc.imageWaitMs;
         e.showcase.platform.submitMs = e.sc.submitMs;
         e.showcase.platform.rebuilds = e.sc.builds;
+        e.showcase.outputCmd = e.sc.outputCmd;
         e.showcase.frame(cmd, slot, img, dt);
         if (!e.sc.submitAndPresent()) e.needRecreate = true;
     }

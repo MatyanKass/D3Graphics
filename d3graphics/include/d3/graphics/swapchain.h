@@ -26,6 +26,9 @@ public:
 
     VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
     VkExtent2D extent{};
+    // For what draws into the acquired image, and nothing else; begun by acquire(). It alone waits for the image, the
+    // commands of acquire() start at once.
+    VkCommandBuffer outputCmd = VK_NULL_HANDLE;
     int transform = 0;  // 0 identity, 1 rot90, 2 rot180, 3 rot270
     std::vector<VkImage> images;
     std::vector<VkImageView> views;
@@ -39,7 +42,7 @@ private:
     VkSurfaceKHR surface_ = VK_NULL_HANDLE;
     VkSurfaceTransformFlagBitsKHR createdTransform_ = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     VkExtent2D createdCurrentExtent_{};
-    std::array<VkCommandBuffer, kFrames> cmds_{};
+    std::array<VkCommandBuffer, kFrames * 2> cmds_{};  // per frame: the scene, the output
     std::array<VkFence, kFrames> fences_{};
     std::array<VkSemaphore, kFrames> acquired_{};
     std::vector<VkSemaphore> rendered_;  // per swapchain image
