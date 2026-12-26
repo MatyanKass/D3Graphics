@@ -150,6 +150,7 @@ private:
         bool adaptive, gyro, settingsOpen, hideUi;
     } kept_{};
     SpeedTest test_;
+    bool keptWait_ = false;
     bool testShown_ = false;
     bool testNext_ = false;  // the case is measured: go on at the start of the next frame
     int testThermal_ = -1;

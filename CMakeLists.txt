@@ -58,6 +58,10 @@ foreach(SH opaque.frag strand.frag refl.frag probe.frag)
 endforeach()
 # Water that mirrors the cube of the surroundings which the glass uses.
 d3_shader_variant(water.frag cube D3_ROOM_MIRROR)
+# Colours and weights in 16 bit float (RenderSettings::half, needs shaderFloat16).
+foreach(SH opaque.frag taa.frag bloomdown.frag bloomup.frag)
+  d3_shader_variant(${SH} half D3_HALF)
+endforeach()
 # Ray tracing shaders (optional at runtime): SPIR-V 1.4, needs VK_KHR_spirv_1_4 on a 1.1 device.
 set(D3_RT_SHADERS rt_shadow.rgen rt_trans.rgen rt.rmiss rt_shadow.rmiss rt.rchit rt_shadow_query.comp rt_trans_query.comp)
 foreach(SH ${D3_RT_SHADERS})

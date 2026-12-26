@@ -49,6 +49,7 @@ const TrEntry kTr[] = {
     {"aoPower", "AO strength", "Сила AO"},
     {"aoSamples", "AO samples", "Выборок AO"},
     {"taa", "Temporal anti-aliasing (TAA)", "Временное сглаживание (TAA)"},
+    {"half", "16 bit arithmetic (test)", "16-битные вычисления (проба)"},
     {"compact", "Compact colour format (faster)", "Сжатый формат цвета (быстрее)"},
     {"aoFull", "AO at full resolution", "AO в полном разрешении"},
     {"lampShadows", "Ceiling lamp shadows", "Тени от люстры"},
@@ -837,7 +838,9 @@ void App::startSpeedTest(int framesPerCase) {
     settingsOpen = false;
     timeSpeedIndex_ = 0;
     testNext_ = false;
-    test_.start(renderer_.rtAvailable(), framesPerCase, platform.rebuilds);
+    keptWait_ = renderer_.waitsForPipelines();
+    renderer_.setWaitForPipelines(true);  // else the first part of a case is drawn by the general shader
+    test_.start(renderer_.rtAvailable(), renderer_.halfAvailable(), framesPerCase, platform.rebuilds);
     testCase();
 }
 
@@ -859,6 +862,7 @@ void App::testCase() {
 
 void App::testEnd(bool finished) {
     test_.stop();
+    renderer_.setWaitForPipelines(keptWait_);
     testNext_ = false;
     settings = kept_.settings;
     adaptBase_ = kept_.adaptBase;
@@ -893,6 +897,7 @@ void App::testEnd(bool finished) {
                   kept_.adaptive ? "on" : "off", int(std::lround(targetFps())), kept_.adaptLevel, __DATE__, ctx_->timestamps ? "" : "; NO GPU TIMESTAMPS");
     testHead_.push_back(b);
     if (const std::string l = test_.summary(); !l.empty()) testHead_.push_back(l);
+    if (const std::string l = test_.halfSummary(); !l.empty()) testHead_.push_back(l);
 
     logf("SPEED TEST begin");
     for (const std::string& l : testHead_) logf("SPEED %s", l.c_str());
@@ -1041,6 +1046,7 @@ void App::drawSettings() {
             ImGui::SliderFloat(tr("pileDensity"), &settings.pileDensity, 0.25f, 3.0f, "x%.2f");
             ImGui::Checkbox(tr("taa"), &settings.taa);
             ImGui::Checkbox(tr("compact"), &settings.compactFrame);
+            if (renderer_.halfAvailable()) ImGui::Checkbox(tr("half"), &settings.half);
 #ifdef D3_HAVE_FLUX
             ImGui::Checkbox(tr("flux"), &settings.flux);
 #endif

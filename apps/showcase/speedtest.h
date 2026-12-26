@@ -38,12 +38,13 @@ struct SpeedCase {
     void (*change)(d3::gfx::RenderSettings&);  // null: the preset as it is
     bool ui = true;
     bool fullLoad = true;
+    enum Need { Nothing, Rays, Half } need = Nothing;  // left out where the device cannot do it
 };
 
 class SpeedTest {
 public:
     // framesPerCase 0: by time, about a minute in all.
-    void start(bool rayTracing, int framesPerCase, unsigned rebuilds);
+    void start(bool rayTracing, bool half, int framesPerCase, unsigned rebuilds);
     void stop() { running_ = false; }
     bool running() const { return running_; }
     const SpeedCase& current() const { return cases_[at_]; }
@@ -59,6 +60,7 @@ public:
     using Rows = std::vector<std::vector<std::string>>;
     Rows caseRows(bool ru) const;
     Rows passRows(bool ru) const;
+    std::string halfSummary() const;  // what 16 bit arithmetic does to its passes
     std::string summary() const;  // the case that was shown, and how much slower the last one is than the same at the start
     std::vector<std::string> detailLines() const;  // for the log: also the waits apart and the passes of every case
     unsigned rebuilds(unsigned now) const { return now - rebuildsBefore_; }

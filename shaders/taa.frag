@@ -11,12 +11,13 @@ layout(set = 1, binding = 0) uniform sampler2D uCur;
 layout(set = 1, binding = 1) uniform sampler2D uHist;
 layout(set = 1, binding = 2) uniform sampler2D uDepth;
 
-vec3 toYCoCg(vec3 c) {
-    return vec3(0.25 * c.r + 0.5 * c.g + 0.25 * c.b, 0.5 * c.r - 0.5 * c.b, -0.25 * c.r + 0.5 * c.g - 0.25 * c.b);
+hvec3 toYCoCg(hvec3 c) {
+    hfloat a = hfloat(0.25) * (c.r + c.b), g = hfloat(0.5) * c.g;
+    return hvec3(a + g, hfloat(0.5) * (c.r - c.b), g - a);
 }
-vec3 fromYCoCg(vec3 c) { return vec3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z); }
-// Compress HDR before blending so bright pixels do not dominate (Karis).
-vec3 tm(vec3 c) { return c / (1.0 + luma(c)); }
+hvec3 fromYCoCg(hvec3 c) { return hvec3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z); }
+// Compress HDR before blending so bright pixels do not dominate (Karis). The way back needs all bits near white.
+hvec3 tm(vec3 c) { return hvec3(c / (1.0 + luma(c))); }
 vec3 itm(vec3 c) { return c / max(1.0 - luma(c), 1e-4); }
 
 // 5-tap Catmull-Rom history fetch keeps the image sharp under motion.
@@ -45,17 +46,18 @@ vec3 sampleHistory(vec2 uv) {
 void main() {
     vec2 texel = F.screen.zw;
     vec3 cur = textureLod(uCur, vUv, 0.0).rgb;
-    vec3 curT = toYCoCg(tm(cur));
-    vec3 m1 = vec3(0.0), m2 = vec3(0.0);
+    hvec3 curT = toYCoCg(tm(cur));
+    // Mean and spread of the 3x3, both against the middle: small numbers, which 16 bits hold as well.
+    hvec3 m1 = hvec3(0.0), m2 = hvec3(0.0);
     for (int y = -1; y <= 1; ++y)
         for (int x = -1; x <= 1; ++x) {
-            vec3 s = x == 0 && y == 0 ? curT : toYCoCg(tm(textureLod(uCur, vUv + vec2(x, y) * texel, 0.0).rgb));
+            if (x == 0 && y == 0) continue;
+            hvec3 s = toYCoCg(tm(textureLod(uCur, vUv + vec2(x, y) * texel, 0.0).rgb)) - curT;
             m1 += s;
             m2 += s * s;
         }
-    m1 /= 9.0;
-    vec3 sigma = sqrt(max(m2 / 9.0 - m1 * m1, vec3(0.0)));
-    vec3 bmin = m1 - 1.25 * sigma, bmax = m1 + 1.25 * sigma;
+    m1 *= hfloat(1.0 / 9.0);
+    hvec3 sigma = sqrt(max(m2 * hfloat(1.0 / 9.0) - m1 * m1, hvec3(0.0)));
 
     float d = textureLod(uDepth, vUv, 0.0).r;
     vec4 w = F.invViewProj * vec4(vUv * 2.0 - 1.0, d, 1.0);
@@ -66,13 +68,12 @@ void main() {
     bool valid = F.taa.w < 0.5 && all(greaterThanEqual(puv, vec2(0.0))) && all(lessThanEqual(puv, vec2(1.0)));
     if (!valid) { outColor = vec4(cur, 1.0); return; }
 
-    vec3 hist = toYCoCg(tm(sampleHistory(puv)));
+    hvec3 hist = toYCoCg(tm(sampleHistory(puv)));
     // clip towards the box centre
-    vec3 c = 0.5 * (bmax + bmin), e = 0.5 * (bmax - bmin) + 1e-5;
-    vec3 v = hist - c;
-    vec3 a = abs(v / e);
-    float ma = max(a.x, max(a.y, a.z));
-    if (ma > 1.0) hist = c + v / ma;
-    vec3 res = mix(hist, curT, 0.1);
-    outColor = vec4(itm(fromYCoCg(res)), 1.0);
+    hvec3 c = curT + m1, e = hfloat(1.25) * sigma + hfloat(1e-4);
+    hvec3 v = hist - c;
+    hvec3 a = abs(v / e);
+    hfloat ma = max(a.x, max(a.y, a.z));
+    if (ma > hfloat(1.0)) hist = c + v / ma;
+    outColor = vec4(itm(vec3(fromYCoCg(mix(hist, curT, hfloat(0.1))))), 1.0);
 }

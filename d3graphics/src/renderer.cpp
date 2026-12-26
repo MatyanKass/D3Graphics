@@ -24,6 +24,10 @@
 #include "spv/post_frag.h"
 #include "spv/opaque_flux_frag.h"
 #include "spv/water_cube_frag.h"
+#include "spv/opaque_half_frag.h"
+#include "spv/taa_half_frag.h"
+#include "spv/bloomdown_half_frag.h"
+#include "spv/bloomup_half_frag.h"
 #include "spv/strand_flux_frag.h"
 #include "spv/refl_flux_frag.h"
 #include "spv/probe_flux_frag.h"
@@ -1036,6 +1040,12 @@ void Renderer::createPipelines() {
     d = PipeDesc{};
     d.layout = taaPipeLayout_; d.vs = fullVs; d.fs = taaFs; d.pass = taaPass_; d.cull = VK_CULL_MODE_NONE;
     taaPipe_ = makePipeline(dev, d);
+    if (ctx_->float16) {
+        const VkShaderModule taaHalfFs = mod(taa_half_frag, sizeof taa_half_frag);
+        d.fs = taaHalfFs;
+        taaHalfPipe_ = makePipeline(dev, d);
+        vkDestroyShaderModule(dev, taaHalfFs, nullptr);
+    }
     // Post
     d = PipeDesc{};
     d.layout = postLayout_; d.vs = fullVs; d.fs = postFs; d.pass = finalPass_; d.cull = VK_CULL_MODE_NONE;
@@ -1118,6 +1128,15 @@ void Renderer::createScenePipelines() {
     bloomDownPipe_ = makePipeline(dev, d);
     d.fs = bloomUpFs; d.pass = bloomUpPass_; d.blend = 2;
     bloomUpPipe_ = makePipeline(dev, d);
+    if (ctx_->float16) {
+        const VkShaderModule downFs = mod(bloomdown_half_frag, sizeof bloomdown_half_frag), upFs = mod(bloomup_half_frag, sizeof bloomup_half_frag);
+        d.fs = upFs;
+        bloomUpHalfPipe_ = makePipeline(dev, d);
+        d.fs = downFs; d.pass = bloomDownPass_; d.blend = 0;
+        bloomDownHalfPipe_ = makePipeline(dev, d);
+        vkDestroyShaderModule(dev, downFs, nullptr);
+        vkDestroyShaderModule(dev, upFs, nullptr);
+    }
     // Glass behind the nearest glass, below ultra
     d = PipeDesc{};
     d.layout = glassPipeLayout_; d.vs = meshVs; d.fs = farFs; d.pass = mainPass_; d.meshInput = true;
@@ -1127,7 +1146,9 @@ void Renderer::createScenePipelines() {
         vkDestroyShaderModule(dev, m, nullptr);
 }
 
-// Bits of the key: 0-7 the switches 1-8 of lighting.glsl, 8 Flux, 9 compact frame format.
+bool Renderer::halfAvailable() const { return ctx_ && ctx_->float16; }
+
+// Bits of the key: 0-7 the switches 1-8 of lighting.glsl, 8 Flux, 9 compact frame format, 10 16 bit arithmetic (not with Flux).
 Renderer::OpaqueSet Renderer::makeOpaque(uint32_t key, VkRenderPass pass) const {
     int32_t values[8];
     VkSpecializationMapEntry entries[8];
@@ -1137,7 +1158,9 @@ Renderer::OpaqueSet Renderer::makeOpaque(uint32_t key, VkRenderPass pass) const 
     }
     const VkSpecializationInfo si{8, entries, sizeof values, values};
     VkShaderModule vs = ctx_->shaderModule(mesh_vert, sizeof mesh_vert),
-                   fs = key >> 8 & 1u ? ctx_->shaderModule(opaque_flux_frag, sizeof opaque_flux_frag) : ctx_->shaderModule(opaque_frag, sizeof opaque_frag);
+                   fs = key >> 8 & 1u    ? ctx_->shaderModule(opaque_flux_frag, sizeof opaque_flux_frag)
+                        : key >> 10 & 1u ? ctx_->shaderModule(opaque_half_frag, sizeof opaque_half_frag)
+                                         : ctx_->shaderModule(opaque_frag, sizeof opaque_frag);
     PipeDesc d;
     d.layout = meshLayout_; d.vs = vs; d.fs = fs; d.pass = pass; d.meshInput = true; d.spec = &si;
     d.depthTest = true; d.depthWrite = false; d.depthOp = VK_COMPARE_OP_EQUAL;
@@ -1166,7 +1189,7 @@ const VkPipeline* Renderer::opaqueFor(uint32_t key) {
 void Renderer::swapScenePipelines() {
     VkRenderPass* passes[] = {&mainPass_, &transPass_, &bloomDownPass_, &bloomUpPass_};
     VkPipeline* pipes[] = {&opaquePipe_, &opaque2Pipe_, &opaqueFluxPipe_, &opaque2FluxPipe_, &glassPipe_, &glassOuterPipe_, &waterPipe_, &waterCubePipe_, &dropPipe_, &skyPipe_,
-                           &strandPipe_, &strandFluxPipe_, &bloomDownPipe_, &bloomUpPipe_, &glassFarPipe_, &glassRefractPipe_[1], &glassRefractPipe_[2], &glassRefractPipe_[3]};
+                           &strandPipe_, &strandFluxPipe_, &bloomDownPipe_, &bloomUpPipe_, &bloomDownHalfPipe_, &bloomUpHalfPipe_, &glassFarPipe_, &glassRefractPipe_[1], &glassRefractPipe_[2], &glassRefractPipe_[3]};
     static_assert(sizeof passes / sizeof passes[0] == sizeof otherPasses_ / sizeof otherPasses_[0]);
     static_assert(sizeof pipes / sizeof pipes[0] == sizeof otherPipes_ / sizeof otherPipes_[0]);
     for (size_t i = 0; i < sizeof passes / sizeof passes[0]; ++i) std::swap(*passes[i], otherPasses_[i]);
@@ -2257,7 +2280,8 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
     fullBarrier(cmd, stages);
     mark(GpuPass::OtherMaps);
     // Main HDR pass
-    uint32_t opaqueKey = (fluxOn ? 256u : 0u) | (sceneFormat_ != hdrFormat_ ? 512u : 0u);
+    const bool half = s.half && ctx_->float16;
+    uint32_t opaqueKey = (fluxOn ? 256u : 0u) | (sceneFormat_ != hdrFormat_ ? 512u : 0u) | (half && !fluxOn ? 1024u : 0u);
     {
         const float has[8] = {u.shadowExtra.z, u.rt.x, u.ssr.x, u.windowRadiance.w, u.lampIntensity.w, u.lampShadowParams.w, u.aoParams.z, u.giParams.z};
         for (uint32_t i = 0; i < 8; ++i) opaqueKey |= has[i] > 0.5f ? 1u << i : 0u;
@@ -2436,7 +2460,7 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
         setViewport(cmd, renderW_, renderH_);
         VkDescriptorSet sets[2] = {gset, taaSets_[taaCur_]};
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, taaPipe_);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, half ? taaHalfPipe_ : taaPipe_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, taaPipeLayout_, 0, 2, sets, 0, nullptr);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRenderPass(cmd);
@@ -2472,8 +2496,8 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
             vkCmdDraw(cmd, 3, 1, 0, 0);
             vkCmdEndRenderPass(cmd);  // its dependencies make the next one wait
         };
-        for (int i = 0; i < kBloomLevels; ++i) pass(bloomDownPass_, bloomDownPipe_, i, i == 0 ? finalHdrSet : bloomSets_[i - 1]);
-        for (int i = kBloomLevels - 2; i >= 0; --i) pass(bloomUpPass_, bloomUpPipe_, i, bloomSets_[i + 1]);
+        for (int i = 0; i < kBloomLevels; ++i) pass(bloomDownPass_, half ? bloomDownHalfPipe_ : bloomDownPipe_, i, i == 0 ? finalHdrSet : bloomSets_[i - 1]);
+        for (int i = kBloomLevels - 2; i >= 0; --i) pass(bloomUpPass_, half ? bloomUpHalfPipe_ : bloomUpPipe_, i, bloomSets_[i + 1]);
         mark(GpuPass::Bloom);
     }
     if (outputCmd_) {
@@ -3375,7 +3399,7 @@ void Renderer::shutdown() {
     for (VkRenderPass rp : otherPasses_) if (rp) vkDestroyRenderPass(dev, rp, nullptr);
     for (VkPipeline p : otherPipes_) if (p) vkDestroyPipeline(dev, p, nullptr);
     for (VkPipeline p : {shadowPipe_, prepassPipe_, aoPipe_, opaquePipe_, glassPipe_, skyPipe_, skyLutPipe_, exposurePipe_,
-                         postPipe_, rsmPipe_, giPipe_, taaPipe_, waterPipe_, waterCubePipe_, glassOuterPipe_, dropPipe_, opaque2Pipe_, prepass2Pipe_, strandPrepassPipe_, strandPipe_, lampShadowPipe_, prepassMaskedPipe_, shadowMaskedPipe_, reflPipe_, bloomDownPipe_, bloomUpPipe_, giBlurPipe_,
+                         postPipe_, rsmPipe_, giPipe_, taaPipe_, taaHalfPipe_, bloomDownHalfPipe_, bloomUpHalfPipe_, waterPipe_, waterCubePipe_, glassOuterPipe_, dropPipe_, opaque2Pipe_, prepass2Pipe_, strandPrepassPipe_, strandPipe_, lampShadowPipe_, prepassMaskedPipe_, shadowMaskedPipe_, reflPipe_, bloomDownPipe_, bloomUpPipe_, giBlurPipe_,
                          glassFrontPipe_, glassBackPipe_, glassFarPipe_, glassRefractPipe_[1], glassRefractPipe_[2], glassRefractPipe_[3], probePipe_, probeSkyPipe_,
                          opaqueFluxPipe_, opaque2FluxPipe_, strandFluxPipe_, reflFluxPipe_, probeFluxPipe_})
         if (p) vkDestroyPipeline(dev, p, nullptr);

@@ -2,6 +2,21 @@
 #ifndef D3_COMMON_GLSL
 #define D3_COMMON_GLSL
 
+// 16 bit float for colours and weights in the variants compiled with D3_HALF, else plain float. Holds 11 bits, up to 65504:
+// not for positions, nor for light in cd/m2.
+#ifdef D3_HALF
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define hfloat float16_t
+#define hvec2 f16vec2
+#define hvec3 f16vec3
+#define hvec4 f16vec4
+#else
+#define hfloat float
+#define hvec2 vec2
+#define hvec3 vec3
+#define hvec4 vec4
+#endif
+
 #define PI 3.14159265358979323846
 
 layout(std140, set = 0, binding = 0) uniform Frame {

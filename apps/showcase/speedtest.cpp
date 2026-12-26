@@ -18,7 +18,7 @@ const SpeedCase kCases[] = {
     {"Medium", "Средний", 1, nullptr},
     {"High", "Высокий", 2, nullptr},
     {"Ultra", "Ультра", 3, nullptr},
-    {"High + RT", "Высокий + лучи", 2, [](RenderSettings& r) { r.rayTracing = true; }},
+    {"High + RT", "Высокий + лучи", 2, [](RenderSettings& r) { r.rayTracing = true; }, true, true, SpeedCase::Rays},
     {"High: glass flat", "Выс.: стекло плоское", 2, [](RenderSettings& r) { r.glassQuality = 0; }},
     {"High: no water", "Выс.: без воды", 2, [](RenderSettings& r) { r.water = false; }},
     {"High: no SSR", "Выс.: без SSR", 2, [](RenderSettings& r) { r.ssr = false; }},
@@ -28,6 +28,7 @@ const SpeedCase kCases[] = {
     {"High: no sun shadow", "Выс.: без теней", 2, [](RenderSettings& r) { r.shadows = false; }},
     {"High: no UI", "Выс.: без кнопок", 2, nullptr, false},
     {"High: half scale", "Выс.: масштаб / 2", 2, [](RenderSettings& r) { r.renderScale *= 0.5f; }},
+    {"High: 16 bit", "Выс.: 16 бит", 2, [](RenderSettings& r) { r.half = true; }, true, true, SpeedCase::Half},
     {"High again", "Высокий снова", 2, nullptr},  // how much slower the phone has become by its heat
     {"High, shown", "Высокий, на экране", 2, nullptr, true, false},
 };
@@ -78,11 +79,11 @@ float seconds(std::chrono::steady_clock::time_point since) {
 
 }  // namespace
 
-void SpeedTest::start(bool rayTracing, int framesPerCase, unsigned rebuilds) {
+void SpeedTest::start(bool rayTracing, bool half, int framesPerCase, unsigned rebuilds) {
     cases_.clear();
     results_.clear();
     for (const SpeedCase& c : kCases)
-        if (rayTracing || &c != &kCases[4]) cases_.push_back(c);
+        if (c.need == SpeedCase::Nothing || (c.need == SpeedCase::Rays ? rayTracing : half)) cases_.push_back(c);
     framesPerCase_ = framesPerCase;
     rebuildsBefore_ = rebuilds;
     at_ = 0;
@@ -193,6 +194,18 @@ SpeedTest::Rows SpeedTest::passRows(bool ru) const {
     out.push_back({ru ? "всего GPU" : "GPU total"});
     for (size_t i : cols) out.back().push_back(num(results_[i].gpuMean, "%.2f"));
     return out;
+}
+
+std::string SpeedTest::halfSummary() const {
+    for (size_t i = 0; i + 1 < results_.size(); ++i) {
+        if (cases_[i].need != SpeedCase::Half) continue;
+        const Result &a = results_[i + 1], &b = results_[i];  // "High again", measured right after it
+        std::string l = "32 -> 16 bit, ms:";
+        for (auto [p, name] : {std::pair{GpuPass::Opaque, " opaque "}, {GpuPass::Taa, ", TAA "}, {GpuPass::Bloom, ", bloom "}})
+            l += name + num(a.pass[int(p)], "%.2f") + " -> " + num(b.pass[int(p)], "%.2f");
+        return l + ", GPU " + num(a.gpu, "%.2f") + " -> " + num(b.gpu, "%.2f");
+    }
+    return {};
 }
 
 std::string SpeedTest::summary() const {

@@ -34,6 +34,7 @@ struct RenderSettings {
     bool shadows = true;
     bool water = true;            // draw the scene's water and its drops
     bool compactFrame = false;    // lit frame in 4 bytes a pixel (11, 11, 10 bit float, dithered) in place of 8; not with ray tracing
+    bool half = false;            // TAA, glow and parts of the opaque shader in 16 bit arithmetic, where the device can (halfAvailable())
     bool passTimes = false;       // measure every pass (FrameStats::passMs): some 20 timestamps, all between render passes
     int skySteps = 20;
     bool ao = true;               // screen-space ambient occlusion
@@ -154,6 +155,7 @@ public:
     void sceneChanged() { sceneDirty_ = true; }
     // On: record() waits for the special pipelines, so that every run draws the same frame with the same ones.
     void setWaitForPipelines(bool on) { waitForPipelines_ = on; }
+    bool waitsForPipelines() const { return waitForPipelines_; }
     // For measuring tools. Set before setOutputs(): depth pictures can then be copied out after record():
     // 32-bit floats, reverse-Z (0 = none), renderWidth() * renderHeight(); first the opaque scene, then the nearest solid
     // glass (0 everywhere when no glass was drawn).
@@ -172,6 +174,7 @@ public:
 
     // Ray tracing: available when the device has it and the RT resources were created.
     bool rtAvailable() const { return rtReady_; }
+    bool halfAvailable() const;
     // Backend used by the last recorded frame: "query", "pipeline" or "off".
     const char* rtBackendName() const;
     // Why RT is unavailable (empty when available).
@@ -190,7 +193,7 @@ private:
     VkFormat sceneFormat_ = VK_FORMAT_R16G16B16A16_SFLOAT;  // of the lit frame, its copy and the glow
     bool compactOk_ = false, compactMips_ = false;  // supported; also for frosted glass, which needs smaller copies
     VkRenderPass otherPasses_[4] = {};  // for the format that is not in use, see swapScenePipelines()
-    VkPipeline otherPipes_[18] = {};
+    VkPipeline otherPipes_[20] = {};
     // The opaque shader compiled for what a frame has at all (sun shadow, reflections, lamp ...). Made on a thread; until
     // one is ready the general pipeline draws the same picture.
     struct OpaqueSet {
@@ -283,6 +286,7 @@ private:
     bool aoOnes_ = false;  // AO is off and its target holds ones
     Image sceneColor_;
     VkRenderPass transPass_ = VK_NULL_HANDLE;
+    VkPipeline taaHalfPipe_ = VK_NULL_HANDLE, bloomDownHalfPipe_ = VK_NULL_HANDLE, bloomUpHalfPipe_ = VK_NULL_HANDLE;
     VkPipeline waterPipe_ = VK_NULL_HANDLE, waterCubePipe_ = VK_NULL_HANDLE, glassOuterPipe_ = VK_NULL_HANDLE;
     // ---- Volume of indirect light (shaders/flux.glsl) ----
     IndirectVolume* volume_ = nullptr;

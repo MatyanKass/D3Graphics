@@ -434,7 +434,13 @@ desktop. Temporal reconstruction everywhere.
 
    The expected times are the phone's table times the ratio of the pass on lavapipe (640 x 360, one thread, against TAA, which did not
    change: opaque 1.40 -> 1.06, glass 0.71 -> 0.29), or guesses [NEEDS TEST]. Together High would take about 6.5 ms in place of 9.1, just at the aim, without what
-   the compact format saves; 120 Hz by itself needs 6.7. Still open: 16 bit arithmetic, `kPoisson` on Ultra, subpass inputs.
+   the compact format saves; 120 Hz by itself needs 6.7. Still open: `kPoisson` on Ultra, subpass inputs.
+
+   **16 bit arithmetic, on trial** (`RenderSettings::half`, off; tab Optimizer; `--half`). `float16_t` where the device has `shaderFloat16`, so that lavapipe shows
+   the loss as well (a `mediump` hint would do nothing there): TAA, glow, and of the opaque shader the way back up of AO, the filter of the
+   sun shadow and two fits of curves. The rest of the opaque shader works on positions and on light in cd/m2 (up to 100 000), which 16 bits do not hold;
+   it would have to be exposed first. Pictures at three presets: mean change 0.1 steps of 255 or less, at most 8. The speed test has the row "High: 16 bit" just before "High again"
+   and a line "32 -> 16 bit" with the three passes [NEEDS TEST: is it faster at all].
 
    **Water step, 5.3 to 6.6 ms** where this server needs 1.8 or less. Not a slow path: clang makes NEON loops of all the
    large loops (checked in the arm64 assembly); only the search for the largest speed went one by one. By the model of `llvm-mca` for a Cortex-X4 (this phone has
@@ -485,7 +491,7 @@ desktop. Temporal reconstruction everywhere.
    | 3 to 5 passes over the lit frame, each loads and stores its box | medium | one less on High (one layer of glass); more needs subpass inputs |
    | compositor turns the picture by 90 degrees (identity transform) | unknown | open: `post.frag` can draw rotated; an earlier attempt gave stretched pictures and wrong touches |
    | uniform switches keep dear paths in one shader (registers) | medium | done for the opaque shader; water and glass still ask |
-   | no 16 bit arithmetic anywhere | medium to high on Mali | open: changes low bits, needs a look at every shader |
+   | no 16 bit arithmetic anywhere | medium to high on Mali | on trial: a switch, off by default, for TAA, glow and small parts of the opaque shader |
    | arrays read with a running index (`kPoisson`, clipped window polygon) may go through memory | unknown | polygon: done; `kPoisson` open |
    | sky at full resolution inside the opaque pass | small | open |
    | depth drawn first, then again with colour | small, few triangles | keep: AO, SSR and glass read it |
@@ -817,3 +823,4 @@ Next steps for D3Graphics (in order):
 | 2026-12-24 | Adaptive quality by missed frames, GPU time and the measured reserve (5.2, "Adaptive quality"). Undo: revert the commit. |
 | 2026-12-24 | High made cheaper after the first table at full load (5.2, "What was cut"). Aim: under 6.5 ms on an Adreno 830. Undo, each alone: `compactFrame = false`; return null from `Renderer::opaqueFor()`; `glassLayers` back to `glassQ >= 2`; `littleLight()` false; `traceSSR` with `spec` returns the plain one; `aoFullRes = true` for Ultra. |
 | 2026-12-26 | Tank against the traced picture (5.2, "Tank, 2026-12-26"): RT follows 16 interfaces in place of 8; water mirrors the cube; its far sides no longer cover its surface; the cube is asked at the walls of the room. Undo, each alone: `rtMaxBounces = 8`; `waterCubePipe_` never bound; the `discard` in `water.frag`; `wallAhead()` returning 0 in `cube_quick.glsl` and 1e9 in `glass_refract.frag`. |
+| 2026-12-26 | 16 bit arithmetic behind a switch, with its row in the speed test (5.2). The speed test now waits for special pipelines, so no case is partly drawn by the general shader. If the phone gains nothing: remove `half`, `D3_HALF` and the four variants in `CMakeLists.txt`. |

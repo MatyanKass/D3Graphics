@@ -34,16 +34,15 @@ void main() {
     if (HAS(kHasAo, F.aoParams.z)) {
         vec2 at = 1.0 / vec2(textureSize(uAo, 0));
         float dC = max(gl_FragCoord.z, 1e-6);
-        float aw = 0.0;
-        ao = 0.0;
+        hfloat aw = hfloat(0.0), as = hfloat(0.0);
         for (int k = 0; k < 4; ++k) {
             vec2 o = vec2((k & 1) == 0 ? -0.75 : 0.75, (k & 2) == 0 ? -0.75 : 0.75) * at;
             vec2 t = textureLod(uAo, uv + o, 0.0).rg;
-            float w = exp(-abs(dC / max(t.g, 1e-6) - 1.0) * 60.0) + 1e-3;
-            ao += t.r * w;
+            hfloat w = exp(hfloat(-min(abs(dC / max(t.g, 1e-6) - 1.0) * 60.0, 10.0))) + hfloat(1e-3);
+            as += hfloat(t.r) * w;
             aw += w;
         }
-        ao /= aw;
+        ao = float(as / aw);
     }
 #ifndef D3_FLUX
     // GI is quarter resolution: 3x3 depth-aware filter while upsampling (no light

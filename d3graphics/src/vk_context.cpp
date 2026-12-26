@@ -176,6 +176,7 @@ bool Context::createDeviceWith(bool tryRt) {
     qci.pQueuePriorities = &prio;
     std::vector<const char*> exts;
     if (needSwapchain_) exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    VkPhysicalDeviceShaderFloat16Int8Features f16{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
     {
         uint32_t n = 0;
         vkEnumerateDeviceExtensionProperties(physical, nullptr, &n, nullptr);
@@ -183,6 +184,15 @@ bool Context::createDeviceWith(bool tryRt) {
         vkEnumerateDeviceExtensionProperties(physical, nullptr, &n, avail.data());
         storeOpNone = hasExt(avail, "VK_EXT_load_store_op_none");
         if (storeOpNone) exts.push_back("VK_EXT_load_store_op_none");
+        float16 = false;
+        if (hasExt(avail, "VK_KHR_shader_float16_int8")) {
+            VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            q.pNext = &f16;
+            vkGetPhysicalDeviceFeatures2(physical, &q);
+            float16 = f16.shaderFloat16;
+            f16.shaderInt8 = VK_FALSE;
+            if (float16) exts.push_back("VK_KHR_shader_float16_int8");
+        }
     }
     VkPhysicalDeviceFeatures supported{};
     vkGetPhysicalDeviceFeatures(physical, &supported);
@@ -266,6 +276,10 @@ bool Context::createDeviceWith(bool tryRt) {
     dci.ppEnabledExtensionNames = exts.data();
     if (rtOn) dci.pNext = &f2;
     else dci.pEnabledFeatures = &feats;
+    if (float16) {
+        f16.pNext = const_cast<void*>(dci.pNext);
+        dci.pNext = &f16;
+    }
     if (vkCreateDevice(physical, &dci, nullptr, &device) != VK_SUCCESS) {
         device = VK_NULL_HANDLE;
         if (!tryRt) logf("vkCreateDevice failed");

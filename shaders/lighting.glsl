@@ -45,11 +45,11 @@ vec3 F_Schlick(vec3 f0, float VoH) {
 }
 // Split-sum environment BRDF, analytic fit (Karis, mobile).
 vec2 envBRDFApprox(float NoV, float rough) {
-    const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
-    const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
-    vec4 r = rough * c0 + c1;
-    float a004 = min(r.x * r.x, exp2(-9.28 * NoV)) * r.x + r.y;
-    return vec2(-1.04, 1.04) * a004 + r.zw;
+    const hvec4 c0 = hvec4(-1.0, -0.0275, -0.572, 0.022);
+    const hvec4 c1 = hvec4(1.0, 0.0425, 1.04, -0.04);
+    hvec4 r = hfloat(rough) * c0 + c1;
+    hfloat a004 = min(r.x * r.x, exp2(hfloat(-9.28) * hfloat(NoV))) * r.x + r.y;
+    return vec2(hvec2(-1.04, 1.04) * a004 + r.zw);
 }
 
 struct Surface {
@@ -64,9 +64,9 @@ struct Surface {
 // Multi-bounce ambient occlusion (Jimenez et al. 2016, GTAO): light bounces inside the
 // occluded region, so bright surfaces lose much less than the raw visibility says.
 float aoMultiBounce(float ao, vec3 albedo) {
-    float a = luma(albedo);
-    float A = 2.0404 * a - 0.3324, B = -4.7951 * a + 0.6417, C = 2.7552 * a + 0.6903;
-    return max(ao, ((ao * A + B) * ao + C) * ao);
+    hfloat a = hfloat(luma(albedo)), v = hfloat(ao);
+    hfloat A = hfloat(2.0404) * a - hfloat(0.3324), B = hfloat(-4.7951) * a + hfloat(0.6417), C = hfloat(2.7552) * a + hfloat(0.6903);
+    return float(max(v, ((v * A + B) * v + C) * v));
 }
 
 vec3 brdfDirect(Surface s, vec3 L, float aMin) {
@@ -122,16 +122,16 @@ float sunShadow(vec3 P, vec3 N, vec2 pixel) {
         // The 2 x 2 texels of a read are half a texel of the width themselves.
         float r = max(distM * tan(F.sunDir.w) / texel - 0.5, 0.5) * invRes;
         int n = clamp(int(F.shadowParams.w) / 2, 3, 5);
-        float lit = 0.0;
+        hfloat lit = hfloat(0.0);
         for (int i = 0; i < 5; ++i) {
             if (i >= n) break;
             // The golden angle again: every number of reads fills the disk.
             float a = 2.3999632 * float(i);
             vec2 o = vec2(cos(a), sin(a)) * sqrt((float(i) + 0.5) / float(n));
-            lit += dot(vec4(greaterThanEqual(textureGather(uShadow, uv + rot * o * r), vec4(zr))), vec4(0.25));
-            if (i == 1 && lit == 0.0 && cnt > 15.5) return 0.0;
+            lit += dot(hvec4(greaterThanEqual(textureGather(uShadow, uv + rot * o * r), vec4(zr))), hvec4(0.25));
+            if (i == 1 && lit == hfloat(0.0) && cnt > 15.5) return 0.0;
         }
-        return lit / float(n);
+        return float(lit) / float(n);
     }
 
     // Blocker search: no more reads than the filter makes, or 8.

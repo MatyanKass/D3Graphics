@@ -46,7 +46,7 @@ struct Options {
     int frames = 90;
     int preset = -1;
     float uiScale = 1.0f;
-    bool settings = false, ru = false;
+    bool settings = false, ru = false, half = false;
     int transform = 0;
     int lamp = -1;
     float ev = -100;
@@ -102,6 +102,7 @@ Options parse(int argc, char** argv) {
         else if (a == "--no-ao") o.noAo = true;
         else if (a == "--no-pile") o.noPile = true;
         else if (a == "--no-ssr") o.noSsr = true;
+        else if (a == "--half") o.half = true;
         else if (a == "--no-bloom") o.noBloom = true;
         else if (a == "--gyro") o.gyro = true;
         else if (a == "--toss") o.tossAt = std::atoi(next());
@@ -233,6 +234,7 @@ int runHeadless(const Options& o) {
     if (o.noAo) app.settings.ao = false;
     if (o.noPile) app.settings.pileDetail = false;
     if (o.noSsr) app.settings.ssr = false;
+    if (o.half) app.settings.half = true;
     if (o.noBloom) app.settings.bloom = false;
 
     VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
