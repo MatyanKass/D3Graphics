@@ -16,6 +16,15 @@ layout(location = 3) in vec3 vLocal;
 layout(location = 0) out vec4 outColor;
 layout(set = 0, binding = 11) uniform sampler2D uScene;  // lit opaque scene, pre-exposed
 
+#ifdef D3_ROOM_MIRROR
+// The cube that the glass uses: window and walls, where the frame does not show them.
+layout(set = 1, binding = 4) uniform samplerCube uProbe;
+#include "cube_quick.glsl"
+vec3 roomMirror(vec3 P, vec3 R) {
+    return F.glassProbe.w < 0.5 ? F.indirect.rgb / PI : cubeQuick(uProbe, F.glassProbe.xyz, P, R, 0.0) / max(E.exposure, 1e-12);
+}
+#endif
+
 float fresnel(float cosI, float n1, float n2, out float cosT) {
     float sinT2 = sq(n1 / n2) * (1.0 - cosI * cosI);
     if (sinT2 >= 1.0) { cosT = 0.0; return 1.0; }  // total internal reflection
@@ -35,6 +44,13 @@ void main() {
     vec3 V = normalize(F.camPos.xyz - vWorld);
     bool side = vInfo.z > 0.5;
     bool under = dot(N, V) < 0.0;   // looking at the surface from inside the water
+    mat3 toLocal = transpose(mat3(Wt.toWorld));
+    if (side && under) {
+        // The far sides, seen from outside through the water. They were drawn over the surface in front of them, which so lost
+        // its reflections; what they show is the business of the glass and of the refraction. Kept for an eye in the water.
+        vec3 eye = toLocal * (F.camPos.xyz - Wt.toWorld[3].xyz);
+        if (eye.y > vInfo.x || eye.y < 0.0 || any(greaterThan(abs(eye.xz), 0.5 * Wt.size.xy))) discard;
+    }
     if (under) N = -N;
     float cosI = clamp(dot(N, V), 0.0, 1.0);
     float n1 = under ? 1.333 : 1.0, n2 = under ? 1.0 : 1.333;
@@ -44,7 +60,6 @@ void main() {
 
     // Refracted ray and how far it travels through the water
     vec3 T = refract(-V, N, n1 / n2);
-    mat3 toLocal = transpose(mat3(Wt.toWorld));
     vec3 Tl = toLocal * T;
     float dist = 0.0;
     if (!under) {

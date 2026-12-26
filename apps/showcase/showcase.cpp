@@ -1002,7 +1002,7 @@ void App::drawSettings() {
                     ImGui::Checkbox(tr("rtShadows"), &settings.rtShadows);
                     const char* disp[3] = {tr("rtDispOff"), tr("rtDisp1"), tr("rtDisp3")};
                     ImGui::Combo(tr("rtDispersion"), &settings.rtDispersion, disp, 3);
-                    ImGui::SliderInt(tr("rtBounces"), &settings.rtMaxBounces, 2, 16);
+                    ImGui::SliderInt(tr("rtBounces"), &settings.rtMaxBounces, 2, 32);
                     const char* be[4] = {tr("auto"), "ray query", "RT pipeline", tr("off")};
                     ImGui::Combo(tr("rtBackend"), &settings.rtBackend, be, 4);
                     ImGui::SameLine();

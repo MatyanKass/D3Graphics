@@ -23,6 +23,7 @@
 #include "spv/opaque_frag.h"
 #include "spv/post_frag.h"
 #include "spv/opaque_flux_frag.h"
+#include "spv/water_cube_frag.h"
 #include "spv/strand_flux_frag.h"
 #include "spv/refl_flux_frag.h"
 #include "spv/probe_flux_frag.h"
@@ -1093,6 +1094,11 @@ void Renderer::createScenePipelines() {
     // Water: refracts the copied scene itself, so no blending; both faces (seen from below too)
     d.vs = waterVs; d.fs = waterFs; d.blend = 0; d.cull = VK_CULL_MODE_NONE;
     waterPipe_ = makePipeline(dev, d);
+    const VkShaderModule waterCubeFs = mod(water_cube_frag, sizeof water_cube_frag);
+    d.fs = waterCubeFs; d.layout = glassPipeLayout_;
+    waterCubePipe_ = makePipeline(dev, d);
+    vkDestroyShaderModule(dev, waterCubeFs, nullptr);
+    d.layout = meshLayout_;
     d.vs = dropVs; d.fs = dropFs; d.cull = VK_CULL_MODE_BACK_BIT;
     dropPipe_ = makePipeline(dev, d);
     // Sky: fullscreen at depth 0 where nothing was drawn
@@ -1159,7 +1165,7 @@ const VkPipeline* Renderer::opaqueFor(uint32_t key) {
 
 void Renderer::swapScenePipelines() {
     VkRenderPass* passes[] = {&mainPass_, &transPass_, &bloomDownPass_, &bloomUpPass_};
-    VkPipeline* pipes[] = {&opaquePipe_, &opaque2Pipe_, &opaqueFluxPipe_, &opaque2FluxPipe_, &glassPipe_, &glassOuterPipe_, &waterPipe_, &dropPipe_, &skyPipe_,
+    VkPipeline* pipes[] = {&opaquePipe_, &opaque2Pipe_, &opaqueFluxPipe_, &opaque2FluxPipe_, &glassPipe_, &glassOuterPipe_, &waterPipe_, &waterCubePipe_, &dropPipe_, &skyPipe_,
                            &strandPipe_, &strandFluxPipe_, &bloomDownPipe_, &bloomUpPipe_, &glassFarPipe_, &glassRefractPipe_[1], &glassRefractPipe_[2], &glassRefractPipe_[3]};
     static_assert(sizeof passes / sizeof passes[0] == sizeof otherPasses_ / sizeof otherPasses_[0]);
     static_assert(sizeof pipes / sizeof pipes[0] == sizeof otherPipes_ / sizeof otherPipes_[0]);
@@ -2382,12 +2388,16 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t outputIn
         beginTrans(area);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, meshLayout_, 0, 2, meshSets, 0, nullptr);
         if (hasWater && !rtOn) {
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, waterPipe_);
+            const bool cube = glassQ > 0;
+            const VkPipelineLayout layout = cube ? glassPipeLayout_ : meshLayout_;
+            if (cube) vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1, &glassPrev[0], 0, nullptr);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, cube ? waterCubePipe_ : waterPipe_);
             vkCmdBindVertexBuffers(cmd, 0, 1, &waterVbo_.buffer, &zero);
             vkCmdBindIndexBuffer(cmd, waterIbo_.buffer, 0, VK_INDEX_TYPE_UINT32);
             PushConstants pc{scene_->waters[0].placement, 0, 0, {0, 0}};
-            vkCmdPushConstants(cmd, meshLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
+            vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
             vkCmdDrawIndexed(cmd, waterIndexCount_, 1, 0, 0, 0);
+            if (cube) vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, meshLayout_, 0, 2, meshSets, 0, nullptr);
         }
         if (hasWater && !droplets_.empty()) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dropPipe_);
@@ -2666,7 +2676,7 @@ void Renderer::ensureGlass(int quality, int probeSize) {
         vkDestroyShaderModule(dev, vs, nullptr);
         vkDestroyShaderModule(dev, fs, nullptr);
     }
-    const int layers = quality >= 2 ? 2 : 1;
+    const int layers = quality >= 3 ? 2 : 1;  // as many as record() draws
     const bool newTargets = glassLayers_ < layers, newProbe = !probe_[0].image || probe_[0].width != uint32_t(probeSize);
     if (!newTargets && !newProbe) return;
     vkDeviceWaitIdle(dev);
@@ -3365,7 +3375,7 @@ void Renderer::shutdown() {
     for (VkRenderPass rp : otherPasses_) if (rp) vkDestroyRenderPass(dev, rp, nullptr);
     for (VkPipeline p : otherPipes_) if (p) vkDestroyPipeline(dev, p, nullptr);
     for (VkPipeline p : {shadowPipe_, prepassPipe_, aoPipe_, opaquePipe_, glassPipe_, skyPipe_, skyLutPipe_, exposurePipe_,
-                         postPipe_, rsmPipe_, giPipe_, taaPipe_, waterPipe_, glassOuterPipe_, dropPipe_, opaque2Pipe_, prepass2Pipe_, strandPrepassPipe_, strandPipe_, lampShadowPipe_, prepassMaskedPipe_, shadowMaskedPipe_, reflPipe_, bloomDownPipe_, bloomUpPipe_, giBlurPipe_,
+                         postPipe_, rsmPipe_, giPipe_, taaPipe_, waterPipe_, waterCubePipe_, glassOuterPipe_, dropPipe_, opaque2Pipe_, prepass2Pipe_, strandPrepassPipe_, strandPipe_, lampShadowPipe_, prepassMaskedPipe_, shadowMaskedPipe_, reflPipe_, bloomDownPipe_, bloomUpPipe_, giBlurPipe_,
                          glassFrontPipe_, glassBackPipe_, glassFarPipe_, glassRefractPipe_[1], glassRefractPipe_[2], glassRefractPipe_[3], probePipe_, probeSkyPipe_,
                          opaqueFluxPipe_, opaque2FluxPipe_, strandFluxPipe_, reflFluxPipe_, probeFluxPipe_})
         if (p) vkDestroyPipeline(dev, p, nullptr);

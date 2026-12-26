@@ -245,7 +245,15 @@ desktop. Temporal reconstruction everywhere.
    - Phone level: thin streaks at the upper edge of the ball, dotted rim of the tumbler. The checkers in the ball's lower half
      are there; at levels 2 and 3 the window behind the viewer, reflected once inside, lies over them. RT drops that light. It
      fills most of a ball rightly: once reflected, the ray turns by 2 i - 4 r = -0.63 i for n = 1.52, a third of the front reflection.
-   - Tank: even as in RT now ([before and after](renders/glass-second.png): phone before, after, ultra before, after, RT). Its
+   - Tank, 2026-12-26 ([before, now, traced with 8 interfaces, with 32](renders/glass-tank-front.png)). Three causes of the front that differed from the traced picture.
+     First, **the traced picture was wrong**: a path was cut after 8 interfaces and went on straight; through two panes, the water and its total reflections it
+     needs 9 to 30. With 32 the left end is dark and the end face bright, as ours had it. Default now 16: 1.3 steps from 32, 8 was 8.7 (box of the tank).
+     Second, the far sides of the water body were drawn over its surface, which so showed no reflection above the front rim (all levels, since the first version).
+     Third, the water knew only the frame's reflections and took the window for a mean grey: it reads the cube now. The same cube was marched past the edge of the
+     window: the step from the wall to the sky was too long, the edge stood about 2 degrees off and its side was missing; rays now stop at the walls of the room.
+     Left: RT shows no reflection of the surface behind a pane (it follows the first reflection only), ours does; the inner lower edges and
+     the green of the cut edges are missing in ours, and there is a light line under the front bottom edge.
+   - Tank before that: even as in RT ([before and after](renders/glass-second.png): phone before, after, ultra before, after, RT). Its
      water is still a little bluer than in RT (item 5), a pale patch at its left end (table view) is larger, its inner edges and the colours of the far corner
      are missing under water, the surface seen from the side is paler than in RT,
      and streaks stay where rays leave the picture and meet the table at a flat angle in the cube.
@@ -808,3 +816,4 @@ Next steps for D3Graphics (in order):
 | 2026-12-24 | Reserve, water thread, frame rate (5.2). Speed test at full load; water on a thread of its own; 90 / 120 Hz where the reserve allows. The smoothed FPS came from the mean of rates, where the first frame counted as millions a second and hid slowness for some ten seconds; now from the mean of times. Undo, each alone: `fullLoad = false` in `SpeedCase`; the call `setWaterThread(true)`; `rateMode_ = 60`. |
 | 2026-12-24 | Adaptive quality by missed frames, GPU time and the measured reserve (5.2, "Adaptive quality"). Undo: revert the commit. |
 | 2026-12-24 | High made cheaper after the first table at full load (5.2, "What was cut"). Aim: under 6.5 ms on an Adreno 830. Undo, each alone: `compactFrame = false`; return null from `Renderer::opaqueFor()`; `glassLayers` back to `glassQ >= 2`; `littleLight()` false; `traceSSR` with `spec` returns the plain one; `aoFullRes = true` for Ultra. |
+| 2026-12-26 | Tank against the traced picture (5.2, "Tank, 2026-12-26"): RT follows 16 interfaces in place of 8; water mirrors the cube; its far sides no longer cover its surface; the cube is asked at the walls of the room. Undo, each alone: `rtMaxBounces = 8`; `waterCubePipe_` never bound; the `discard` in `water.frag`; `wallAhead()` returning 0 in `cube_quick.glsl` and 1e9 in `glass_refract.frag`. |

@@ -240,6 +240,14 @@ bool insideRoom(vec3 P) {
     return all(greaterThan(P, F.roomMin.xyz - 0.02)) && all(lessThan(P, F.roomMax.xyz + 0.02));
 }
 
+// Way from P, indoors, to the walls of the room (m). Marches through the cube of the surroundings stop there: the step from a
+// wall to the sky behind the window beside it is so large that they passed the edge of the window by.
+float wallAhead(vec3 P, vec3 d) {
+    vec3 t = (mix(F.roomMin.xyz, F.roomMax.xyz, step(0.0, d)) - P) / mix(d, vec3(1e-5), lessThan(abs(d), vec3(1e-5)));
+    return max(min(t.x, min(t.y, t.z)), 0.0);
+}
+const float kWallDepth = 0.3;  // m, how deep a window opening may be: its side is looked for once
+
 vec3 ambientCube(vec3 n) {
     vec3 n2 = n * n;
     vec3 x = n.x >= 0.0 ? F.ambientCube[0].rgb : F.ambientCube[1].rgb;
@@ -326,6 +334,10 @@ vec3 skyLut(vec3 d) { return textureLod(uSkyLut, skyLutUv(d), 0.0).rgb * 1000.0 
 #include "flux.glsl"
 #endif
 
+#ifdef D3_ROOM_MIRROR
+vec3 roomMirror(vec3 P, vec3 R);  // what a smooth surface at P sees in direction R indoors (cd/m2); written by the shader
+#endif
+
 // Full shading in absolute units (cd/m2). Caller applies pre-exposure.
 vec3 shade(Surface s, vec2 pixel, float ao) {
     vec3 col = s.emission;
@@ -395,7 +407,11 @@ vec3 shade(Surface s, vec2 pixel, float ao) {
             }
         }
         // Interreflected light: uniform estimate from the split-flux method.
+#ifdef D3_ROOM_MIRROR
+        vec3 envSpec = roomMirror(s.P, reflect(-s.V, s.N));
+#else
         vec3 envSpec = F.indirect.rgb / PI;
+#endif
 #ifdef D3_SSR
         vec4 rr = traceSSR(s.P, reflect(-s.V, s.N), s.rough, pixel, specAmb);
         envSpec = mix(envSpec, rr.rgb, rr.a);

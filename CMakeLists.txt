@@ -40,18 +40,24 @@ foreach(SH ${D3_SHADERS})
     VERBATIM)
   list(APPEND D3_SPV_HEADERS ${OUT})
 endforeach()
-# Variants that take indirect light from a volume (IndirectVolume) instead of the uniform estimate.
-foreach(SH opaque.frag strand.frag refl.frag probe.frag)
-  string(REPLACE "." "_flux_" VAR ${SH})
+# The same shader compiled again with a define: opaque.frag -> opaque_flux_frag.
+function(d3_shader_variant SH NAME DEFINE)
+  string(REPLACE "." "_${NAME}_" VAR ${SH})
   set(OUT ${D3_SPV_DIR}/${VAR}.h)
   add_custom_command(
     OUTPUT ${OUT}
-    COMMAND ${GLSLANG_VALIDATOR} -V --target-env vulkan1.1 -DD3_FLUX -I${D3_SHADER_DIR} --vn ${VAR} -o ${OUT} ${D3_SHADER_DIR}/${SH}
+    COMMAND ${GLSLANG_VALIDATOR} -V --target-env vulkan1.1 -D${DEFINE} -I${D3_SHADER_DIR} --vn ${VAR} -o ${OUT} ${D3_SHADER_DIR}/${SH}
     DEPENDS ${D3_SHADER_DIR}/${SH} ${D3_SHADER_INCLUDES}
-    COMMENT "SPIR-V ${SH} (D3_FLUX)"
+    COMMENT "SPIR-V ${SH} (${DEFINE})"
     VERBATIM)
-  list(APPEND D3_SPV_HEADERS ${OUT})
+  set(D3_SPV_HEADERS ${D3_SPV_HEADERS} ${OUT} PARENT_SCOPE)
+endfunction()
+# Indirect light from a volume (IndirectVolume) instead of the uniform estimate.
+foreach(SH opaque.frag strand.frag refl.frag probe.frag)
+  d3_shader_variant(${SH} flux D3_FLUX)
 endforeach()
+# Water that mirrors the cube of the surroundings which the glass uses.
+d3_shader_variant(water.frag cube D3_ROOM_MIRROR)
 # Ray tracing shaders (optional at runtime): SPIR-V 1.4, needs VK_KHR_spirv_1_4 on a 1.1 device.
 set(D3_RT_SHADERS rt_shadow.rgen rt_trans.rgen rt.rmiss rt_shadow.rmiss rt.rchit rt_shadow_query.comp rt_trans_query.comp)
 foreach(SH ${D3_RT_SHADERS})

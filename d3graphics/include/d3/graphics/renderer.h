@@ -89,7 +89,7 @@ struct RenderSettings {
     bool rayTracing = false;
     bool rtShadows = true;        // RT sun shadows instead of the shadow map (PCSS)
     int rtDispersion = 1;         // 0 off, 1 differential (first-order R/B from the green path, no extra rays), 2 three paths
-    int rtMaxBounces = 8;         // interfaces followed along the transmitted path
+    int rtMaxBounces = 16;        // interfaces followed along the transmitted path; below about 12 a water tank shows wrong light
     int rtBackend = 0;            // 0 auto, 1 ray query (compute), 2 ray tracing pipeline, 3 none
 };
 
@@ -190,7 +190,7 @@ private:
     VkFormat sceneFormat_ = VK_FORMAT_R16G16B16A16_SFLOAT;  // of the lit frame, its copy and the glow
     bool compactOk_ = false, compactMips_ = false;  // supported; also for frosted glass, which needs smaller copies
     VkRenderPass otherPasses_[4] = {};  // for the format that is not in use, see swapScenePipelines()
-    VkPipeline otherPipes_[17] = {};
+    VkPipeline otherPipes_[18] = {};
     // The opaque shader compiled for what a frame has at all (sun shadow, reflections, lamp ...). Made on a thread; until
     // one is ready the general pipeline draws the same picture.
     struct OpaqueSet {
@@ -283,7 +283,7 @@ private:
     bool aoOnes_ = false;  // AO is off and its target holds ones
     Image sceneColor_;
     VkRenderPass transPass_ = VK_NULL_HANDLE;
-    VkPipeline waterPipe_ = VK_NULL_HANDLE, glassOuterPipe_ = VK_NULL_HANDLE;
+    VkPipeline waterPipe_ = VK_NULL_HANDLE, waterCubePipe_ = VK_NULL_HANDLE, glassOuterPipe_ = VK_NULL_HANDLE;
     // ---- Volume of indirect light (shaders/flux.glsl) ----
     IndirectVolume* volume_ = nullptr;
     Image fluxTex_;

@@ -27,6 +27,7 @@ layout(constant_id = 0) const int kQuality = 2;
 #include "materials.glsl"
 #include "water.glsl"
 #include "glass_optics.glsl"
+#include "cube_quick.glsl"
 
 layout(location = 0) in vec3 vWorld;
 layout(location = 1) in vec3 vNormal;
@@ -99,7 +100,10 @@ vec3 probeRadiance(vec3 P, vec3 d, float cone) {
     float lo = 0.0, hi = 0.03, gLo = -0.01;
     vec4 found = vec4(0.0);  // the last bracket: near and far end, g at both
     bool hit = false, any = false, behindEdge = false;
-    for (int i = 0; i < kProbeSteps && !hit; ++i) {
+    float wall = insideRoom(P) ? wallAhead(P, d) * 1.002 : 1e9, side = wall + kWallDepth / max(abs(d.z), 0.3);
+    for (int i = 0; i < kProbeSteps + 1 && !hit; ++i) {
+        if (lo < wall && hi > wall) hi = wall;
+        else if (lo < side && hi > side) hi = side;
         vec3 q = r + d * hi;
         float g = length(q) - probeTexel(q, lod).a;
         if (g < 0.0) {
@@ -149,14 +153,10 @@ vec3 probeRadiance(vec3 P, vec3 d, float cone) {
     return c.rgb;
 }
 
-// The same for little weight: three reads, the distance found by iteration. Wrong at jumps in depth.
+// The same for little weight.
 vec3 probeQuick(vec3 P, vec3 d, float cone) {
-    vec3 r = P - probeCentre();
     float lod = cone > 0.0 ? max(log2(2.0 * cone / 1.5708 * float(textureSize(uProbe, 0).x)), 0.0) : 0.0;
-    float b = dot(r, d), c = dot(r, r), a = probeTexel(d, lod).a;
-    vec3 q = r + d * max(sqrt(max(b * b - c + a * a, 0.0)) - b, 0.0);
-    a = probeTexel(q, lod).a;
-    return probeTexel(r + d * max(sqrt(max(b * b - c + a * a, 0.0)) - b, 0.0), lod).rgb;
+    return gOldProbe ? cubeQuick(uProbeOld, probeCentre(), P, d, lod) : cubeQuick(uProbe, probeCentre(), P, d, lod);
 }
 
 // A neighbouring ray, one colour of it, at the distance that probeRadiance() has just found for another one.
